@@ -1,5 +1,7 @@
+use crate::icons::{self, svg};
 use crate::model::{
-    AppState, CloudStatus, DetailTab, EngineMode, InstallState, WorkshopFilter, format_players,
+    Achievement, AppState, CloudStatus, DetailTab, EngineMode, InstallState, RarityTier,
+    WorkshopFilter, format_players,
 };
 use crate::theme::{GamePalette, palette, rgba, typo};
 use crate::ui::top_bar::top_strip;
@@ -7,20 +9,13 @@ use rune::{
     Color, El, ScrollSpec, Spring, SurfaceFit, Transition, col, el, row, spacer, text, text_input,
 };
 
-/// Expanded Game Detail View (Option A):
-/// - Full-screen shared-element hero background (`El::matched`) with light blur (`4.5`)
-///   and a translucent directional gradient so the artwork remains clearly visible.
-/// - Hero Horizon: Official `logo.png` (or bold display title) + large primary Action Ribbon
-///   (`Play (0 MB Shim)`, `Play (Official)`, `Update / Install`, `Online / Offline`, `Uninstall`).
-/// - Fluid underline tab strip (`Overview & Runtime` | `Workshop & Mods` | `Achievements`)
-///   with open borderless layouts below.
 pub fn view(s: &AppState) -> El {
     let idx = s.selected_idx;
     let game = s.selected_game();
     let gp = game.palette;
     let hero_id = format!("hero-{}", game.appid);
 
-    // 1. Full-screen shared-element hero backdrop — light blur so artwork is clearly visible
+    // 1. Shared-element hero artwork backdrop — light blur so game art shines through clearly
     let hero_bg = el()
         .key(hero_id.as_str())
         .matched(hero_id.as_str())
@@ -29,21 +24,21 @@ pub fn view(s: &AppState) -> El {
             el().w_full()
                 .h_full()
                 .pixels_fit(&game.banner, SurfaceFit::Fill)
-                .blur(4.5),
+                .blur(4.5)
+                .opacity(0.76),
         );
 
-    // 2. See-through directional vignette: transparent at the top so the hero shines through,
-    //    deepening smoothly into the game-tinted obsidian base behind the lower tab content.
+    // 2. Translucent directional vignette blending the hero with the 3-color Aurora beneath
     let scrim = el()
         .key("tier2-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .linear_gradient(
             180.0,
             [
-                (0.0, gp.bg_deep.alpha(0.32)),
-                (0.34, gp.bg_deep.alpha(0.54)),
-                (0.58, gp.bg_deep.alpha(0.84)),
-                (1.0, gp.bg_deep.alpha(0.95)),
+                (0.0, gp.bg_deep.alpha(0.28)),
+                (0.35, gp.bg_deep.alpha(0.50)),
+                (0.60, gp.bg_deep.alpha(0.80)),
+                (1.0, gp.bg_deep.alpha(0.92)),
             ],
         );
 
@@ -65,7 +60,8 @@ pub fn view(s: &AppState) -> El {
                 .backdrop_blur(14.0)
                 .hover(gp.accent_soft)
                 .on_press(|s: &mut AppState| s.back_to_tier1())
-                .child(text("←  Library").font(typo::BUTTON).color(palette::TEXT))
+                .child(svg(&icons::ARROW_LEFT, 12.0, gp.primary))
+                .child(text("Library").font(typo::BUTTON).color(palette::TEXT))
                 .child(text("Esc").font(typo::MONO_SM).color(palette::TEXT_MUTED)),
         )
         .child(
@@ -81,7 +77,7 @@ pub fn view(s: &AppState) -> El {
                         .backdrop_blur(14.0)
                         .gap(6.0)
                         .center_y()
-                        .child(el().size(6.0, 6.0).radius(3.0).fill(palette::PLAYABLE_GREEN))
+                        .child(svg(&icons::DOT, 8.0, palette::PLAYABLE_GREEN))
                         .child(
                             text(format!("{} In-Game", format_players(game.live_players)))
                                 .font(typo::MONO_SM)
@@ -108,7 +104,7 @@ pub fn view(s: &AppState) -> El {
 
     let tab_content = match s.detail_tab {
         DetailTab::Overview => overview_tab(s, idx, gp),
-        DetailTab::Workshop => workshop_tab(s, gp),
+        DetailTab::Workshop => mods_and_workshop_tab(s, gp),
         DetailTab::Achievements => achievements_tab(s, gp),
     };
 
@@ -130,12 +126,19 @@ pub fn view(s: &AppState) -> El {
         .child(tabs_bar)
         .child(tab_content);
 
-    el().key("tier2-root")
+    let mut out = el()
+        .key("tier2-root")
         .w_full()
         .h_full()
         .child(hero_bg)
         .child(scrim)
-        .child(foreground)
+        .child(foreground);
+
+    if s.mod_page_open {
+        out = out.child(mod_full_page_sheet(s, gp));
+    }
+
+    out
 }
 
 fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
@@ -145,36 +148,40 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
 
     let title_el = if let Some(logo) = &game.logo {
         el().w(330.0)
-            .h(118.0)
+            .h(114.0)
             .pixels_fit(logo, SurfaceFit::Fit)
     } else {
-        text(game.title)
+        text(game.title.clone())
             .font(typo::DETAIL_DISPLAY)
             .color(palette::TEXT)
     };
 
-    // Large, tactile primary action ribbon
     let mut ribbon = row().key("detail-action-ribbon").w_full().gap(12.0).center_y();
 
     if game.is_installed() {
+        let shim_fg = if shim_ok {
+            gp.accent_ink
+        } else {
+            palette::TEXT_MUTED
+        };
         let shim_btn = row()
             .key("btn-play-shim")
             .h(46.0)
-            .px(24.0)
+            .px(22.0)
             .gap(10.0)
             .center_y()
             .radius(10.0)
-            .fill(if shim_ok { gp.accent } else { gp.glass_strong })
+            .fill(if shim_ok { gp.primary } else { gp.glass_strong })
             .border(
                 1.0,
                 if shim_ok {
-                    gp.accent
+                    gp.primary
                 } else {
                     palette::HAIRLINE
                 },
             )
             .hover(if shim_ok {
-                gp.accent.alpha(0.88)
+                gp.primary.alpha(0.88)
             } else {
                 palette::HOVER_WHITE
             })
@@ -187,37 +194,22 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
                     s.launch_game(idx, true);
                 }
             })
-            .child(
-                text("▶   Play (Shim)")
-                    .font(typo::CTA_LARGE)
-                    .color(if shim_ok {
-                        gp.accent_ink
-                    } else {
-                        palette::TEXT_MUTED
-                    }),
-            )
+            .child(svg(&icons::PLAY, 13.0, shim_fg))
+            .child(text("Play (Shim)").font(typo::CTA_LARGE).color(shim_fg))
             .child(
                 row()
                     .px(7.0)
                     .py(2.0)
                     .radius(5.0)
                     .fill(rgba(0, 0, 0, 42))
-                    .child(
-                        text("0 MB")
-                            .font(typo::BADGE)
-                            .color(if shim_ok {
-                                gp.accent_ink
-                            } else {
-                                palette::TEXT_MUTED
-                            }),
-                    ),
+                    .child(text("0 MB").font(typo::BADGE).color(shim_fg)),
             );
 
         let official_btn = row()
             .key("btn-play-official")
             .h(46.0)
             .px(20.0)
-            .gap(8.0)
+            .gap(9.0)
             .center_y()
             .radius(10.0)
             .fill(gp.glass_strong)
@@ -226,8 +218,9 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
             .hover(gp.accent_soft)
             .press(palette::PRESS_WHITE)
             .on_press(move |s: &mut AppState| s.launch_game(idx, true))
+            .child(svg(&icons::PLAY, 13.0, gp.secondary))
             .child(
-                text("▶   Play (Steam)")
+                text("Play (Steam)")
                     .font(typo::CTA_LARGE)
                     .color(palette::TEXT),
             );
@@ -236,30 +229,40 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
     }
 
     if !matches!(game.install_state, InstallState::Playable) {
-        let (dl_label, dl_bg, dl_fg) = match (game.install_state, queue_pos) {
+        let (dl_icon, dl_label, dl_bg, dl_fg) = match (game.install_state, queue_pos) {
             (_, Some(0)) => (
                 if s.downloads_paused {
-                    "▶   Resume Download"
+                    &icons::PLAY
                 } else {
-                    "⏸   Downloading (current)"
+                    &icons::PAUSE
+                },
+                if s.downloads_paused {
+                    "Resume Download"
+                } else {
+                    "Downloading (current)"
                 },
                 gp.accent_soft,
-                gp.accent,
+                gp.primary,
             ),
-            (_, Some(_)) => ("Queued in Top Bar", palette::UPDATE_AMBER_BG, palette::UPDATE_AMBER),
-            (InstallState::UpdateRequired { .. }, None) => {
-                ("▲   Update Game", palette::UPDATE_AMBER, rgba(10, 12, 16, 255))
-            }
-            (InstallState::Uninstalled { install_mb }, None) => (
-                if install_mb > 1024 {
-                    "↓   Install Game"
-                } else {
-                    "↓   Install"
-                },
-                gp.accent,
+            (_, Some(_)) => (
+                &icons::DOWNLOAD,
+                "Queued in Top Bar",
+                palette::UPDATE_AMBER_BG,
+                palette::UPDATE_AMBER,
+            ),
+            (InstallState::UpdateRequired { .. }, None) => (
+                &icons::UPDATE,
+                "Update Game",
+                palette::UPDATE_AMBER,
+                rgba(10, 12, 16, 255),
+            ),
+            (InstallState::Uninstalled { .. }, None) => (
+                &icons::DOWNLOAD,
+                "Install Game",
+                gp.primary,
                 gp.accent_ink,
             ),
-            (InstallState::Playable, None) => ("", Color::TRANSPARENT, palette::TEXT),
+            (InstallState::Playable, None) => (&icons::PLAY, "", Color::TRANSPARENT, palette::TEXT),
         };
 
         ribbon = ribbon.child(
@@ -267,7 +270,8 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
                 .key("btn-queue-update")
                 .h(46.0)
                 .px(22.0)
-                .center()
+                .gap(9.0)
+                .center_y()
                 .radius(10.0)
                 .fill(dl_bg)
                 .border(1.0, dl_fg.alpha(0.45))
@@ -279,11 +283,11 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
                         s.enqueue_download(idx);
                     }
                 })
+                .child(svg(dl_icon, 13.0, dl_fg))
                 .child(text(dl_label).font(typo::CTA_LARGE).color(dl_fg)),
         );
     }
 
-    // Online / Offline pill toggle
     ribbon = ribbon.child(
         row()
             .key("btn-online-toggle")
@@ -318,7 +322,6 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
 
     ribbon = ribbon.child(spacer());
 
-    // Uninstall button for installed games
     if game.is_installed() {
         ribbon = ribbon.child(
             row()
@@ -333,6 +336,7 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
                 .hover(palette::DANGER_RED_BG)
                 .press(palette::PRESS_WHITE)
                 .on_press(move |s: &mut AppState| s.uninstall_game(idx))
+                .child(svg(&icons::TRASH, 13.0, palette::DANGER_RED))
                 .child(
                     text(format!("Uninstall ({:.1} GB)", game.storage_gb))
                         .font(typo::BUTTON)
@@ -344,7 +348,7 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
     col()
         .key("tier2-hero-stage")
         .w_full()
-        .pt(8.0)
+        .pt(6.0)
         .pb(4.0)
         .gap(14.0)
         .child(title_el)
@@ -353,7 +357,11 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
 
 fn detail_tabs_strip(s: &AppState, gp: GamePalette) -> El {
     let game = s.selected_game();
-    let mods_label = format!("Workshop & Mods  ({})", game.mods.len());
+    let mods_label = if game.workshop_supported {
+        format!("Steam Workshop & Mods  ({})", game.mods.len())
+    } else {
+        format!("Local Mods Folder  ({})", game.installed_mods_count())
+    };
     let ach_label = format!(
         "Achievements  ({}/{})",
         game.unlocked_count(),
@@ -368,19 +376,17 @@ fn detail_tabs_strip(s: &AppState, gp: GamePalette) -> El {
             .pt(4.0)
             .on_press(move |s: &mut AppState| s.detail_tab = tab)
             .child(
-                row()
-                    .px(4.0)
-                    .child(
-                        text(label)
-                            .font(typo::TAB_TITLE)
-                            .color(if active { palette::TEXT } else { palette::TEXT_MUTED }),
-                    ),
+                row().px(4.0).child(
+                    text(label)
+                        .font(typo::TAB_TITLE)
+                        .color(if active { palette::TEXT } else { palette::TEXT_MUTED }),
+                ),
             )
             .child(
                 el().w_full()
                     .h(2.5)
                     .radius(2.0)
-                    .fill(if active { gp.accent } else { Color::TRANSPARENT })
+                    .fill(if active { gp.primary } else { Color::TRANSPARENT })
                     .motion(Spring::new(0.35, 0.2)),
             )
     };
@@ -392,18 +398,20 @@ fn detail_tabs_strip(s: &AppState, gp: GamePalette) -> El {
             row()
                 .gap(28.0)
                 .center_y()
-                .child(tab_btn("tab-overview", "Overview & Runtime".into(), DetailTab::Overview))
+                .child(tab_btn(
+                    "tab-overview",
+                    "Overview & Runtime".into(),
+                    DetailTab::Overview,
+                ))
                 .child(tab_btn("tab-workshop", mods_label, DetailTab::Workshop))
                 .child(tab_btn("tab-achievements", ach_label, DetailTab::Achievements)),
         )
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE))
 }
 
-/// Tab 1: Overview & Runtime — open 2-column editorial layout (no boxes inside boxes).
 fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
     let game = s.selected_game();
 
-    // Left Column: Runtime & Launch Configuration
     let mut left = col()
         .key("overview-left")
         .grow(1.1)
@@ -413,22 +421,17 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
         .child(
             text("RUNTIME & LAUNCH CONFIGURATION")
                 .font(typo::LABEL)
-                .color(gp.accent),
+                .color(gp.primary),
         );
 
-    // 1. Launch Arguments (inline editor when active)
     if s.editing_launch_opts {
         left = left.child(
             col()
                 .key("launch-opts-editor")
                 .w_full()
-                .py(10.0)
+                .py(8.0)
                 .gap(8.0)
-                .child(
-                    text("EDIT START COMMANDS")
-                        .font(typo::LABEL)
-                        .color(gp.accent),
-                )
+                .child(text("EDIT START COMMANDS").font(typo::LABEL).color(gp.primary))
                 .child(
                     row()
                         .w_full()
@@ -444,7 +447,10 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
                                 .single_line()
                                 .w_full()
                                 .color(palette::TEXT)
-                                .placeholder("e.g. gamemoderun mangohud %command%", palette::TEXT_MUTED)
+                                .placeholder(
+                                    "e.g. gamemoderun mangohud %command%",
+                                    palette::TEXT_MUTED,
+                                )
                                 .on_edit(|s: &mut AppState| &mut s.launch_opts_input)
                                 .on_submit(|s: &mut AppState, _| s.save_launch_options()),
                         ),
@@ -460,14 +466,18 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
                                 .radius(6.0)
                                 .hover(palette::HOVER_WHITE)
                                 .on_press(|s: &mut AppState| s.editing_launch_opts = false)
-                                .child(text("Cancel").font(typo::BADGE).color(palette::TEXT_SECONDARY)),
+                                .child(
+                                    text("Cancel")
+                                        .font(typo::BADGE)
+                                        .color(palette::TEXT_SECONDARY),
+                                ),
                         )
                         .child(
                             row()
                                 .px(14.0)
                                 .py(5.0)
                                 .radius(6.0)
-                                .fill(gp.accent)
+                                .fill(gp.primary)
                                 .on_press(|s: &mut AppState| s.save_launch_options())
                                 .child(text("Save").font(typo::BADGE).color(gp.accent_ink)),
                         ),
@@ -475,7 +485,7 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
         );
     } else {
         let preview = if game.launch_options.is_empty() {
-            "Standard launch (click to add arguments)".to_string()
+            "Standard launch (click to configure)".to_string()
         } else {
             game.launch_options.clone()
         };
@@ -483,7 +493,8 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
             "cfg-launch-opts",
             "Launch Options",
             preview,
-            gp.accent,
+            gp.primary,
+            None,
             |s: &mut AppState| {
                 let current = s.selected_game().launch_options.clone();
                 s.launch_opts_input = rune::TextEdit::new(&current);
@@ -493,17 +504,17 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
         ));
     }
 
-    // 2. Dynamic Compatibility Runtime selector
     let runtime_sub = if game.is_native_linux && game.runtime == "Native Linux" {
-        "Native Linux ELF  (click to override with Proton)".to_string()
+        "Native Linux ELF".to_string()
     } else {
-        format!("{}  ▾", game.runtime)
+        game.runtime.clone()
     };
     left = left.child(editorial_row(
         "cfg-proton",
         "Compatibility Runtime",
         runtime_sub,
-        palette::TEXT,
+        gp.secondary,
+        Some(&icons::SETTINGS),
         |s: &mut AppState| s.proton_picker_open = !s.proton_picker_open,
     ));
 
@@ -532,30 +543,35 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
                     .child(
                         text(ver.clone())
                             .font(typo::MONO_SM)
-                            .color(if active { gp.accent } else { palette::TEXT_SECONDARY }),
+                            .color(if active {
+                                gp.primary
+                            } else {
+                                palette::TEXT_SECONDARY
+                            }),
                     ),
             );
         }
         left = left.child(picker);
     }
 
-    // 3. Game Path, Saves & Prefix, Steam Cloud
-    let path_str = game.game_path;
+    let path_str = game.game_path.clone();
     left = left.child(editorial_row(
         "cfg-game-path",
         "Game Directory",
-        format!("{path_str}  ↗"),
+        path_str.clone(),
         palette::TEXT_SECONDARY,
-        move |s: &mut AppState| s.toast(format!("Opened folder: {path_str}")),
+        Some(&icons::FOLDER),
+        move |s: &mut AppState| s.open_folder(&path_str, "game folder"),
     ));
 
-    let saves_str = game.saves_path;
+    let saves_str = game.saves_path.clone();
     left = left.child(editorial_row(
         "cfg-saves-path",
         "Saves & Wine Prefix",
-        format!("{saves_str}  ↗"),
+        saves_str.clone(),
         palette::TEXT_SECONDARY,
-        move |s: &mut AppState| s.toast(format!("Opened saves: {saves_str}")),
+        Some(&icons::FOLDER),
+        move |s: &mut AppState| s.open_folder(&saves_str, "saves folder"),
     ));
 
     let (cloud_txt, cloud_col) = if s.offline_mode {
@@ -581,6 +597,7 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
         "Steam Cloud Status",
         cloud_txt,
         cloud_col,
+        None,
         move |s: &mut AppState| {
             if s.games[idx].cloud_status.is_failed() {
                 s.games[idx].cloud_status = CloudStatus::Synced;
@@ -591,11 +608,10 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
         },
     ));
 
-    // Right Column: Synopsis, Telemetry & Quick Achievement Progress
     let hltb_str = game
         .hltb_hours
         .map(|h| format!("~{h:.0} hrs"))
-        .unwrap_or_else(|| "Multiplayer".to_string());
+        .unwrap_or_else(|| "—".to_string());
     let engine_str = match game.engine_mode {
         EngineMode::ShimZeroMb => "0 MB Shim",
         EngineMode::OfficialHeadless { .. } => "Headless Steam",
@@ -606,13 +622,13 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
         .grow(1.0)
         .h_full()
         .min_w(0.0)
-        .gap(16.0)
+        .gap(14.0)
         .child(
             col()
                 .gap(6.0)
-                .child(text("ABOUT THIS TITLE").font(typo::LABEL).color(gp.accent))
+                .child(text("ABOUT THIS TITLE").font(typo::LABEL).color(gp.secondary))
                 .child(
-                    text(game.description)
+                    text(game.description.clone())
                         .font(typo::BODY)
                         .color(palette::TEXT_SECONDARY)
                         .wrap(),
@@ -623,80 +639,62 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
             row()
                 .w_full()
                 .gap(20.0)
-                .child(stat_column("PLAYTIME", format!("{:.1} hrs", game.hours_played), palette::TEXT))
+                .child(stat_column(
+                    "PLAYTIME",
+                    format!("{:.1} hrs", game.hours_played),
+                    palette::TEXT,
+                ))
                 .child(stat_column("LAST PLAYED", game.last_played.to_string(), palette::TEXT))
-                .child(stat_column("COMPLETION", hltb_str, gp.accent))
-                .child(stat_column("DISPATCH", engine_str.to_string(), palette::TEXT_SECONDARY)),
+                .child(stat_column("COMPLETION", hltb_str, gp.secondary))
+                .child(stat_column("DISPATCH", engine_str.to_string(), gp.tertiary)),
         )
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT));
 
-    // Compact Achievement Spotlight on Overview right column so there's zero dead space
+    // Compact Achievement Spotlight WITH 36x36 emblem boxes & rarity glow
     let mut ach_preview = col()
         .w_full()
-        .gap(8.0)
+        .gap(7.0)
         .child(
             row()
                 .w_full()
                 .justify_between()
                 .center_y()
-                .child(text("ACHIEVEMENT PROGRESS").font(typo::LABEL).color(palette::TEXT_MUTED))
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(svg(&icons::TROPHY, 12.0, gp.tertiary))
+                        .child(
+                            text("ACHIEVEMENT SHOWCASE")
+                                .font(typo::LABEL)
+                                .color(palette::TEXT_MUTED),
+                        ),
+                )
                 .child(
                     row()
                         .key("overview-all-ach")
                         .px(8.0)
                         .py(2.0)
+                        .gap(5.0)
+                        .center_y()
                         .radius(5.0)
                         .hover(palette::HOVER_WHITE)
                         .on_press(|s: &mut AppState| s.detail_tab = DetailTab::Achievements)
                         .child(
                             text(format!(
-                                "{} / {} Unlocked  ▸",
+                                "{} / {} Unlocked",
                                 game.unlocked_count(),
                                 game.achievements.len()
                             ))
                             .font(typo::MONO_SM)
-                            .color(gp.accent),
-                        ),
+                            .color(gp.primary),
+                        )
+                        .child(svg(&icons::EXTERNAL, 10.0, gp.primary)),
                 ),
         );
 
     for a in game.achievements.iter().take(3) {
-        ach_preview = ach_preview.child(
-            row()
-                .w_full()
-                .py(5.0)
-                .gap(10.0)
-                .center_y()
-                .justify_between()
-                .child(
-                    row()
-                        .gap(10.0)
-                        .center_y()
-                        .child(
-                            el().size(7.0, 7.0)
-                                .radius(4.0)
-                                .fill(if a.unlocked {
-                                    gp.accent
-                                } else {
-                                    palette::HAIRLINE
-                                }),
-                        )
-                        .child(
-                            text(a.title)
-                                .font(typo::ROW_TITLE)
-                                .color(if a.unlocked {
-                                    palette::TEXT
-                                } else {
-                                    palette::TEXT_MUTED
-                                }),
-                        ),
-                )
-                .child(
-                    text(format!("{:.1}% global", a.rarity_pct))
-                        .font(typo::MONO_SM)
-                        .color(palette::TEXT_MUTED),
-                ),
-        );
+        ach_preview = ach_preview.child(achievement_card_compact(a, gp));
     }
 
     right = right.child(ach_preview);
@@ -714,86 +712,248 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
         .child(right)
 }
 
-/// Tab 2: Dedicated Workshop & Mod Manager (Zero Chromium, API-driven Master/Detail view
-/// with Installed vs Discover toggle, Enable/Disable, and Uninstall Mod).
-fn workshop_tab(s: &AppState, gp: GamePalette) -> El {
+/// Tab 2: Adaptive Mods Tab:
+/// - If `game.workshop_supported`: Steam Workshop & Installed Mods browser + Mod Page sheet.
+/// - If `!game.workshop_supported`: Universal Local Mods Folder Manager (customizable folder path
+///   + `.disabled/` staging trick for Nexus/manual mod folders + Mod Page launcher).
+fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
     let game = s.selected_game();
-    let mods_folder = format!("{}/mods", game.game_path);
+    let mods_folder = game.mods_dir.clone();
     let installed_count = game.installed_mods_count();
     let total_count = game.mods.len();
 
-    let filter_pill = |label: String, mode: WorkshopFilter| {
-        let active = s.workshop_filter == mode;
-        row()
-            .key(format!("ws-filter-{mode:?}"))
-            .px(12.0)
-            .py(6.0)
-            .radius(7.0)
-            .fill(if active { gp.accent_soft } else { Color::TRANSPARENT })
-            .border(
-                1.0,
-                if active {
-                    gp.accent_border
-                } else {
-                    Color::TRANSPARENT
-                },
-            )
-            .hover(palette::HOVER_WHITE)
-            .on_press(move |s: &mut AppState| s.workshop_filter = mode)
-            .child(
-                text(label)
-                    .font(typo::BUTTON)
-                    .color(if active { gp.accent } else { palette::TEXT_SECONDARY }),
-            )
-    };
-
-    let top_controls = row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .child(
+    let top_bar = if game.workshop_supported {
+        let filter_pill = |label: String, mode: WorkshopFilter| {
+            let active = s.workshop_filter == mode;
             row()
-                .gap(6.0)
-                .child(filter_pill(
-                    format!("Installed Mods ({installed_count})"),
-                    WorkshopFilter::Installed,
-                ))
-                .child(filter_pill(
-                    if game.workshop_supported {
-                        format!("Discover Workshop ({total_count})")
-                    } else {
-                        format!("Discover Community Mods ({total_count})")
-                    },
-                    WorkshopFilter::Discover,
-                )),
-        )
-        .child(
-            row()
-                .key("btn-mods-folder")
+                .key(format!("ws-filter-{mode:?}"))
                 .px(12.0)
                 .py(6.0)
                 .radius(7.0)
-                .fill(gp.glass)
-                .border(1.0, palette::HAIRLINE)
+                .fill(if active { gp.accent_soft } else { Color::TRANSPARENT })
+                .border(
+                    1.0,
+                    if active {
+                        gp.accent_border
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
                 .hover(palette::HOVER_WHITE)
-                .on_press(move |s: &mut AppState| s.toast(format!("Opened mods folder: {mods_folder}")))
+                .on_press(move |s: &mut AppState| s.workshop_filter = mode)
                 .child(
-                    text("Open Mods Folder  ↗")
-                        .font(typo::MONO_SM)
-                        .color(palette::TEXT_SECONDARY),
-                ),
-        );
+                    text(label)
+                        .font(typo::BUTTON)
+                        .color(if active {
+                            gp.primary
+                        } else {
+                            palette::TEXT_SECONDARY
+                        }),
+                )
+        };
 
-    let visible_mods: Vec<_> = game
-        .mods
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .child(
+                row()
+                    .gap(6.0)
+                    .child(filter_pill(
+                        format!("Installed Mods ({installed_count})"),
+                        WorkshopFilter::Installed,
+                    ))
+                    .child(filter_pill(
+                        format!("Steam Workshop ({total_count})"),
+                        WorkshopFilter::Discover,
+                    )),
+            )
+            .child(
+                row()
+                    .key("btn-mods-folder")
+                    .px(12.0)
+                    .py(6.0)
+                    .gap(7.0)
+                    .center_y()
+                    .radius(7.0)
+                    .fill(gp.glass)
+                    .border(1.0, palette::HAIRLINE)
+                    .hover(palette::HOVER_WHITE)
+                    .on_press(move |s: &mut AppState| s.open_folder(&mods_folder, "mods folder"))
+                    .child(svg(&icons::FOLDER, 12.0, gp.primary))
+                    .child(
+                        text("Open Mods Folder")
+                            .font(typo::MONO_SM)
+                            .color(palette::TEXT),
+                    ),
+            )
+    } else if s.editing_mods_dir {
+        // Inline custom Mods Folder path editor for non-Workshop / Nexus titles
+        row()
+            .key("mods-dir-editor")
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .child(svg(&icons::FOLDER, 14.0, gp.primary))
+            .child(
+                row()
+                    .grow(1.0)
+                    .h(36.0)
+                    .px(12.0)
+                    .center_y()
+                    .radius(8.0)
+                    .fill(gp.glass_strong)
+                    .border(1.0, gp.accent_border)
+                    .child(
+                        text_input(&s.mods_dir_input, typo::MONO_SM)
+                            .key("mods-dir-field")
+                            .single_line()
+                            .w_full()
+                            .color(palette::TEXT)
+                            .placeholder("/path/to/game/mods", palette::TEXT_MUTED)
+                            .on_edit(|s: &mut AppState| &mut s.mods_dir_input)
+                            .on_submit(|s: &mut AppState, _| s.save_mods_dir()),
+                    ),
+            )
+            .child(
+                row()
+                    .px(12.0)
+                    .py(6.0)
+                    .radius(7.0)
+                    .fill(gp.primary)
+                    .on_press(|s: &mut AppState| s.save_mods_dir())
+                    .child(text("Save Folder").font(typo::BADGE).color(gp.accent_ink)),
+            )
+            .child(
+                row()
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(7.0)
+                    .hover(palette::HOVER_WHITE)
+                    .on_press(|s: &mut AppState| s.editing_mods_dir = false)
+                    .child(
+                        text("Cancel")
+                            .font(typo::BADGE)
+                            .color(palette::TEXT_SECONDARY),
+                    ),
+            )
+    } else {
+        // Universal Local / Nexus Mod Folder Bar
+        let mf_open = mods_folder.clone();
+        row()
+            .key("local-mods-bar")
+            .w_full()
+            .px(14.0)
+            .py(9.0)
+            .gap(12.0)
+            .center_y()
+            .justify_between()
+            .radius(10.0)
+            .fill(gp.glass)
+            .border(1.0, palette::HAIRLINE)
+            .child(
+                row()
+                    .gap(10.0)
+                    .center_y()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(svg(&icons::FOLDER, 14.0, gp.primary))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text("NO STEAM WORKSHOP — UNIVERSAL LOCAL / NEXUS MOD FOLDER")
+                                    .font(typo::LABEL)
+                                    .color(gp.primary),
+                            )
+                            .child(
+                                text(format!(
+                                    "{mods_folder}  (Toggling moves folders to/from .disabled/)"
+                                ))
+                                .font(typo::MONO_SM)
+                                .color(palette::TEXT_SECONDARY)
+                                .truncate(),
+                            ),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        row()
+                            .key("btn-set-mods-dir")
+                            .px(10.0)
+                            .py(5.0)
+                            .radius(6.0)
+                            .fill(gp.glass_strong)
+                            .border(1.0, palette::HAIRLINE)
+                            .hover(gp.accent_soft)
+                            .on_press(|s: &mut AppState| {
+                                let cur = s.selected_game().mods_dir.clone();
+                                s.mods_dir_input = rune::TextEdit::new(&cur);
+                                s.mods_dir_input.focused = true;
+                                s.editing_mods_dir = true;
+                            })
+                            .child(
+                                text("Set Folder")
+                                    .font(typo::BADGE)
+                                    .color(palette::TEXT),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .key("btn-rescan-mods")
+                            .px(10.0)
+                            .py(5.0)
+                            .radius(6.0)
+                            .fill(gp.glass_strong)
+                            .border(1.0, palette::HAIRLINE)
+                            .hover(gp.accent_soft)
+                            .on_press(|s: &mut AppState| s.rescan_local_mods())
+                            .child(text("Rescan").font(typo::BADGE).color(gp.secondary)),
+                    )
+                    .child(
+                        row()
+                            .key("btn-open-local-mods")
+                            .px(12.0)
+                            .py(5.0)
+                            .gap(6.0)
+                            .center_y()
+                            .radius(6.0)
+                            .fill(gp.primary)
+                            .hover(gp.primary.alpha(0.88))
+                            .on_press(move |s: &mut AppState| {
+                                s.open_folder(&mf_open, "mods folder")
+                            })
+                            .child(svg(&icons::EXTERNAL, 11.0, gp.accent_ink))
+                            .child(
+                                text("Open Mods Folder")
+                                    .font(typo::BADGE)
+                                    .color(gp.accent_ink),
+                            ),
+                    ),
+            )
+    };
+
+    let unified_mods = collect_display_mods(game);
+    let visible_mods: Vec<_> = unified_mods
         .iter()
-        .filter(|m| match s.workshop_filter {
-            WorkshopFilter::Installed => m.installed,
-            WorkshopFilter::Discover => true,
+        .filter(|m| {
+            if !game.workshop_supported {
+                true
+            } else {
+                match s.workshop_filter {
+                    WorkshopFilter::Installed => m.installed,
+                    WorkshopFilter::Discover => true,
+                }
+            }
         })
         .collect();
 
-    let mut list = col().key("workshop-list").w_full().gap(4.0);
+    let mut list = col().key("workshop-list").w_full().gap(5.0);
     if visible_mods.is_empty() {
         list = list.child(
             col()
@@ -801,14 +961,15 @@ fn workshop_tab(s: &AppState, gp: GamePalette) -> El {
                 .py(24.0)
                 .gap(8.0)
                 .child(
-                    text("No mods installed for this title yet.")
+                    text("No mod folders detected yet.")
                         .font(typo::ROW_TITLE_ACTIVE)
                         .color(palette::TEXT_SECONDARY),
                 )
                 .child(
-                    text("Switch to 'Discover Workshop' above to browse and install mods directly via API.")
+                    text("Drop any Nexus mod folder, archive, or plugin into your Mods Folder above and click Rescan — toggle switches move mods in/out of .disabled/ instantly.")
                         .font(typo::BODY)
-                        .color(palette::TEXT_MUTED),
+                        .color(palette::TEXT_MUTED)
+                        .wrap(),
                 ),
         );
     } else {
@@ -836,6 +997,10 @@ fn workshop_tab(s: &AppState, gp: GamePalette) -> El {
                     )
                     .hover(palette::HOVER_WHITE)
                     .on_press(move |s: &mut AppState| s.selected_mod_id = Some(mid))
+                    .on_double_press(move |s: &mut AppState| {
+                        s.selected_mod_id = Some(mid);
+                        s.mod_page_open = true;
+                    })
                     .child(
                         col()
                             .grow(1.0)
@@ -846,13 +1011,14 @@ fn workshop_tab(s: &AppState, gp: GamePalette) -> El {
                                     .gap(8.0)
                                     .center_y()
                                     .child(
-                                        text(m.title)
+                                        text(m.title.clone())
                                             .font(typo::ROW_TITLE_ACTIVE)
                                             .color(palette::TEXT)
                                             .truncate(),
                                     )
+                                    .child(svg(&icons::STAR, 10.0, palette::UPDATE_AMBER))
                                     .child(
-                                        text(format!("★ {}", m.rating))
+                                        text(m.rating.clone())
                                             .font(typo::MONO_SM)
                                             .color(palette::UPDATE_AMBER),
                                     ),
@@ -879,37 +1045,34 @@ fn workshop_tab(s: &AppState, gp: GamePalette) -> El {
                             .child(
                                 row()
                                     .key(format!("mod-uninst-{mid}"))
-                                    .px(8.0)
-                                    .py(4.0)
+                                    .padding(6.0)
                                     .radius(6.0)
                                     .hover(palette::DANGER_RED_BG)
                                     .on_press(move |s: &mut AppState| s.uninstall_mod(mid))
-                                    .child(
-                                        text("Uninstall")
-                                            .font(typo::BADGE)
-                                            .color(palette::DANGER_RED),
-                                    ),
+                                    .child(svg(&icons::TRASH, 12.0, palette::DANGER_RED)),
                             )
                     } else {
                         row()
                             .key(format!("mod-inst-{mid}"))
-                            .px(12.0)
+                            .px(11.0)
                             .py(5.0)
+                            .gap(5.0)
+                            .center_y()
                             .radius(6.0)
-                            .fill(gp.accent)
+                            .fill(gp.primary)
                             .on_press(move |s: &mut AppState| s.install_mod(mid))
-                            .child(text("+ Install").font(typo::BADGE).color(gp.accent_ink))
+                            .child(svg(&icons::PLUS, 10.0, gp.accent_ink))
+                            .child(text("Install").font(typo::BADGE).color(gp.accent_ink))
                     }),
             );
         }
     }
 
-    // Right Column: Selected Mod Detail Inspector (Zero-Chromium Workshop Page)
     let active_mod = s
         .selected_mod_id
-        .and_then(|id| game.mods.iter().find(|m| m.id == id))
+        .and_then(|id| unified_mods.iter().find(|m| m.id == id))
         .or_else(|| visible_mods.first().copied())
-        .or_else(|| game.mods.first());
+        .or_else(|| unified_mods.first());
 
     let inspector = if let Some(m) = active_mod {
         let mid = m.id;
@@ -918,19 +1081,16 @@ fn workshop_tab(s: &AppState, gp: GamePalette) -> El {
             .grow(0.85)
             .h_full()
             .min_w(0.0)
-            .gap(14.0)
+            .gap(12.0)
             .child(
                 row()
                     .gap(8.0)
                     .center_y()
-                    .child(
-                        text(m.category)
-                            .font(typo::BADGE)
-                            .color(gp.accent),
-                    )
+                    .child(text(m.category.clone()).font(typo::BADGE).color(gp.primary))
                     .child(text("·").font(typo::MONO_SM).color(palette::TEXT_MUTED))
+                    .child(svg(&icons::STAR, 11.0, palette::UPDATE_AMBER))
                     .child(
-                        text(format!("★ {} Rating", m.rating))
+                        text(format!("{} Rating", m.rating))
                             .font(typo::MONO_SM)
                             .color(palette::UPDATE_AMBER),
                     )
@@ -942,22 +1102,49 @@ fn workshop_tab(s: &AppState, gp: GamePalette) -> El {
                     ),
             )
             .child(
-                text(m.title)
+                text(m.title.clone())
                     .font(typo::STAT_BIG)
                     .color(palette::TEXT)
                     .wrap(),
             )
             .child(
-                text(format!("Created by {}", m.author))
+                text(format!("Author: {}", m.author))
                     .font(typo::MONO_SM)
                     .color(palette::TEXT_MUTED),
             )
             .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
             .child(
-                text(m.summary)
+                text(m.summary.clone())
                     .font(typo::BODY)
                     .color(palette::TEXT_SECONDARY)
                     .wrap(),
+            )
+            .child(
+                row()
+                    .key("btn-open-mod-page")
+                    .w_full()
+                    .h(38.0)
+                    .px(14.0)
+                    .gap(8.0)
+                    .center_y()
+                    .justify_between()
+                    .radius(8.0)
+                    .fill(gp.glass_strong)
+                    .border(1.0, gp.secondary.alpha(0.45))
+                    .hover(gp.accent_soft)
+                    .on_press(|s: &mut AppState| s.mod_page_open = true)
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(svg(&icons::GLOBE, 13.0, gp.secondary))
+                            .child(
+                                text("Open Mod Page & Guide")
+                                    .font(typo::BUTTON)
+                                    .color(palette::TEXT),
+                            ),
+                    )
+                    .child(svg(&icons::EXTERNAL, 11.0, gp.secondary)),
             )
             .child(spacer())
             .child(if m.installed {
@@ -967,34 +1154,46 @@ fn workshop_tab(s: &AppState, gp: GamePalette) -> El {
                         row()
                             .key("insp-toggle-mod")
                             .h(40.0)
-                            .px(18.0)
-                            .center()
+                            .px(16.0)
+                            .gap(8.0)
+                            .center_y()
                             .radius(8.0)
                             .fill(gp.accent_soft)
                             .border(1.0, gp.accent_border)
                             .on_press(move |s: &mut AppState| s.toggle_mod(mid))
+                            .child(svg(
+                                if m.enabled {
+                                    &icons::CHECK
+                                } else {
+                                    &icons::PLAY
+                                },
+                                12.0,
+                                gp.primary,
+                            ))
                             .child(
                                 text(if m.enabled {
-                                    "✓  Enabled in Load Order"
+                                    "Enabled in Mods Folder"
                                 } else {
-                                    "Disabled — Click to Enable"
+                                    "Staged in .disabled/ — Enable"
                                 })
                                 .font(typo::BUTTON)
-                                .color(gp.accent),
+                                .color(gp.primary),
                             ),
                     )
                     .child(
                         row()
                             .key("insp-uninstall-mod")
                             .h(40.0)
-                            .px(16.0)
-                            .center()
+                            .px(14.0)
+                            .gap(7.0)
+                            .center_y()
                             .radius(8.0)
                             .fill(palette::DANGER_RED_BG)
                             .border(1.0, palette::DANGER_RED.alpha(0.5))
                             .on_press(move |s: &mut AppState| s.uninstall_mod(mid))
+                            .child(svg(&icons::TRASH, 12.0, palette::DANGER_RED))
                             .child(
-                                text("Uninstall Mod")
+                                text("Uninstall")
                                     .font(typo::BUTTON)
                                     .color(palette::DANGER_RED),
                             ),
@@ -1004,20 +1203,24 @@ fn workshop_tab(s: &AppState, gp: GamePalette) -> El {
                     .key("insp-install-mod")
                     .h(42.0)
                     .px(22.0)
-                    .center()
+                    .gap(8.0)
+                    .center_y()
                     .radius(8.0)
-                    .fill(gp.accent)
+                    .fill(gp.primary)
                     .on_press(move |s: &mut AppState| s.install_mod(mid))
+                    .child(svg(&icons::DOWNLOAD, 13.0, gp.accent_ink))
                     .child(
-                        text(format!("↓  Install Mod ({} MB)", m.size_mb))
+                        text(format!("Install Mod ({} MB)", m.size_mb))
                             .font(typo::CTA_LARGE)
                             .color(gp.accent_ink),
                     )
             })
     } else {
-        col()
-            .grow(0.85)
-            .child(text("No Workshop entries available.").font(typo::BODY).color(palette::TEXT_MUTED))
+        col().grow(0.85).child(
+            text("Select a mod entry to inspect details.")
+                .font(typo::BODY)
+                .color(palette::TEXT_MUTED),
+        )
     };
 
     col()
@@ -1028,7 +1231,7 @@ fn workshop_tab(s: &AppState, gp: GamePalette) -> El {
         .pt(6.0)
         .gap(14.0)
         .transition(Transition::scale(0.99))
-        .child(top_controls)
+        .child(top_bar)
         .child(
             row()
                 .w_full()
@@ -1045,7 +1248,232 @@ fn workshop_tab(s: &AppState, gp: GamePalette) -> El {
         )
 }
 
-/// Tab 3: Full Achievements Progression View
+fn collect_display_mods(game: &crate::model::GameEntry) -> Vec<crate::model::WorkshopMod> {
+    if !game.workshop_supported && !game.local_mods.is_empty() {
+        return game
+            .local_mods
+            .iter()
+            .map(|lm| crate::model::WorkshopMod {
+                id: lm.id,
+                title: lm.name.clone(),
+                author: "Local / Nexus".to_string(),
+                category: if lm.is_dir {
+                    "Mod Folder".to_string()
+                } else {
+                    "Mod File".to_string()
+                },
+                rating: if lm.enabled {
+                    "Active".to_string()
+                } else {
+                    "Disabled".to_string()
+                },
+                summary: format!(
+                    "Managed locally at {}.\nToggle moves this entry cleanly between the active mods directory and .disabled/ without deleting files.",
+                    lm.path.display()
+                ),
+                guide_notes: String::new(),
+                size_mb: lm.size_mb.max(1),
+                installed: true,
+                enabled: lm.enabled,
+                workshop_url: String::new(),
+            })
+            .collect();
+    }
+    game.mods.clone()
+}
+
+/// Full In-App Mod Page Sheet (Screenshots banner, installation & load-order guide,
+/// plus direct button to open external Steam Workshop / Nexus guide in browser).
+fn mod_full_page_sheet(s: &AppState, gp: GamePalette) -> El {
+    let game = s.selected_game();
+    let unified = collect_display_mods(game);
+    let Some(m) = s
+        .selected_mod_id
+        .and_then(|id| unified.iter().find(|m| m.id == id))
+        .or_else(|| unified.first())
+    else {
+        return el();
+    };
+    let mid = m.id;
+
+    let sheet = col()
+        .key("mod-page-sheet")
+        .w(780.0)
+        .h(520.0)
+        .padding(24.0)
+        .gap(14.0)
+        .radius(16.0)
+        .fill(gp.glass_strong)
+        .border_gradient(1.5, gp.primary.alpha(0.75), gp.tertiary.alpha(0.45))
+        .backdrop_blur(22.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    row()
+                        .gap(10.0)
+                        .center_y()
+                        .child(svg(&icons::GLOBE, 15.0, gp.primary))
+                        .child(
+                            text(format!("{}  //  MOD PAGE & GUIDE", m.category.to_uppercase()))
+                                .font(typo::LABEL)
+                                .color(gp.primary),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("close-mod-sheet")
+                        .padding(6.0)
+                        .radius(6.0)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.mod_page_open = false)
+                        .child(svg(&icons::CLOSE, 13.0, palette::TEXT_SECONDARY)),
+                ),
+        )
+        // Preview Banner Showcase inside the Mod Page
+        .child(
+            el().w_full()
+                .h(168.0)
+                .radius(11.0)
+                .clip_rounded(11.0)
+                .child(
+                    el().w_full()
+                        .h_full()
+                        .pixels_fit(&game.banner, SurfaceFit::Fill),
+                )
+                .child(
+                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .linear_gradient(
+                            180.0,
+                            [
+                                (0.0, rgba(0, 0, 0, 35)),
+                                (1.0, gp.bg_deep.alpha(0.92)),
+                            ],
+                        ),
+                )
+                .child(
+                    col()
+                        .pin(Some(18.0), None, Some(18.0), Some(14.0))
+                        .gap(4.0)
+                        .child(text(m.title.clone()).font(typo::STAT_BIG).color(palette::TEXT))
+                        .child(
+                            text(format!(
+                                "by {}  ·  {} MB  ·  Rating {}",
+                                m.author, m.size_mb, m.rating
+                            ))
+                            .font(typo::MONO_SM)
+                            .color(palette::TEXT_SECONDARY),
+                        ),
+                ),
+        )
+        .child(
+            col()
+                .gap(8.0)
+                .grow(1.0)
+                .child(text("OVERVIEW & INSTALLATION GUIDE").font(typo::LABEL).color(gp.secondary))
+                .child(
+                    text(m.summary.clone())
+                        .font(typo::BODY)
+                        .color(palette::TEXT_SECONDARY)
+                        .wrap(),
+                )
+                .child(
+                    text(format!(
+                        "Managed path: {}/{}\nDisabling moves this mod cleanly into .disabled/ without touching game files or requiring a reinstall.",
+                        game.mods_dir, m.title
+                    ))
+                    .font(typo::MONO_SM)
+                    .color(palette::TEXT_MUTED)
+                    .wrap(),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    row()
+                        .key("btn-mod-external-browser")
+                        .h(40.0)
+                        .px(16.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(8.0)
+                        .fill(gp.glass)
+                        .border(1.0, palette::HAIRLINE)
+                        .hover(gp.accent_soft)
+                        .on_press(move |s: &mut AppState| s.open_mod_external_page(mid))
+                        .child(svg(&icons::EXTERNAL, 12.0, gp.secondary))
+                        .child(
+                            text("Open Full Screenshots & Guide in Browser")
+                                .font(typo::BUTTON)
+                                .color(palette::TEXT),
+                        ),
+                )
+                .child(if m.installed {
+                    row()
+                        .gap(10.0)
+                        .child(
+                            row()
+                                .h(40.0)
+                                .px(16.0)
+                                .center()
+                                .radius(8.0)
+                                .fill(gp.primary)
+                                .on_press(move |s: &mut AppState| s.toggle_mod(mid))
+                                .child(
+                                    text(if m.enabled { "Disable Mod" } else { "Enable Mod" })
+                                        .font(typo::BUTTON)
+                                        .color(gp.accent_ink),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .h(40.0)
+                                .px(14.0)
+                                .gap(6.0)
+                                .center_y()
+                                .radius(8.0)
+                                .fill(palette::DANGER_RED_BG)
+                                .on_press(move |s: &mut AppState| s.uninstall_mod(mid))
+                                .child(svg(&icons::TRASH, 12.0, palette::DANGER_RED))
+                                .child(
+                                    text("Uninstall")
+                                        .font(typo::BUTTON)
+                                        .color(palette::DANGER_RED),
+                                ),
+                        )
+                } else {
+                    row()
+                        .h(40.0)
+                        .px(20.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(8.0)
+                        .fill(gp.primary)
+                        .on_press(move |s: &mut AppState| s.install_mod(mid))
+                        .child(svg(&icons::DOWNLOAD, 12.0, gp.accent_ink))
+                        .child(
+                            text("Install Mod")
+                                .font(typo::BUTTON)
+                                .color(gp.accent_ink),
+                        )
+                }),
+        );
+
+    el().key("mod-sheet-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(rgba(5, 7, 11, 182))
+        .center()
+        .child(sheet)
+}
+
+/// Tab 3: Achievements View — every achievement displays its 48x48 artwork/symbol emblem box
+/// and a visual effect scaled by global rarity (<10% Mythic, <25% Epic, <50% Rare, >=50% Normal).
 fn achievements_tab(s: &AppState, gp: GamePalette) -> El {
     let game = s.selected_game();
     let total = game.achievements.len();
@@ -1065,12 +1493,13 @@ fn achievements_tab(s: &AppState, gp: GamePalette) -> El {
         .justify_between()
         .child(
             row()
-                .gap(14.0)
+                .gap(12.0)
                 .center_y()
+                .child(svg(&icons::TROPHY, 18.0, gp.primary))
                 .child(
                     text(format!("{:.0}%", pct * 100.0))
                         .font(typo::STAT_BIG)
-                        .color(gp.accent),
+                        .color(gp.primary),
                 )
                 .child(
                     text(format!("{unlocked} of {total} Achievements Unlocked"))
@@ -1079,81 +1508,35 @@ fn achievements_tab(s: &AppState, gp: GamePalette) -> El {
                 ),
         )
         .child(
-            el().w(bar_w)
-                .h(6.0)
-                .radius(3.0)
-                .fill(palette::HAIRLINE)
-                .clip_rounded(3.0)
+            row()
+                .gap(14.0)
+                .center_y()
                 .child(
-                    el().w(fill_w)
+                    text("<10% Mythic   ·   <25% Epic   ·   <50% Rare")
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT_MUTED),
+                )
+                .child(
+                    el().w(bar_w)
                         .h(6.0)
                         .radius(3.0)
-                        .fill(gp.accent),
+                        .fill(palette::HAIRLINE)
+                        .clip_rounded(3.0)
+                        .child(
+                            el().w(fill_w)
+                                .h(6.0)
+                                .radius(3.0)
+                                .linear_gradient(
+                                    90.0,
+                                    [(0.0, gp.primary), (1.0, gp.secondary)],
+                                ),
+                        ),
                 ),
         );
 
-    let mut list = col().w_full().gap(8.0);
+    let mut list = col().w_full().gap(9.0);
     for a in &game.achievements {
-        list = list.child(
-            row()
-                .key(format!("ach-full-{}", a.id))
-                .w_full()
-                .py(10.0)
-                .gap(14.0)
-                .center_y()
-                .justify_between()
-                .child(
-                    row()
-                        .gap(14.0)
-                        .center_y()
-                        .child(
-                            el().w(3.0)
-                                .h(32.0)
-                                .radius(2.0)
-                                .fill(if a.unlocked {
-                                    gp.accent
-                                } else {
-                                    palette::HAIRLINE
-                                }),
-                        )
-                        .child(
-                            col()
-                                .gap(2.0)
-                                .child(
-                                    text(a.title)
-                                        .font(typo::ROW_TITLE_ACTIVE)
-                                        .color(if a.unlocked {
-                                            palette::TEXT
-                                        } else {
-                                            palette::TEXT_MUTED
-                                        }),
-                                )
-                                .child(
-                                    text(a.desc)
-                                        .font(typo::BODY)
-                                        .color(palette::TEXT_SECONDARY),
-                                ),
-                        ),
-                )
-                .child(
-                    col()
-                        .gap(2.0)
-                        .child(
-                            text(if a.unlocked { "UNLOCKED" } else { "LOCKED" })
-                                .font(typo::BADGE)
-                                .color(if a.unlocked {
-                                    gp.accent
-                                } else {
-                                    palette::TEXT_MUTED
-                                }),
-                        )
-                        .child(
-                            text(format!("{:.1}% of players", a.rarity_pct))
-                                .font(typo::MONO_SM)
-                                .color(palette::TEXT_MUTED),
-                        ),
-                ),
-        );
+        list = list.child(achievement_card_full(a, gp));
     }
 
     col()
@@ -1173,13 +1556,214 @@ fn achievements_tab(s: &AppState, gp: GamePalette) -> El {
         )
 }
 
+fn achievement_card_compact(a: &Achievement, gp: GamePalette) -> El {
+    let tier = a.rarity_tier();
+    let emblem_box = el()
+        .size(34.0, 34.0)
+        .radius(7.0)
+        .clip_rounded(7.0)
+        .border(1.0, rarity_accent_color(tier, gp).alpha(0.55))
+        .child(el().w_full().h_full().pixels_fit(&a.emblem, SurfaceFit::Fill));
+
+    row()
+        .w_full()
+        .py(4.0)
+        .px(8.0)
+        .gap(10.0)
+        .center_y()
+        .justify_between()
+        .radius(8.0)
+        .fill(match tier {
+            RarityTier::MythicUnder10 if a.unlocked => palette::RARITY_MYTHIC_BG,
+            RarityTier::EpicUnder25 if a.unlocked => palette::RARITY_EPIC_BG,
+            RarityTier::RareUnder50 if a.unlocked => palette::RARITY_RARE_BG,
+            _ => Color::TRANSPARENT,
+        })
+        .child(
+            row()
+                .gap(10.0)
+                .center_y()
+                .child(emblem_box)
+                .child(
+                    text(a.title.clone())
+                        .font(typo::ROW_TITLE)
+                        .color(if a.unlocked {
+                            palette::TEXT
+                        } else {
+                            palette::TEXT_MUTED
+                        }),
+                ),
+        )
+        .child(
+            text(format!("{:.1}%", a.rarity_pct))
+                .font(typo::MONO_SM)
+                .color(rarity_accent_color(tier, gp)),
+        )
+}
+
+/// Full achievement card with 48x48 artwork/emblem box and 4-tier rarity visual effects:
+/// - `<10%`: Golden prismatic gradient fill + top-lit gold border + aura shadow + sparkle crest
+/// - `<25%`: Amethyst-violet shimmer gradient + violet border + soft violet glow
+/// - `<50%`: Electric-cyan border gradient + subtle cyan glow
+/// - `>=50%`: Clean normal card, no special effect
+fn achievement_card_full(a: &Achievement, gp: GamePalette) -> El {
+    let tier = a.rarity_tier();
+    let accent = rarity_accent_color(tier, gp);
+
+    let emblem_box = el()
+        .size(48.0, 48.0)
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .border(
+            1.5,
+            if a.unlocked {
+                accent.alpha(0.80)
+            } else {
+                palette::HAIRLINE
+            },
+        )
+        .child(
+            el().w_full()
+                .h_full()
+                .pixels_fit(&a.emblem, SurfaceFit::Fill)
+                .opacity(if a.unlocked { 1.0 } else { 0.48 }),
+        );
+
+    let mut right_meta = col().gap(4.0);
+    if let Some(badge) = tier.badge_text() {
+        right_meta = right_meta.child(
+            row()
+                .px(8.0)
+                .py(2.5)
+                .gap(5.0)
+                .center_y()
+                .radius(999.0)
+                .fill(accent.alpha(0.18))
+                .border(1.0, accent.alpha(0.50))
+                .child(if matches!(tier, RarityTier::MythicUnder10) {
+                    svg(&icons::SPARKLE, 10.0, accent)
+                } else {
+                    svg(&icons::TROPHY, 10.0, accent)
+                })
+                .child(text(badge).font(typo::BADGE).color(accent)),
+        );
+    }
+    right_meta = right_meta.child(
+        text(format!(
+            "{}  ·  {:.1}% global",
+            if a.unlocked { "UNLOCKED" } else { "LOCKED" },
+            a.rarity_pct
+        ))
+        .font(typo::MONO_SM)
+        .color(if a.unlocked {
+            palette::TEXT_SECONDARY
+        } else {
+            palette::TEXT_MUTED
+        }),
+    );
+
+    let mut card = row()
+        .key(format!("ach-full-{}", a.id))
+        .w_full()
+        .px(14.0)
+        .py(11.0)
+        .gap(14.0)
+        .center_y()
+        .justify_between()
+        .radius(11.0);
+
+    card = match tier {
+        RarityTier::MythicUnder10 => card
+            .linear_gradient(
+                95.0,
+                [
+                    (0.0, rgba(255, 204, 56, 42)),
+                    (0.45, gp.glass.alpha(0.72)),
+                    (1.0, rgba(244, 114, 182, 28)),
+                ],
+            )
+            .border_gradient(1.5, palette::RARITY_MYTHIC_GOLD, gp.secondary.alpha(0.65))
+            .shadow(0.0, 18.0, palette::RARITY_MYTHIC_GOLD.alpha(0.22)),
+        RarityTier::EpicUnder25 => card
+            .linear_gradient(
+                95.0,
+                [
+                    (0.0, rgba(196, 118, 255, 36)),
+                    (0.55, gp.glass.alpha(0.70)),
+                    (1.0, rgba(56, 189, 248, 20)),
+                ],
+            )
+            .border_gradient(1.5, palette::RARITY_EPIC_VIOLET, gp.tertiary.alpha(0.50))
+            .shadow(0.0, 14.0, palette::RARITY_EPIC_VIOLET.alpha(0.18)),
+        RarityTier::RareUnder50 => card
+            .fill(rgba(56, 198, 248, 18))
+            .border_gradient(
+                1.0,
+                palette::RARITY_RARE_CYAN.alpha(0.65),
+                palette::RARITY_RARE_CYAN.alpha(0.20),
+            )
+            .shadow(0.0, 10.0, palette::RARITY_RARE_CYAN.alpha(0.12)),
+        RarityTier::Common => card.fill(gp.glass).border(1.0, palette::HAIRLINE_SOFT),
+    };
+
+    card.child(
+        row()
+            .gap(14.0)
+            .center_y()
+            .grow(1.0)
+            .min_w(0.0)
+            .child(emblem_box)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(
+                        text(a.title.clone())
+                            .font(typo::ROW_TITLE_ACTIVE)
+                            .color(if a.unlocked {
+                                palette::TEXT
+                            } else {
+                                palette::TEXT_MUTED
+                            }),
+                    )
+                    .child(
+                        text(a.desc.clone())
+                            .font(typo::BODY)
+                            .color(palette::TEXT_SECONDARY)
+                            .truncate(),
+                    ),
+            ),
+    )
+    .child(right_meta)
+}
+
+fn rarity_accent_color(tier: RarityTier, gp: GamePalette) -> Color {
+    match tier {
+        RarityTier::MythicUnder10 => palette::RARITY_MYTHIC_GOLD,
+        RarityTier::EpicUnder25 => palette::RARITY_EPIC_VIOLET,
+        RarityTier::RareUnder50 => palette::RARITY_RARE_CYAN,
+        RarityTier::Common => gp.primary,
+    }
+}
+
 fn editorial_row(
     key: &'static str,
     label: &'static str,
     value: String,
     accent: Color,
+    trailing_icon: Option<&'static rune::Icon>,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
+    let mut val_row = row()
+        .gap(7.0)
+        .center_y()
+        .min_w(0.0)
+        .child(text(value).font(typo::MONO_SM).color(accent).truncate());
+    if let Some(ic) = trailing_icon {
+        val_row = val_row.child(svg(ic, 12.0, accent));
+    }
+
     col()
         .key(key)
         .w_full()
@@ -1197,7 +1781,7 @@ fn editorial_row(
                 .press(palette::PRESS_WHITE)
                 .on_press(on_press)
                 .child(text(label).font(typo::ROW_TITLE).color(palette::TEXT))
-                .child(text(value).font(typo::MONO_SM).color(accent).truncate()),
+                .child(val_row),
         )
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
 }

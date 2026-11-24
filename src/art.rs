@@ -3,6 +3,7 @@ use image::{DynamicImage, GenericImageView};
 use rune::Pixels;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub struct GameArt {
     pub banner: Pixels,
@@ -10,9 +11,74 @@ pub struct GameArt {
     pub palette: GamePalette,
 }
 
-/// Load official high-resolution Steam hero artwork (`library_hero_2x.jpg` / `library_hero.jpg`)
-/// and official transparent `logo.png` from local Steam `librarycache` (including nested SHA-1 folders),
-/// dynamically extracting the game's dominant color palette from the image pixels.
+static AURORA_PIXELS: OnceLock<Pixels> = OnceLock::new();
+
+pub fn get_aurora_surface() -> &'static Pixels {
+    AURORA_PIXELS.get_or_init(Pixels::new)
+}
+
+/// Render the 3-color liquid-crystal Aurora backdrop (ported from `agy-notch-rune` / `rust-blade`),
+/// blending the game's 3 Matugen hues (`primary`, `secondary`, `tertiary`) with organic sine-wave ribbons.
+pub fn update_aurora_surface(colors: &[[f32; 3]; 3], base_deep: [f32; 3], phase: f32) {
+    let surf = get_aurora_surface();
+    let (w, h) = (320u32, 200u32);
+    let mut data = vec![0u8; (w * h * 4) as usize];
+
+    let c0 = colors[0];
+    let c1 = colors[1];
+    let c2 = colors[2];
+
+    for py in 0..h {
+        let ny = py as f32 / h as f32;
+        let y = ny * 2.0 - 1.0;
+        for px in 0..w {
+            let nx = px as f32 / w as f32;
+            let x = nx * 2.0 - 1.0;
+
+            let warp_x = x * 2.10 + (y * 1.85 + phase * 0.62).sin() * 0.65;
+            let warp_y = y * 1.65 + (x * 1.75 - phase * 0.48).cos() * 0.54;
+
+            let w0 = ((warp_x * 1.25 + phase * 0.80 + warp_y * 1.1).sin() * 0.5 + 0.5).powf(1.2);
+            let w1 = ((warp_x * 1.65 - phase * 0.66 + (warp_y * 1.45 + phase * 0.35).cos()).sin()
+                * 0.5
+                + 0.5)
+                .powf(1.25);
+            let w2 = (((x - 0.28) * 1.95 + (y * 1.6 + phase * 0.98).sin()).cos() * 0.5 + 0.5)
+                .powf(1.3);
+
+            let b0 = ((1.0 - nx) * 0.85 + 0.24) * w0;
+            let b1 = (1.0 - (nx - 0.5).abs() * 1.25).max(0.22) * w1;
+            let b2 = (nx * 0.85 + 0.24) * w2;
+            let sum_b = (b0 + b1 + b2).max(0.001);
+
+            let mut r = (c0[0] * b0 + c1[0] * b1 + c2[0] * b2) / sum_b;
+            let mut g = (c0[1] * b0 + c1[1] * b1 + c2[1] * b2) / sum_b;
+            let mut b = (c0[2] * b0 + c1[2] * b1 + c2[2] * b2) / sum_b;
+
+            let ribbon = (0.36 + 0.64 * (w0 * 0.40 + w1 * 0.42 + w2 * 0.34)).clamp(0.30, 1.0);
+            let core_blend = 0.66;
+            r = r * (1.0 - core_blend) + base_deep[0] * core_blend;
+            g = g * (1.0 - core_blend) + base_deep[1] * core_blend;
+            b = b * (1.0 - core_blend) + base_deep[2] * core_blend;
+
+            r = (r * (0.78 + 0.24 * ribbon)).clamp(0.0, 255.0);
+            g = (g * (0.78 + 0.24 * ribbon)).clamp(0.0, 255.0);
+            b = (b * (0.78 + 0.24 * ribbon)).clamp(0.0, 255.0);
+
+            let idx = ((py * w + px) * 4) as usize;
+            data[idx] = r as u8;
+            data[idx + 1] = g as u8;
+            data[idx + 2] = b as u8;
+            data[idx + 3] = 255;
+        }
+    }
+
+    surf.set(w, h, data);
+}
+
+/// Load official high-resolution Steam hero artwork and transparent `logo.png`
+/// from local Steam `librarycache` or `~/.cache/steam-rust/art/<appid>/`,
+/// extracting a 3-color Matugen triad palette (`primary`, `secondary`, `tertiary`).
 pub fn load_game_art(appid: u32, fallback_colors: [[u8; 3]; 3], seed: u32) -> GameArt {
     let logo = try_load_steam_logo(appid);
 
@@ -25,7 +91,16 @@ pub fn load_game_art(appid: u32, fallback_colors: [[u8; 3]; 3], seed: u32) -> Ga
     }
 
     let banner = generate_banner(fallback_colors, seed);
-    let palette = GamePalette::from_rgb(fallback_colors[2], fallback_colors[0]);
+    let palette = GamePalette::from_matugen_triad(
+        fallback_colors[2],
+        fallback_colors[1],
+        [
+            fallback_colors[2][0].saturating_add(30),
+            fallback_colors[1][1].saturating_add(45),
+            fallback_colors[2][2].saturating_add(35),
+        ],
+        fallback_colors[0],
+    );
     GameArt {
         banner,
         logo,
@@ -33,28 +108,33 @@ pub fn load_game_art(appid: u32, fallback_colors: [[u8; 3]; 3], seed: u32) -> Ga
     }
 }
 
-fn find_in_librarycache(appid: u32, filenames: &[&str]) -> Option<PathBuf> {
+pub fn find_in_librarycache(appid: u32, filenames: &[&str]) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let base = PathBuf::from(home).join(".local/share/Steam/appcache/librarycache");
-    let app_dir = base.join(appid.to_string());
+    let home_path = PathBuf::from(&home);
 
-    for name in filenames {
-        // 1. Direct file inside <appid>/<name>
-        let direct = app_dir.join(name);
-        if direct.is_file() {
-            return Some(direct);
-        }
-        // 2. Flat legacy file <appid>_<name>
-        let flat = base.join(format!("{appid}_{name}"));
-        if flat.is_file() {
-            return Some(flat);
-        }
-        // 3. Nested SHA-1 subdirectory <appid>/<sha1>/<name>
-        if let Ok(entries) = fs::read_dir(&app_dir) {
-            for entry in entries.flatten() {
-                let candidate = entry.path().join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
+    // Check both Steam's librarycache and our downloaded CDN cache
+    let bases = [
+        home_path.join(".local/share/Steam/appcache/librarycache"),
+        home_path.join(".cache/steam-rust/art"),
+    ];
+
+    for base in &bases {
+        let app_dir = base.join(appid.to_string());
+        for name in filenames {
+            let direct = app_dir.join(name);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            let flat = base.join(format!("{appid}_{name}"));
+            if flat.is_file() {
+                return Some(flat);
+            }
+            if let Ok(entries) = fs::read_dir(&app_dir) {
+                for entry in entries.flatten() {
+                    let candidate = entry.path().join(name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
                 }
             }
         }
@@ -73,9 +153,8 @@ fn try_load_steam_hero(appid: u32, fallback_colors: [[u8; 3]; 3]) -> Option<(Pix
         ],
     )?;
     let img = image::open(&path).ok()?;
-    let palette = extract_palette_from_image(&img, fallback_colors);
+    let palette = extract_matugen_palette(&img, fallback_colors);
 
-    // Keep full high resolution (up to 1920x620) so both Tier 1 and full-screen Tier 2 stay razor-sharp
     let (w, _h) = img.dimensions();
     let rgba = if w > 1920 {
         img.resize(1920, 620, image::imageops::FilterType::Lanczos3)
@@ -111,15 +190,18 @@ fn load_transparent_logo(path: &Path) -> Option<Pixels> {
     Some(p)
 }
 
-/// Sample pixels across the hero image to extract a vibrant accent color and a rich dark base tint.
-fn extract_palette_from_image(img: &DynamicImage, fallback: [[u8; 3]; 3]) -> GamePalette {
+/// Matugen-inspired multi-hue extractor:
+/// Quantizes the hero image into 18 hue bins and picks 3 distinct chroma peaks
+/// (`primary`, `secondary`, `tertiary`) separated in hue angle so the Aurora and UI
+/// reflect multiple real colors from the game's artwork instead of a single flat tint.
+fn extract_matugen_palette(img: &DynamicImage, fallback: [[u8; 3]; 3]) -> GamePalette {
     let rgba = img.to_rgba8();
     let (w, h) = (rgba.width().max(1), rgba.height().max(1));
-    let step_x = (w / 36).max(1);
-    let step_y = (h / 20).max(1);
+    let step_x = (w / 40).max(1);
+    let step_y = (h / 24).max(1);
 
-    // 12 hue buckets: accumulate (weight, sum_r, sum_g, sum_b)
-    let mut buckets = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); 12];
+    // 18 hue buckets (20 degrees each): (weight, sum_r, sum_g, sum_b)
+    let mut buckets = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); 18];
     let mut dark_sum = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
 
     for y in (0..h).step_by(step_y as usize) {
@@ -136,15 +218,14 @@ fn extract_palette_from_image(img: &DynamicImage, fallback: [[u8; 3]; 3]) -> Gam
                 d / (1.0 - (2.0 * l - 1.0).abs()).max(0.01)
             };
 
-            if l > 0.06 && l < 0.35 && s > 0.12 {
+            if l > 0.05 && l < 0.34 && s > 0.10 {
                 dark_sum.0 += 1.0;
                 dark_sum.1 += px[0] as f32;
                 dark_sum.2 += px[1] as f32;
                 dark_sum.3 += px[2] as f32;
             }
 
-            // Favor saturated mid-bright colors for the primary accent
-            if s > 0.22 && l > 0.24 && l < 0.82 {
+            if s > 0.18 && l > 0.20 && l < 0.85 {
                 let hue = if d < 0.001 {
                     0.0
                 } else if (max_c - r).abs() < 0.001 {
@@ -154,8 +235,8 @@ fn extract_palette_from_image(img: &DynamicImage, fallback: [[u8; 3]; 3]) -> Gam
                 } else {
                     60.0 * (((r - g) / d) + 4.0)
                 };
-                let idx = ((hue / 30.0) as usize).min(11);
-                let weight = s * s * (1.0 - (l - 0.55).abs());
+                let idx = ((hue / 20.0) as usize).min(17);
+                let weight = (s * 1.35).powi(2) * (1.0 - (l - 0.54).abs());
                 buckets[idx].0 += weight;
                 buckets[idx].1 += px[0] as f32 * weight;
                 buckets[idx].2 += px[1] as f32 * weight;
@@ -164,20 +245,45 @@ fn extract_palette_from_image(img: &DynamicImage, fallback: [[u8; 3]; 3]) -> Gam
         }
     }
 
-    let best = buckets
+    // Rank all buckets by weight and select up to 3 distinct hue peaks
+    let mut ranked: Vec<(usize, f32, [u8; 3])> = buckets
         .iter()
-        .copied()
-        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-        .unwrap_or((0.0, 0.0, 0.0, 0.0));
+        .enumerate()
+        .filter(|(_, b)| b.0 > 0.15)
+        .map(|(i, b)| {
+            let rgb = boost_vibrance([
+                (b.1 / b.0).clamp(0.0, 255.0) as u8,
+                (b.2 / b.0).clamp(0.0, 255.0) as u8,
+                (b.3 / b.0).clamp(0.0, 255.0) as u8,
+            ]);
+            (i, b.0, rgb)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-    let accent_rgb = if best.0 > 0.5 {
-        let r = (best.1 / best.0).clamp(0.0, 255.0);
-        let g = (best.2 / best.0).clamp(0.0, 255.0);
-        let b = (best.3 / best.0).clamp(0.0, 255.0);
-        boost_vibrance([r as u8, g as u8, b as u8])
-    } else {
-        fallback[2]
-    };
+    let primary = ranked.first().map(|x| x.2).unwrap_or(fallback[2]);
+    let primary_bin = ranked.first().map(|x| x.0).unwrap_or(0);
+
+    // Pick secondary at least 2 hue bins (~40 deg) away from primary
+    let secondary_entry = ranked
+        .iter()
+        .skip(1)
+        .find(|(bin, _, _)| hue_bin_dist(*bin, primary_bin) >= 2)
+        .or_else(|| ranked.get(1));
+    let secondary = secondary_entry
+        .map(|x| x.2)
+        .unwrap_or_else(|| rotate_rgb(primary, 1));
+    let secondary_bin = secondary_entry.map(|x| x.0).unwrap_or((primary_bin + 4) % 18);
+
+    // Pick tertiary distinct from both primary and secondary
+    let tertiary = ranked
+        .iter()
+        .skip(1)
+        .find(|(bin, _, _)| {
+            hue_bin_dist(*bin, primary_bin) >= 2 && hue_bin_dist(*bin, secondary_bin) >= 2
+        })
+        .map(|x| x.2)
+        .unwrap_or_else(|| rotate_rgb(primary, 2));
 
     let deep_rgb = if dark_sum.0 > 4.0 {
         [
@@ -189,19 +295,114 @@ fn extract_palette_from_image(img: &DynamicImage, fallback: [[u8; 3]; 3]) -> Gam
         fallback[0]
     };
 
-    GamePalette::from_rgb(accent_rgb, deep_rgb)
+    GamePalette::from_matugen_triad(primary, secondary, tertiary, deep_rgb)
+}
+
+fn hue_bin_dist(a: usize, b: usize) -> usize {
+    let diff = a.abs_diff(b);
+    diff.min(18 - diff)
+}
+
+fn rotate_rgb(rgb: [u8; 3], shift: usize) -> [u8; 3] {
+    match shift % 3 {
+        1 => [
+            ((rgb[0] as u16 * 2 + rgb[2] as u16) / 3) as u8,
+            ((rgb[1] as u16 * 2 + rgb[0] as u16) / 3) as u8,
+            ((rgb[2] as u16 * 2 + rgb[1] as u16) / 3) as u8,
+        ],
+        _ => [
+            ((rgb[0] as u16 + rgb[1] as u16 * 2) / 3) as u8,
+            ((rgb[1] as u16 + rgb[2] as u16 * 2) / 3) as u8,
+            ((rgb[2] as u16 + rgb[0] as u16 * 2) / 3) as u8,
+        ],
+    }
 }
 
 fn boost_vibrance(rgb: [u8; 3]) -> [u8; 3] {
     let [r, g, b] = [rgb[0] as f32, rgb[1] as f32, rgb[2] as f32];
     let max_c = r.max(g).max(b).max(1.0);
-    let target_max = max_c.max(195.0);
+    let target_max = max_c.max(198.0);
     let scale = target_max / max_c;
     [
-        (r * scale).clamp(45.0, 250.0) as u8,
-        (g * scale).clamp(45.0, 250.0) as u8,
-        (b * scale).clamp(45.0, 250.0) as u8,
+        (r * scale).clamp(48.0, 250.0) as u8,
+        (g * scale).clamp(48.0, 250.0) as u8,
+        (b * scale).clamp(48.0, 250.0) as u8,
     ]
+}
+
+/// Generate a crisp 48x48 achievement emblem artwork box colored by its rarity tier
+/// and achievement ID so every achievement always displays a distinct visual crest.
+pub fn generate_achievement_emblem(id: u32, rarity_pct: f32, unlocked: bool) -> Pixels {
+    let (w, h) = (48u32, 48u32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+
+    let (core_rgb, rim_rgb) = if !unlocked {
+        ([58.0, 64.0, 76.0], [92.0, 102.0, 118.0])
+    } else if rarity_pct < 10.0 {
+        // Mythic Gold (<10%)
+        ([255.0, 196.0, 46.0], [255.0, 238.0, 148.0])
+    } else if rarity_pct < 25.0 {
+        // Epic Violet (<25%)
+        ([188.0, 104.0, 255.0], [234.0, 184.0, 255.0])
+    } else if rarity_pct < 50.0 {
+        // Rare Cyan (<50%)
+        ([48.0, 194.0, 248.0], [164.0, 236.0, 255.0])
+    } else {
+        // Common Emerald/Slate
+        ([64.0, 196.0, 148.0], [148.0, 228.0, 196.0])
+    };
+
+    let seed = (id as f32) * 1.73 + 0.5;
+    let folds = 3.0 + (id % 4) as f32;
+
+    for y in 0..h {
+        let ny = (y as f32 / h as f32) * 2.0 - 1.0;
+        for x in 0..w {
+            let nx = (x as f32 / w as f32) * 2.0 - 1.0;
+            let r = (nx * nx + ny * ny).sqrt();
+            let angle = ny.atan2(nx);
+
+            // Background dark jewel gradient
+            let bg_glow = (1.0 - r.clamp(0.0, 1.0)).powf(1.6);
+            let mut cr = 14.0 + core_rgb[0] * 0.24 * bg_glow;
+            let mut cg = 17.0 + core_rgb[1] * 0.24 * bg_glow;
+            let mut cb = 24.0 + core_rgb[2] * 0.24 * bg_glow;
+
+            // Inner geometric star/crest sigil
+            let petal = 0.44 + 0.14 * (angle * folds + seed).cos();
+            let ring = (r - petal).abs();
+            let sigil = (1.0 - (ring / 0.11).clamp(0.0, 1.0)).powf(1.8);
+
+            // Central diamond core
+            let diamond = (nx.abs() + ny.abs()) * 0.72;
+            let center = (1.0 - (diamond / 0.24).clamp(0.0, 1.0)).powf(1.5);
+
+            // Outer metallic ring
+            let outer_ring = (1.0 - ((r - 0.78).abs() / 0.06).clamp(0.0, 1.0)).powf(2.0) * 0.65;
+
+            let crest = (sigil + center * 0.9 + outer_ring).clamp(0.0, 1.0);
+            cr = lerp(cr, rim_rgb[0], crest);
+            cg = lerp(cg, rim_rgb[1], crest);
+            cb = lerp(cb, rim_rgb[2], crest);
+
+            // Extra mythic sparkle highlights for <10% rarity
+            if unlocked && rarity_pct < 10.0 {
+                let sp = ((nx * 7.0 + seed).sin() * (ny * 7.0 - seed).cos()).powi(6);
+                cr += sp * 95.0;
+                cg += sp * 85.0;
+                cb += sp * 55.0;
+            }
+
+            rgba.push(cr.clamp(0.0, 255.0) as u8);
+            rgba.push(cg.clamp(0.0, 255.0) as u8);
+            rgba.push(cb.clamp(0.0, 255.0) as u8);
+            rgba.push(255);
+        }
+    }
+
+    let p = Pixels::new();
+    p.set(w, h, rgba);
+    p
 }
 
 pub fn generate_banner(palette: [[u8; 3]; 3], seed: u32) -> Pixels {

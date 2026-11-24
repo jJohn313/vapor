@@ -14,53 +14,65 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
     rgba(r, g, b, 255)
 }
 
-/// Dynamic per-game color theme extracted from the game's official hero artwork.
-/// Shifts the entire UI mood (background tint, glass glow, accent buttons, hairlines)
-/// to match the currently selected game.
+/// Matugen-style multi-color Material You token set extracted per game:
+/// probes 3 distinct dominant hues (`primary`, `secondary`, `tertiary`) from the game's
+/// hero artwork and drives the 3-ribbon Aurora background + UI surface tokens.
 #[derive(Clone, Copy, Debug)]
 pub struct GamePalette {
     pub bg_deep: Color,
     pub bg_stage: Color,
     pub glass: Color,
     pub glass_strong: Color,
+    pub primary: Color,
+    pub secondary: Color,
+    pub tertiary: Color,
     pub accent: Color,
     pub accent_soft: Color,
     pub accent_border: Color,
     pub accent_ink: Color,
+    pub aurora_rgb: [[f32; 3]; 3],
 }
 
 impl GamePalette {
-    pub fn from_rgb(accent_rgb: [u8; 3], deep_rgb: [u8; 3]) -> Self {
-        let [ar, ag, ab] = accent_rgb;
+    pub fn from_matugen_triad(
+        primary_rgb: [u8; 3],
+        secondary_rgb: [u8; 3],
+        tertiary_rgb: [u8; 3],
+        deep_rgb: [u8; 3],
+    ) -> Self {
+        let [pr, pg, pb] = primary_rgb;
+        let [sr, sg, sb] = secondary_rgb;
+        let [tr, tg, tb] = tertiary_rgb;
         let [dr, dg, db] = deep_rgb;
 
-        // Ensure deep background is rich and dark but noticeably tinted by the game's hue
         let bg_deep = rgb(
-            ((dr as u16 * 4 + ar as u16) / 14).clamp(7, 26) as u8,
-            ((dg as u16 * 4 + ag as u16) / 14).clamp(9, 28) as u8,
-            ((db as u16 * 4 + ab as u16) / 14).clamp(13, 34) as u8,
+            ((dr as u16 * 5 + pr as u16) / 16).clamp(7, 24) as u8,
+            ((dg as u16 * 5 + pg as u16) / 16).clamp(9, 26) as u8,
+            ((db as u16 * 5 + pb as u16) / 16).clamp(13, 32) as u8,
         );
         let bg_stage = rgb(
-            ((dr as u16 * 3 + ar as u16) / 10).clamp(11, 36) as u8,
-            ((dg as u16 * 3 + ag as u16) / 10).clamp(13, 38) as u8,
-            ((db as u16 * 3 + ab as u16) / 10).clamp(18, 46) as u8,
+            ((dr as u16 * 3 + pr as u16 + sr as u16 / 2) / 11).clamp(11, 36) as u8,
+            ((dg as u16 * 3 + pg as u16 + sg as u16 / 2) / 11).clamp(13, 38) as u8,
+            ((db as u16 * 3 + pb as u16 + sb as u16 / 2) / 11).clamp(18, 46) as u8,
         );
         let glass = rgba(
-            ((bg_stage.r * 255.0) as u8).saturating_add(6),
-            ((bg_stage.g * 255.0) as u8).saturating_add(6),
-            ((bg_stage.b * 255.0) as u8).saturating_add(8),
-            158,
+            ((bg_stage.r * 255.0) as u8).saturating_add(8),
+            ((bg_stage.g * 255.0) as u8).saturating_add(8),
+            ((bg_stage.b * 255.0) as u8).saturating_add(10),
+            154,
         );
         let glass_strong = rgba(
-            ((bg_stage.r * 255.0) as u8).saturating_add(10),
-            ((bg_stage.g * 255.0) as u8).saturating_add(10),
-            ((bg_stage.b * 255.0) as u8).saturating_add(14),
-            205,
+            ((bg_stage.r * 255.0) as u8).saturating_add(12),
+            ((bg_stage.g * 255.0) as u8).saturating_add(12),
+            ((bg_stage.b * 255.0) as u8).saturating_add(16),
+            204,
         );
 
-        let accent = rgb(ar, ag, ab);
-        let lum = 0.299 * (ar as f32) + 0.587 * (ag as f32) + 0.114 * (ab as f32);
-        let accent_ink = if lum > 152.0 {
+        let primary = rgb(pr, pg, pb);
+        let secondary = rgb(sr, sg, sb);
+        let tertiary = rgb(tr, tg, tb);
+        let lum = 0.299 * (pr as f32) + 0.587 * (pg as f32) + 0.114 * (pb as f32);
+        let accent_ink = if lum > 150.0 {
             rgb(10, 12, 16)
         } else {
             rgb(248, 250, 252)
@@ -71,10 +83,18 @@ impl GamePalette {
             bg_stage,
             glass,
             glass_strong,
-            accent,
-            accent_soft: rgba(ar, ag, ab, 36),
-            accent_border: rgba(ar, ag, ab, 96),
+            primary,
+            secondary,
+            tertiary,
+            accent: primary,
+            accent_soft: rgba(pr, pg, pb, 38),
+            accent_border: rgba(pr, pg, pb, 102),
             accent_ink,
+            aurora_rgb: [
+                [pr as f32, pg as f32, pb as f32],
+                [sr as f32, sg as f32, sb as f32],
+                [tr as f32, tg as f32, tb as f32],
+            ],
         }
     }
 }
@@ -100,6 +120,14 @@ pub mod palette {
     pub const UPDATE_AMBER_BG: Color = rgba(251, 191, 36, 30);
     pub const DANGER_RED: Color = rgb(248, 113, 113);
     pub const DANGER_RED_BG: Color = rgba(248, 113, 113, 32);
+
+    // 4-Tier Achievement Rarity Accents
+    pub const RARITY_MYTHIC_GOLD: Color = rgb(255, 204, 56);
+    pub const RARITY_MYTHIC_BG: Color = rgba(255, 204, 56, 32);
+    pub const RARITY_EPIC_VIOLET: Color = rgb(196, 118, 255);
+    pub const RARITY_EPIC_BG: Color = rgba(196, 118, 255, 30);
+    pub const RARITY_RARE_CYAN: Color = rgb(56, 198, 248);
+    pub const RARITY_RARE_BG: Color = rgba(56, 198, 248, 28);
 }
 
 pub mod typo {

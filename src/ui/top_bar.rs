@@ -1,10 +1,11 @@
+use crate::icons::{self, svg};
 use crate::model::{AppState, format_eta};
 use crate::theme::{palette, typo};
 use rune::{El, Spring, col, el, row, spacer, text};
 
 /// Sleek floating top bar rendered across both Library and Detail views
 /// whenever a download queue or an active game session is present.
-/// Supports Pause / Resume (`⏸` / `▶`), Cancel (`×`), and `+N` queue counter.
+/// Uses pure vector SVG icons (zero emojis).
 pub fn top_strip(s: &AppState) -> Option<El> {
     if s.download_queue.is_empty() && s.active_session.is_none() {
         return None;
@@ -21,9 +22,9 @@ pub fn top_strip(s: &AppState) -> Option<El> {
         let (state_word, state_color, state_bg) = if paused {
             ("PAUSED", palette::UPDATE_AMBER, palette::UPDATE_AMBER_BG)
         } else if job.is_install {
-            ("INSTALLING", gp.accent, gp.accent_soft)
+            ("INSTALLING", gp.primary, gp.accent_soft)
         } else {
-            ("UPDATING", gp.accent, gp.accent_soft)
+            ("UPDATING", gp.primary, gp.accent_soft)
         };
 
         let pct_label = format!("{:>4.1}%", pct * 100.0);
@@ -55,7 +56,7 @@ pub fn top_strip(s: &AppState) -> Option<El> {
             .center_y()
             .radius(11.0)
             .fill(gp.glass_strong)
-            .border(1.0, state_color.alpha(0.42))
+            .border_gradient(1.0, state_color.alpha(0.55), gp.secondary.alpha(0.35))
             .backdrop_blur(16.0)
             .child(
                 row()
@@ -65,7 +66,7 @@ pub fn top_strip(s: &AppState) -> Option<El> {
                     .fill(state_bg)
                     .center_y()
                     .gap(6.0)
-                    .child(el().size(6.0, 6.0).radius(3.0).fill(state_color))
+                    .child(svg(&icons::DOWNLOAD, 11.0, state_color))
                     .child(text(state_word).font(typo::BADGE).color(state_color)),
             )
             .child(
@@ -111,20 +112,27 @@ pub fn top_strip(s: &AppState) -> Option<El> {
             );
         }
 
-        // Pause / Resume toggle button
+        // Vector SVG Pause / Resume button + Vector Close button
         dl_row = dl_row
             .child(
                 row()
                     .key("dl-pause-resume")
                     .px(10.0)
-                    .py(4.0)
+                    .py(5.0)
+                    .gap(6.0)
+                    .center_y()
                     .radius(6.0)
                     .fill(palette::HOVER_WHITE)
                     .hover(gp.accent_soft)
                     .press(palette::PRESS_WHITE)
                     .on_press(|s: &mut AppState| s.toggle_pause_downloads())
+                    .child(svg(
+                        if paused { &icons::PLAY } else { &icons::PAUSE },
+                        11.0,
+                        palette::TEXT,
+                    ))
                     .child(
-                        text(if paused { "▶ Resume" } else { "⏸ Pause" })
+                        text(if paused { "Resume" } else { "Pause" })
                             .font(typo::BADGE)
                             .color(palette::TEXT),
                     ),
@@ -132,13 +140,12 @@ pub fn top_strip(s: &AppState) -> Option<El> {
             .child(
                 row()
                     .key("dl-cancel")
-                    .px(8.0)
-                    .py(4.0)
+                    .padding(6.0)
                     .radius(6.0)
                     .hover(palette::DANGER_RED_BG)
                     .press(palette::PRESS_WHITE)
                     .on_press(|s: &mut AppState| s.cancel_current_download())
-                    .child(text("×").font(typo::BUTTON).color(palette::TEXT_SECONDARY)),
+                    .child(svg(&icons::CLOSE, 12.0, palette::TEXT_SECONDARY)),
             );
 
         bar = bar.child(dl_row);
@@ -159,7 +166,7 @@ pub fn top_strip(s: &AppState) -> Option<El> {
             .fill(gp.glass_strong)
             .border(1.0, palette::PLAYABLE_GREEN.alpha(0.45))
             .backdrop_blur(16.0)
-            .child(el().size(7.0, 7.0).radius(4.0).fill(palette::PLAYABLE_GREEN))
+            .child(svg(&icons::DOT, 10.0, palette::PLAYABLE_GREEN))
             .child(text("ACTIVE").font(typo::BADGE).color(palette::PLAYABLE_GREEN))
             .child(text(sess.title.clone()).font(typo::ROW_TITLE_ACTIVE).color(palette::TEXT))
             .child(

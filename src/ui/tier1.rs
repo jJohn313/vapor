@@ -1,9 +1,12 @@
+use crate::icons::{self, svg};
 use crate::model::{
     AppState, CloudStatus, EngineMode, FilterMode, GameEntry, InstallState, format_players,
 };
 use crate::theme::{GamePalette, palette, rgba, typo};
 use crate::ui::top_bar::top_strip;
-use rune::{Color, El, ScrollSpec, Spring, SurfaceFit, Transition, col, el, row, spacer, text, text_input};
+use rune::{
+    Color, El, ScrollSpec, Spring, SurfaceFit, Transition, col, el, row, spacer, text, text_input,
+};
 
 pub fn view(s: &AppState) -> El {
     let gp = s.selected_game().palette;
@@ -12,16 +15,10 @@ pub fn view(s: &AppState) -> El {
         .key("tier1-root")
         .w_full()
         .h_full()
-        .fill(gp.bg_deep);
+        .fill(gp.bg_deep.alpha(0.55));
 
     if let Some(strip) = top_strip(s) {
-        outer = outer.child(
-            el().w_full()
-                .px(18.0)
-                .pt(14.0)
-                .pb(4.0)
-                .child(strip),
-        );
+        outer = outer.child(el().w_full().px(18.0).pt(14.0).pb(4.0).child(strip));
     }
 
     let body = row()
@@ -43,6 +40,10 @@ pub fn view(s: &AppState) -> El {
 
 fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
     let filtered = s.filtered_indices();
+    let acc_label = s
+        .active_account()
+        .map(|a| a.persona_name.clone())
+        .unwrap_or_else(|| "Sign In".to_string());
 
     let header = row()
         .key("library-header")
@@ -51,45 +52,78 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
         .justify_between()
         .child(
             row()
-                .gap(8.0)
+                .gap(7.0)
                 .center_y()
+                // 3 Matugen palette swatches (primary, secondary, tertiary)
                 .child(
-                    el().size(8.0, 8.0)
+                    el().size(7.0, 7.0)
                         .radius(4.0)
-                        .fill(gp.accent)
+                        .fill(gp.primary)
+                        .motion(Spring::new(0.4, 0.2)),
+                )
+                .child(
+                    el().size(7.0, 7.0)
+                        .radius(4.0)
+                        .fill(gp.secondary)
+                        .motion(Spring::new(0.4, 0.2)),
+                )
+                .child(
+                    el().size(7.0, 7.0)
+                        .radius(4.0)
+                        .fill(gp.tertiary)
                         .motion(Spring::new(0.4, 0.2)),
                 )
                 .child(text("STEAM").font(typo::LABEL).color(palette::TEXT)),
         )
         .child(
             row()
-                .key("offline-pill")
-                .px(8.0)
-                .py(3.0)
-                .radius(999.0)
-                .fill(if s.offline_mode {
-                    palette::UPDATE_AMBER_BG
-                } else {
-                    palette::PLAYABLE_GREEN_BG
-                })
-                .hover(palette::HOVER_WHITE)
-                .on_press(|s: &mut AppState| {
-                    s.offline_mode = !s.offline_mode;
-                    let m = if s.offline_mode {
-                        "Offline mode enabled"
-                    } else {
-                        "Online mode active"
-                    };
-                    s.toast(m.into());
-                })
+                .gap(6.0)
+                .center_y()
                 .child(
-                    text(if s.offline_mode { "OFFLINE" } else { "ONLINE" })
-                        .font(typo::BADGE)
-                        .color(if s.offline_mode {
-                            palette::UPDATE_AMBER
+                    row()
+                        .key("account-pill")
+                        .px(8.0)
+                        .py(3.0)
+                        .gap(5.0)
+                        .center_y()
+                        .radius(999.0)
+                        .fill(gp.glass_strong)
+                        .border(1.0, gp.accent_border)
+                        .hover(gp.accent_soft)
+                        .on_press(|s: &mut AppState| s.account_modal_open = true)
+                        .child(svg(&icons::USER, 11.0, gp.primary))
+                        .child(text(acc_label).font(typo::MONO_SM).color(palette::TEXT)),
+                )
+                .child(
+                    row()
+                        .key("offline-pill")
+                        .px(7.0)
+                        .py(3.0)
+                        .radius(999.0)
+                        .fill(if s.offline_mode {
+                            palette::UPDATE_AMBER_BG
                         } else {
-                            palette::PLAYABLE_GREEN
-                        }),
+                            palette::PLAYABLE_GREEN_BG
+                        })
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| {
+                            s.offline_mode = !s.offline_mode;
+                            let m = if s.offline_mode {
+                                "Offline mode enabled"
+                            } else {
+                                "Online mode active"
+                            };
+                            s.toast(m.into());
+                        })
+                        .child(
+                            text(if s.offline_mode { "OFF" } else { "ON" })
+                                .font(typo::BADGE)
+                                .color(if s.offline_mode {
+                                    palette::UPDATE_AMBER
+                                } else {
+                                    palette::PLAYABLE_GREEN
+                                }),
+                        ),
                 ),
         );
 
@@ -103,14 +137,14 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
         .radius(8.0)
         .fill(gp.glass)
         .border(1.0, palette::HAIRLINE_SOFT)
-        .child(text("⌕").font(typo::BODY).color(palette::TEXT_MUTED))
+        .child(svg(&icons::SEARCH, 12.0, palette::TEXT_MUTED))
         .child(
             text_input(&s.search, typo::BODY)
                 .key("library-search")
                 .single_line()
                 .grow(1.0)
                 .color(palette::TEXT)
-                .placeholder("Search titles…", palette::TEXT_MUTED)
+                .placeholder("Search library…", palette::TEXT_MUTED)
                 .on_edit(|s: &mut AppState| &mut s.search),
         );
 
@@ -127,7 +161,7 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
             .child(
                 text(label)
                     .font(typo::BADGE)
-                    .color(if active { gp.accent } else { palette::TEXT_MUTED }),
+                    .color(if active { gp.primary } else { palette::TEXT_MUTED }),
             )
     };
 
@@ -142,9 +176,13 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
                 .child(filter_tab("INSTALLED", FilterMode::Installed)),
         )
         .child(
-            text(format!("{:.0} GB", s.total_installed_gb()))
-                .font(typo::MONO_SM)
-                .color(palette::TEXT_MUTED),
+            text(format!(
+                "{} titles · {:.0} GB",
+                filtered.len(),
+                s.total_installed_gb()
+            ))
+            .font(typo::MONO_SM)
+            .color(palette::TEXT_MUTED),
         );
 
     let mut list = col().key("game-list").w_full().gap(2.0);
@@ -182,28 +220,25 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
             })
             .press(palette::PRESS_WHITE)
             .on_press(move |s: &mut AppState| s.select_game(idx))
-            .on_double_press(move |s: &mut AppState| s.open_tier2(idx));
-
-        // Slim active vertical indicator bar instead of a full 4-sided box border
-        item = item.child(
-            el().w(2.5)
-                .h(if is_selected { 16.0 } else { 0.0 })
-                .radius(2.0)
-                .fill(gp.accent)
-                .motion(Spring::new(0.35, 0.2)),
-        );
-
-        item = item.child(
-            text(game.title)
-                .font(if is_selected {
-                    typo::ROW_TITLE_ACTIVE
-                } else {
-                    typo::ROW_TITLE
-                })
-                .color(title_color)
-                .grow(1.0)
-                .truncate(),
-        );
+            .on_double_press(move |s: &mut AppState| s.open_tier2(idx))
+            .child(
+                el().w(2.5)
+                    .h(if is_selected { 16.0 } else { 0.0 })
+                    .radius(2.0)
+                    .fill(gp.primary)
+                    .motion(Spring::new(0.35, 0.2)),
+            )
+            .child(
+                text(game.title.clone())
+                    .font(if is_selected {
+                        typo::ROW_TITLE_ACTIVE
+                    } else {
+                        typo::ROW_TITLE
+                    })
+                    .color(title_color)
+                    .grow(1.0)
+                    .truncate(),
+            );
 
         if let Some(glyph) = row_status_indicator(game, queue_pos, gp) {
             item = item.child(glyph);
@@ -215,27 +250,28 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
     let footer = row()
         .w_full()
         .pt(8.0)
-        .gap(10.0)
+        .gap(8.0)
         .center_y()
-        .child(text("●").font(typo::MONO_SM).color(palette::PLAYABLE_GREEN))
+        .child(svg(&icons::DOT, 9.0, palette::PLAYABLE_GREEN))
         .child(text("Ready").font(typo::MONO_SM).color(palette::TEXT_MUTED))
-        .child(text("▲").font(typo::MONO_SM).color(palette::UPDATE_AMBER))
+        .child(svg(&icons::UPDATE, 9.0, palette::UPDATE_AMBER))
         .child(text("Update").font(typo::MONO_SM).color(palette::TEXT_MUTED))
         .child(spacer())
         .child(
-            text("2× click / ↩ Expand")
+            text("2× click / Enter Expand")
                 .font(typo::MONO_SM)
                 .color(palette::TEXT_MUTED),
         );
 
     col()
         .key("left-pane")
-        .w(292.0)
+        .w(296.0)
         .h_full()
         .px(16.0)
         .py(16.0)
         .gap(10.0)
-        .fill(gp.bg_stage.alpha(0.55))
+        .fill(gp.bg_deep.alpha(0.62))
+        .backdrop_blur(14.0)
         .child(header)
         .child(search_bar)
         .child(controls)
@@ -263,7 +299,7 @@ fn row_status_indicator(
                     .radius(5.0)
                     .fill(gp.accent_soft)
                     .border(1.0, gp.accent_border)
-                    .child(text("current").font(typo::BADGE).color(gp.accent)),
+                    .child(text("current").font(typo::BADGE).color(gp.primary)),
             );
         }
         return Some(
@@ -279,42 +315,37 @@ fn row_status_indicator(
     }
 
     match game.install_state {
-        InstallState::Playable => Some(
-            text("●")
-                .font(typo::MONO_SM)
-                .color(palette::PLAYABLE_GREEN),
-        ),
-        InstallState::UpdateRequired { .. } => Some(
-            text("▲")
-                .font(typo::MONO_SM)
-                .color(palette::UPDATE_AMBER),
-        ),
+        InstallState::Playable => Some(svg(&icons::DOT, 10.0, palette::PLAYABLE_GREEN)),
+        InstallState::UpdateRequired { .. } => {
+            Some(svg(&icons::UPDATE, 10.0, palette::UPDATE_AMBER))
+        }
         InstallState::Uninstalled { .. } => None,
     }
 }
 
-/// Borderless atmospheric right showcase:
-/// - Upper 54%: Full-bleed hero artwork (`El::matched`) with transparent logo overlay,
-///   in-game player counter pill, and bold Horizon Action Bar.
-/// - Lower 46%: Open editorial 2-column layout sitting directly on the game-tinted ambient surface
-///   (zero "box-in-a-box" cards).
 fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
     let idx = s.selected_idx;
     let game = s.selected_game();
     let hero_id = format!("hero-{}", game.appid);
     let queue_pos = s.queue_position(game.appid);
 
-    let (cta_label, cta_bg, cta_fg) = match (game.install_state, queue_pos) {
+    let (cta_icon, cta_label, cta_bg, cta_fg) = match (game.install_state, queue_pos) {
         (_, Some(0)) => (
             if s.downloads_paused {
-                "▶  Resume Download"
+                &icons::PLAY
+            } else {
+                &icons::PAUSE
+            },
+            if s.downloads_paused {
+                "Resume Download"
             } else {
                 "Downloading (current)"
             },
             gp.glass_strong,
-            gp.accent,
+            gp.primary,
         ),
         (_, Some(n)) => (
+            &icons::DOWNLOAD,
             match n {
                 1 => "Queued #1",
                 2 => "Queued #2",
@@ -324,28 +355,26 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
             palette::UPDATE_AMBER_BG,
             palette::UPDATE_AMBER,
         ),
-        (InstallState::Playable, None) => ("▶   Play", gp.accent, gp.accent_ink),
-        (InstallState::UpdateRequired { .. }, None) => ("▲   Update", palette::UPDATE_AMBER, rgb_dark()),
-        (InstallState::Uninstalled { .. }, None) => ("↓   Install", gp.accent, gp.accent_ink),
+        (InstallState::Playable, None) => (&icons::PLAY, "Play", gp.primary, gp.accent_ink),
+        (InstallState::UpdateRequired { .. }, None) => {
+            (&icons::UPDATE, "Update", palette::UPDATE_AMBER, rgb_dark())
+        }
+        (InstallState::Uninstalled { .. }, None) => {
+            (&icons::DOWNLOAD, "Install", gp.primary, gp.accent_ink)
+        }
     };
 
     let title_block = if let Some(logo) = &game.logo {
         col()
             .gap(8.0)
-            .child(
-                el().w(310.0)
-                    .h(112.0)
-                    .pixels_fit(logo, SurfaceFit::Fit),
-            )
+            .child(el().w(310.0).h(112.0).pixels_fit(logo, SurfaceFit::Fit))
     } else {
-        col()
-            .gap(6.0)
-            .child(
-                text(game.title)
-                    .font(typo::HERO_DISPLAY)
-                    .color(palette::TEXT)
-                    .truncate(),
-            )
+        col().gap(6.0).child(
+            text(game.title.clone())
+                .font(typo::HERO_DISPLAY)
+                .color(palette::TEXT)
+                .truncate(),
+        )
     };
 
     let engine_tag = match game.engine_mode {
@@ -364,7 +393,6 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                 .h_full()
                 .pixels_fit(&game.banner, SurfaceFit::Fill),
         )
-        // Smooth atmospheric gradient melting into `gp.bg_deep` at the bottom edge
         .child(
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .linear_gradient(
@@ -372,12 +400,11 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                     [
                         (0.0, rgba(0, 0, 0, 18)),
                         (0.45, gp.bg_deep.alpha(0.32)),
-                        (0.82, gp.bg_deep.alpha(0.86)),
-                        (1.0, gp.bg_deep),
+                        (0.82, gp.bg_deep.alpha(0.82)),
+                        (1.0, gp.bg_deep.alpha(0.94)),
                     ],
                 ),
         )
-        // Floating top-right metadata tags on the artwork
         .child(
             row()
                 .pin(None, Some(18.0), Some(24.0), None)
@@ -392,7 +419,7 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                         .backdrop_blur(12.0)
                         .gap(6.0)
                         .center_y()
-                        .child(el().size(6.0, 6.0).radius(3.0).fill(palette::PLAYABLE_GREEN))
+                        .child(svg(&icons::DOT, 8.0, palette::PLAYABLE_GREEN))
                         .child(
                             text(format!("{} In-Game", format_players(game.live_players)))
                                 .font(typo::MONO_SM)
@@ -413,7 +440,6 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                         ),
                 ),
         )
-        // Bottom horizon: Official Logo / Title + Metadata + Action Ribbon
         .child(
             col()
                 .pin(Some(28.0), None, Some(28.0), Some(14.0))
@@ -429,16 +455,12 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                                     .color(palette::TEXT_SECONDARY),
                             )
                             .child(text("·").font(typo::ROW_TITLE).color(palette::TEXT_MUTED))
-                            .child(
-                                text(engine_tag)
-                                    .font(typo::MONO_SM)
-                                    .color(gp.accent),
-                            )
+                            .child(text(engine_tag).font(typo::MONO_SM).color(gp.primary))
                             .child(text("·").font(typo::ROW_TITLE).color(palette::TEXT_MUTED))
                             .child(
                                 text(game.runtime.clone())
                                     .font(typo::MONO_SM)
-                                    .color(palette::TEXT_SECONDARY),
+                                    .color(gp.secondary),
                             ),
                     ),
                 )
@@ -456,7 +478,8 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                                         .key("tier1-primary-cta")
                                         .h(42.0)
                                         .px(24.0)
-                                        .center()
+                                        .gap(9.0)
+                                        .center_y()
                                         .radius(9.0)
                                         .fill(cta_bg)
                                         .hover(cta_bg.alpha(0.88))
@@ -473,6 +496,7 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                                                 s.enqueue_download(idx);
                                             }
                                         })
+                                        .child(svg(cta_icon, 13.0, cta_fg))
                                         .child(text(cta_label).font(typo::CTA_LARGE).color(cta_fg)),
                                 )
                                 .child(
@@ -487,8 +511,9 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                                         .border(1.0, palette::HAIRLINE)
                                         .hover(gp.accent_soft)
                                         .on_press(move |s: &mut AppState| s.open_tier2(idx))
-                                        .child(text("⚙  Configure").font(typo::BUTTON).color(palette::TEXT))
-                                        .child(text("↗").font(typo::MONO_SM).color(gp.accent)),
+                                        .child(svg(&icons::SETTINGS, 13.0, gp.primary))
+                                        .child(text("Configure").font(typo::BUTTON).color(palette::TEXT))
+                                        .child(svg(&icons::EXTERNAL, 11.0, gp.secondary)),
                                 ),
                         )
                         .child(
@@ -508,7 +533,6 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                 ),
         );
 
-    // Lower Open Editorial Deck (NO boxes inside boxes!)
     let has_opts = !game.launch_options.trim().is_empty();
     let cmd_block = col()
         .w_full()
@@ -516,7 +540,7 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
         .child(
             text("ACTIVE START COMMANDS")
                 .font(typo::LABEL)
-                .color(gp.accent),
+                .color(gp.primary),
         )
         .child(
             row()
@@ -527,7 +551,7 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                     el().w(2.5)
                         .h(22.0)
                         .radius(2.0)
-                        .fill(if has_opts { gp.accent } else { palette::HAIRLINE }),
+                        .fill(if has_opts { gp.secondary } else { palette::HAIRLINE }),
                 )
                 .child(
                     text(if has_opts {
@@ -541,6 +565,8 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                     } else {
                         palette::TEXT_MUTED
                     })
+                    .grow(1.0)
+                    .min_w(0.0)
                     .wrap(),
                 ),
         );
@@ -553,10 +579,14 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
             .iter()
             .filter(|a| a.unlocked)
             .take(2)
-            .map(|a| a.title)
+            .map(|a| a.title.as_str())
             .collect();
         if names.is_empty() {
-            format!("0 / {} unlocked — next: {}", game.achievements.len(), game.achievements[0].title)
+            format!(
+                "0 / {} unlocked — next: {}",
+                game.achievements.len(),
+                game.achievements[0].title
+            )
         } else {
             format!("Unlocked: {}", names.join("  ·  "))
         }
@@ -571,7 +601,7 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                 .gap(6.0)
                 .child(text("SYNOPSIS").font(typo::LABEL).color(palette::TEXT_MUTED))
                 .child(
-                    text(game.description)
+                    text(game.description.clone())
                         .font(typo::BODY)
                         .color(palette::TEXT_SECONDARY)
                         .wrap(),
@@ -583,7 +613,11 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
         .child(
             col()
                 .gap(4.0)
-                .child(text("RECENT MILESTONES").font(typo::LABEL).color(palette::TEXT_MUTED))
+                .child(
+                    text("RECENT MILESTONES")
+                        .font(typo::LABEL)
+                        .color(gp.tertiary),
+                )
                 .child(
                     text(recent_ach)
                         .font(typo::MONO_SM)
@@ -592,7 +626,6 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                 ),
         );
 
-    // Open Telemetry Grid (Right side of lower deck)
     let status_val = match (game.install_state, queue_pos) {
         (_, Some(0)) => "Downloading".to_string(),
         (_, Some(n)) => format!("Queued #{n}"),
@@ -605,7 +638,7 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
         }
     };
     let status_col = match (game.install_state, queue_pos) {
-        (_, Some(_)) => gp.accent,
+        (_, Some(_)) => gp.primary,
         (InstallState::Playable, None) => palette::PLAYABLE_GREEN,
         (InstallState::UpdateRequired { .. }, None) => palette::UPDATE_AMBER,
         (InstallState::Uninstalled { .. }, None) => palette::TEXT_MUTED,
@@ -624,7 +657,7 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
     let hltb_str = game
         .hltb_hours
         .map(|h| format!("~{h:.0} hrs"))
-        .unwrap_or_else(|| "Multiplayer".to_string());
+        .unwrap_or_else(|| "—".to_string());
     let ach_str = if game.achievements.is_empty() {
         "—".to_string()
     } else {
@@ -644,7 +677,11 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
             row()
                 .w_full()
                 .gap(18.0)
-                .child(open_stat("TIME PLAYED", format!("{:.1} hrs", game.hours_played), palette::TEXT))
+                .child(open_stat(
+                    "TIME PLAYED",
+                    format!("{:.1} hrs", game.hours_played),
+                    palette::TEXT,
+                ))
                 .child(open_stat("LAST PLAYED", game.last_played.to_string(), palette::TEXT))
                 .child(open_stat("STORAGE", size_str, palette::TEXT)),
         )
@@ -655,14 +692,14 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                 .gap(18.0)
                 .child(open_stat("STATUS", status_val, status_col))
                 .child(open_stat("STEAM CLOUD", cloud_str.to_string(), cloud_col))
-                .child(open_stat("MAIN STORY", hltb_str, gp.accent)),
+                .child(open_stat("MAIN STORY", hltb_str, gp.secondary)),
         )
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
         .child(
             row()
                 .w_full()
                 .gap(18.0)
-                .child(open_stat("ACHIEVEMENTS", ach_str, palette::TEXT))
+                .child(open_stat("ACHIEVEMENTS", ach_str, gp.tertiary))
                 .child(open_stat(
                     "PLATFORM",
                     if game.is_native_linux {
@@ -682,6 +719,8 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
         .px(28.0)
         .py(20.0)
         .gap(28.0)
+        .fill(gp.bg_deep.alpha(0.45))
+        .backdrop_blur(18.0)
         .child(narrative_col)
         .child(el().w(1.0).h_full().fill(palette::HAIRLINE_SOFT))
         .child(telemetry_col);
@@ -693,7 +732,11 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
         .min_w(0.0)
         .transition(Transition::scale(0.99))
         .child(hero_stage)
-        .child(el().w_full().h(1.0).fill(gp.accent.alpha(0.28)))
+        .child(
+            el().w_full()
+                .h(1.5)
+                .linear_gradient(90.0, [(0.0, gp.primary), (0.5, gp.secondary), (1.0, gp.tertiary)]),
+        )
         .child(lower_deck)
 }
 
