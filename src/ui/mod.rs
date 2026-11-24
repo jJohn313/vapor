@@ -7,6 +7,7 @@ use crate::theme::{palette, typo};
 use rune::{Cx, El, el, row, text};
 
 pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let gp = s.selected_game().palette;
     let stage = match s.tier {
         ViewTier::Tier1 => tier1::view(s),
         ViewTier::Tier2 => tier2::view(s),
@@ -16,26 +17,22 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .key("steam-rust-root")
         .w_full()
         .h_full()
-        .fill(palette::BG)
+        .fill(gp.bg_deep)
         .child(stage);
 
     if let Some((msg, _)) = &s.status_toast {
         let toast = row()
             .key("status-toast")
-            .pin(None, None, Some(22.0), Some(18.0))
-            .px(14.0)
-            .py(9.0)
-            .gap(8.0)
+            .pin(None, None, Some(24.0), Some(20.0))
+            .px(16.0)
+            .py(10.0)
+            .gap(10.0)
             .center_y()
-            .radius(10.0)
-            .fill(palette::SURFACE)
-            .border(1.0, palette::HERO_BLUE.alpha(0.45))
-            .backdrop_blur(12.0)
-            .child(
-                el().size(7.0, 7.0)
-                    .radius(4.0)
-                    .fill(palette::HERO_BLUE),
-            )
+            .radius(999.0)
+            .fill(gp.glass_strong)
+            .border(1.0, gp.accent_border)
+            .backdrop_blur(16.0)
+            .child(el().size(7.0, 7.0).radius(4.0).fill(gp.accent))
             .child(text(msg.clone()).font(typo::MONO_SM).color(palette::TEXT));
         root = root.child(toast);
     }
