@@ -1,0 +1,15 @@
+[package]
+name = "steam-rust"
+version = "0.1.0"
+edition = "2024"
+description = "Lean, anti-clutter Steam library UI built in Rust with Rune"
+
+[dependencies]
+rune = { path = "../rune/crates/rune" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[patch.crates-io]
+wgpu-hal = { path = "../rune/vendor/wgpu-hal" }
+winit = { path = "../rune/vendor/winit" }
+parley_engine = { path = "../rune/vendor/parley_engine" }
+accesskit_windows = { path = "../rune/vendor/accesskit_windows" }
