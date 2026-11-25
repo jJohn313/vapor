@@ -662,7 +662,14 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
         match &game.cloud_status {
             CloudStatus::Synced => ("Synced".to_string(), palette::PLAYABLE_GREEN),
             CloudStatus::LocalOnly => ("Local Only".to_string(), palette::TEXT_SECONDARY),
-            CloudStatus::Failed { reason } => (reason.clone(), palette::DANGER_RED),
+            CloudStatus::Failed { reason } => {
+                let short = if reason == "Pending Upload" {
+                    "Unsynced".to_string()
+                } else {
+                    reason.clone()
+                };
+                (short, palette::DANGER_RED)
+            }
         }
     };
 

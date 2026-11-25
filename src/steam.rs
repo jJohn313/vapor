@@ -1665,6 +1665,108 @@ pub fn shutdown_steam_reclaim_vram() {
         .status();
 }
 
+/// Execute a JavaScript expression inside Steam's `SharedJSContext` over local CDP
+/// (`127.0.0.1:8080`) using a minimal pure-Rust RFC 6455 WebSocket client (zero external deps).
+pub fn cdp_eval_shared(js_expr: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let targets_json = curl_get("http://127.0.0.1:8080/json")?;
+    // Prefer SharedJSContext; fall back to Steam main target
+    let ws_url = find_cdp_ws_url(&targets_json, "SharedJSContext")
+        .or_else(|| find_cdp_ws_url(&targets_json, "\"Steam\""))?;
+    let path = ws_url.split("8080").nth(1)?;
+
+    let mut stream = TcpStream::connect_timeout(
+        &"127.0.0.1:8080".parse().ok()?,
+        Duration::from_secs(3),
+    )
+    .ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
+
+    let handshake = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(handshake.as_bytes()).ok()?;
+
+    // Read HTTP 101 upgrade response headers
+    let mut hdr_buf = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    while hdr_buf.len() < 4096 {
+        if stream.read_exact(&mut byte).is_err() {
+            return None;
+        }
+        hdr_buf.push(byte[0]);
+        if hdr_buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+
+    let escaped = js_expr
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', " ")
+        .replace('\r', "");
+    let payload = format!(
+        r#"{{"id":1,"method":"Runtime.evaluate","params":{{"expression":"{escaped}","awaitPromise":true,"returnByValue":true}}}}"#
+    );
+    let bytes = payload.as_bytes();
+    let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+    let mut frame = Vec::with_capacity(bytes.len() + 14);
+    frame.push(0x81); // FIN + Text frame
+    if bytes.len() < 126 {
+        frame.push(0x80 | bytes.len() as u8);
+    } else if bytes.len() < 65536 {
+        frame.push(0x80 | 126);
+        frame.push((bytes.len() >> 8) as u8);
+        frame.push((bytes.len() & 0xff) as u8);
+    } else {
+        return None;
+    }
+    frame.extend_from_slice(&mask);
+    for (i, &b) in bytes.iter().enumerate() {
+        frame.push(b ^ mask[i % 4]);
+    }
+    stream.write_all(&frame).ok()?;
+
+    // Read response frame
+    let mut resp = [0u8; 4096];
+    let n = stream.read(&mut resp).ok()?;
+    if n < 2 {
+        return None;
+    }
+    let len_byte = (resp[1] & 0x7f) as usize;
+    let (off, plen) = if len_byte < 126 {
+        (2, len_byte)
+    } else if len_byte == 126 && n >= 4 {
+        (4, u16::from_be_bytes([resp[2], resp[3]]) as usize)
+    } else {
+        return None;
+    };
+    let end = (off + plen).min(n);
+    Some(String::from_utf8_lossy(&resp[off..end]).into_owned())
+}
+
+fn find_cdp_ws_url(json: &str, title_needle: &str) -> Option<String> {
+    let mut rest = json;
+    while let Some(idx) = rest.find('{') {
+        let slice = &rest[idx..];
+        let end = slice.find('}')?;
+        let obj = &slice[..end + 1];
+        rest = &slice[end + 1..];
+        if obj.contains(title_needle) {
+            if let Some(url) = extract_json_str(obj, "\"webSocketDebuggerUrl\": \"")
+                .or_else(|| extract_json_str(obj, "\"webSocketDebuggerUrl\":\""))
+            {
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
 /// Start Steam natively in minimal headless mode (zero GUI, GPU-disabled CEF, capped JS heap)
 /// and block up to 16s until Steam's local IPC / debug port is ready. 100% standalone (no steam-tui).
 pub fn ensure_headless_steam_ready(offline: bool) {
@@ -1676,8 +1778,13 @@ pub fn ensure_headless_steam_ready(offline: bool) {
         .map(|s| s.success())
         .unwrap_or(false);
 
-    if !already_up {
-        // Clean stale lock files if Steam crashed previously
+    // If an older Steam instance is running WITHOUT CDP debugging on :8080, restart it cleanly
+    let debug_ready = curl_get("http://127.0.0.1:8080/json").is_some();
+    if already_up && !debug_ready {
+        shutdown_steam_reclaim_vram();
+    }
+
+    if !already_up || !debug_ready {
         let _ = fs::remove_file(home_dir().join(".steampid"));
         let mut cmd = Command::new("/usr/bin/steam");
         cmd.arg("-silent");
@@ -1702,10 +1809,12 @@ pub fn ensure_headless_steam_ready(offline: bool) {
         let _ = cmd.spawn();
     }
 
-    // Wait up to 16s for Steam's local CEF/IPC readiness
-    for _ in 0..32 {
-        if curl_get("http://127.0.0.1:8080/json").is_some() {
-            return;
+    // Wait up to 20s for Steam's SharedJSContext CDP target to come online
+    for _ in 0..40 {
+        if let Some(j) = curl_get("http://127.0.0.1:8080/json") {
+            if j.contains("SharedJSContext") {
+                return;
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
@@ -2167,17 +2276,39 @@ pub fn stop_active_session_and_reclaim(
 }
 
 /// Trigger a real standalone headless Steam download or update for `appid` (no steam-tui needed).
-/// Starts minimal headless Steam, waits for IPC readiness, and triggers `steam://install/<appid>`
-/// (which immediately un-schedules pending updates like `StateFlags == 6` and starts new installs).
-pub fn dispatch_real_download(appid: u32, _is_install: bool) {
+/// Starts minimal headless Steam with CDP, then invokes Valve's `SteamClient.Downloads` API directly
+/// (`EnableAllDownloads`, `QueueAppUpdate`, `SetQueueIndex`, `ResumeAppUpdate`) so scheduled updates
+/// like `StateFlags == 6` start downloading immediately without opening a Steam window.
+pub fn dispatch_real_download(appid: u32, is_install: bool) {
     std::thread::spawn(move || {
         ensure_headless_steam_ready(false);
-        let _ = Command::new("/usr/bin/steam")
-            .args(["-silent", &format!("steam://install/{appid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+
+        if is_install {
+            let js = format!(
+                "(async () => {{ try {{ SteamClient.Downloads.EnableAllDownloads(true); SteamClient.Downloads.QueueAppUpdate({appid}, '0'); SteamClient.Downloads.ResumeAppUpdate({appid}, '0'); return 'ok'; }} catch(e) {{ return 'err'; }} }})()"
+            );
+            let _ = cdp_eval_shared(&js);
+            let _ = Command::new("/usr/bin/steam")
+                .args(["-silent", &format!("steam://install/{appid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        } else {
+            // Un-schedule and immediately start the queued update via SteamClient.Downloads (clientid '0' = This machine)
+            let js = format!(
+                "(async () => {{ try {{ SteamClient.Downloads.EnableAllDownloads(true); SteamClient.Downloads.QueueAppUpdate({appid}, '0'); SteamClient.Downloads.ResumeAppUpdate({appid}, '0'); return 'ok'; }} catch(e) {{ return 'err:' + e; }} }})()"
+            );
+            let res = cdp_eval_shared(&js);
+            if res.is_none() {
+                let _ = Command::new("/usr/bin/steam")
+                    .args(["-silent", &format!("steam://install/{appid}")])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+        }
     });
 }
 
@@ -2208,9 +2339,18 @@ pub fn poll_manifest_download_progress(appid: u32) -> ManifestProgress {
     ManifestProgress::default()
 }
 
-/// Pause or stop an active Steam download; shuts down headless Steam when queue is emptied.
+/// Pause or stop an active Steam download via `SteamClient.Downloads` CDP; shuts down headless
+/// Steam when the download queue is emptied.
 pub fn pause_or_stop_download_on_steam(appid: u32, shutdown_if_idle: bool) {
     std::thread::spawn(move || {
+        let js = if shutdown_if_idle {
+            format!(
+                "try {{ SteamClient.Downloads.PauseAppUpdate({appid}, '0'); SteamClient.Downloads.RemoveFromDownloadList({appid}, '0'); }} catch(e) {{}}"
+            )
+        } else {
+            format!("try {{ SteamClient.Downloads.PauseAppUpdate({appid}, '0'); }} catch(e) {{}}")
+        };
+        let _ = cdp_eval_shared(&js);
         let _ = Command::new("/usr/bin/steam")
             .args(["-silent", "+app_stop", &appid.to_string()])
             .stdin(Stdio::null())
