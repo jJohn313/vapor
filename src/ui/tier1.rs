@@ -376,10 +376,10 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
         )
     };
 
-    let engine_tag = match game.engine_mode {
+    let engine_tag = match &game.engine_mode {
         EngineMode::ShimZeroMb => "0 MB Shim".to_string(),
         EngineMode::AntiCheatOptionalOffline { reason } => format!("0 MB Shim (SP) · {reason}"),
-        EngineMode::SteamStubRequired { reason } => reason.to_string(),
+        EngineMode::SteamStubRequired { reason } => (*reason).to_string(),
     };
 
     let hero_stage = el()

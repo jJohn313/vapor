@@ -6,7 +6,7 @@ use crate::art::get_aurora_surface;
 use crate::icons::{self, svg};
 use crate::model::{AppState, ViewTier};
 use crate::theme::{GamePalette, palette, rgba, typo};
-use rune::{Cx, El, SurfaceFit, col, el, row, spacer, text};
+use rune::{Cx, El, SurfaceFit, col, el, row, spacer, text, text_input};
 
 pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let gp = s.selected_game().palette;
@@ -58,9 +58,9 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
 fn account_auth_modal(s: &AppState, gp: GamePalette) -> El {
     let mut modal = col()
         .key("account-modal-card")
-        .w(520.0)
+        .w(580.0)
         .padding(22.0)
-        .gap(14.0)
+        .gap(13.0)
         .radius(14.0)
         .fill(gp.glass_strong)
         .border_gradient(1.5, gp.primary.alpha(0.75), gp.secondary.alpha(0.45))
@@ -239,6 +239,150 @@ fn account_auth_modal(s: &AppState, gp: GamePalette) -> El {
             )
             .child(spacer()),
     );
+
+    // In-App API Keys Settings Section (writes to ~/.config/steam-rust/config.env with 0600 perms)
+    let key_badge = |configured: bool| {
+        row()
+            .px(8.0)
+            .py(2.0)
+            .radius(5.0)
+            .fill(if configured {
+                palette::PLAYABLE_GREEN_BG
+            } else {
+                palette::UPDATE_AMBER_BG
+            })
+            .child(
+                text(if configured { "CONFIGURED" } else { "NOT SET" })
+                    .font(typo::BADGE)
+                    .color(if configured {
+                        palette::PLAYABLE_GREEN
+                    } else {
+                        palette::UPDATE_AMBER
+                    }),
+            )
+    };
+
+    modal = modal
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .child(
+                            text("API INTEGRATIONS  (~/.config/steam-rust/config.env)")
+                                .font(typo::LABEL)
+                                .color(gp.secondary),
+                        )
+                        .child(
+                            text("Stored locally (chmod 600)")
+                                .font(typo::MONO_SM)
+                                .color(palette::TEXT_MUTED),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .child(
+                            text("Steam Web API")
+                                .font(typo::MONO_SM)
+                                .color(palette::TEXT_SECONDARY),
+                        )
+                        .child(key_badge(s.has_steam_api_key))
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .h(34.0)
+                                .px(10.0)
+                                .center_y()
+                                .radius(7.0)
+                                .fill(rgba(0, 0, 0, 65))
+                                .border(1.0, palette::HAIRLINE)
+                                .child(
+                                    text_input(&s.steam_api_key_input, typo::MONO_SM)
+                                        .key("input-steam-api-key")
+                                        .single_line()
+                                        .w_full()
+                                        .color(palette::TEXT)
+                                        .placeholder(
+                                            if s.has_steam_api_key {
+                                                "•••••••• (paste new key to replace)"
+                                            } else {
+                                                "Paste STEAM_API_KEY…"
+                                            },
+                                            palette::TEXT_MUTED,
+                                        )
+                                        .on_edit(|s: &mut AppState| &mut s.steam_api_key_input)
+                                        .on_submit(|s: &mut AppState, _| s.save_api_keys()),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .child(
+                            text("SteamGridDB  ")
+                                .font(typo::MONO_SM)
+                                .color(palette::TEXT_SECONDARY),
+                        )
+                        .child(key_badge(s.has_sgdb_api_key))
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .h(34.0)
+                                .px(10.0)
+                                .center_y()
+                                .radius(7.0)
+                                .fill(rgba(0, 0, 0, 65))
+                                .border(1.0, palette::HAIRLINE)
+                                .child(
+                                    text_input(&s.sgdb_api_key_input, typo::MONO_SM)
+                                        .key("input-sgdb-api-key")
+                                        .single_line()
+                                        .w_full()
+                                        .color(palette::TEXT)
+                                        .placeholder(
+                                            if s.has_sgdb_api_key {
+                                                "•••••••• (paste new key to replace)"
+                                            } else {
+                                                "Paste STEAMGRIDDB_API_KEY…"
+                                            },
+                                            palette::TEXT_MUTED,
+                                        )
+                                        .on_edit(|s: &mut AppState| &mut s.sgdb_api_key_input)
+                                        .on_submit(|s: &mut AppState, _| s.save_api_keys()),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .justify_end()
+                        .child(
+                            row()
+                                .key("btn-save-api-keys")
+                                .h(34.0)
+                                .px(14.0)
+                                .gap(6.0)
+                                .center_y()
+                                .radius(7.0)
+                                .fill(gp.accent_soft)
+                                .border(1.0, gp.accent_border)
+                                .hover(gp.primary.alpha(0.35))
+                                .on_press(|s: &mut AppState| s.save_api_keys())
+                                .child(svg(&icons::CHECK, 12.0, gp.primary))
+                                .child(text("Save API Keys").font(typo::BUTTON).color(gp.primary)),
+                        ),
+                ),
+        );
 
     el().key("account-modal-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

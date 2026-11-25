@@ -3,17 +3,19 @@ use crate::art::{
     make_placeholder_art, update_aurora_surface,
 };
 use crate::steam::{
-    CachedStoreMeta, CloudStateRaw, CloudSyncReport, LocalModEntry, SteamAccount, UserGameOverride,
-    delete_local_mod_on_disk, discover_proton_runtimes, dispatch_real_download,
+    CachedStoreMeta, CloudStateRaw, CloudSyncReport, LaunchContext, LocalModEntry, SteamAccount,
+    UserGameOverride, delete_local_mod_on_disk, discover_proton_runtimes, dispatch_real_download,
     dispatch_real_game_launch, dispatch_real_uninstall, fetch_live_steam_telemetry,
     format_relative_timestamp, home_dir, inspect_install_binary_and_ac,
     inspect_steam_cloud_and_saves, install_workshop_mod_real, is_game_or_launcher_alive,
-    launch_official_steam_login, load_cached_workshop_details, load_local_achievements,
-    load_local_app_configs, load_owned_games_catalog, load_steam_accounts, load_user_overrides,
-    open_path_or_url, pause_or_stop_download_on_steam, poll_manifest_download_progress,
-    query_gpu_vram_mb, save_user_overrides, scan_installed_manifests, scan_local_mods,
-    shutdown_steam_reclaim_vram, stop_active_session_and_reclaim, toggle_local_mod_on_disk,
-    toggle_workshop_mod_on_disk, uninstall_workshop_mod_on_disk,
+    launch_official_steam_login, load_awacy_anticheat_map, load_cached_workshop_details,
+    load_local_achievements, load_local_app_configs, load_owned_games_catalog, load_steam_accounts,
+    load_user_overrides, open_path_or_url, pause_or_stop_download_on_steam,
+    poll_manifest_download_progress, query_gpu_vram_mb, read_config_key, save_config_keys,
+    save_user_overrides, scan_installed_manifests, scan_local_mods, shutdown_steam_reclaim_vram,
+    stop_active_session_and_reclaim, sync_awacy_if_stale, toggle_local_mod_on_disk,
+    toggle_workshop_mod_on_disk, uninstall_workshop_mod_on_disk, write_steam_compat_tool,
+    write_steam_launch_options,
 };
 use crate::theme::GamePalette;
 use rune::{Pixels, TextEdit, Waker};
@@ -58,9 +60,9 @@ pub enum InstallState {
 pub enum EngineMode {
     /// Clean 0 MB Goldberg Shim — no DRM or anti-cheat blockers.
     ShimZeroMb,
-    /// Online-only Anti-Cheat (EAC / BattlEye / VAC): safe to play single-player offline via
-    /// 0 MB Shim (anti-cheat & online servers never load), or via Official Steam for multiplayer.
-    AntiCheatOptionalOffline { reason: &'static str },
+    /// Online-only Anti-Cheat (EAC / BattlEye / VAC / AWACY): safe to play single-player offline
+    /// via 0 MB Shim (anti-cheat & online servers never load), or via Official Steam for multiplayer.
+    AntiCheatOptionalOffline { reason: String },
     /// Hard binary DRM (Valve SteamStub `.bind` section): crashes without Valve's Steam binary.
     SteamStubRequired { reason: &'static str },
 }
@@ -272,6 +274,10 @@ pub struct AppState {
     pub accounts: Vec<SteamAccount>,
     pub active_account_idx: usize,
     pub account_modal_open: bool,
+    pub has_steam_api_key: bool,
+    pub has_sgdb_api_key: bool,
+    pub steam_api_key_input: TextEdit,
+    pub sgdb_api_key_input: TextEdit,
     pub uninstall_prompt: Option<UninstallPrompt>,
     pub games: Vec<GameEntry>,
     pub overrides: HashMap<u32, UserGameOverride>,
@@ -314,12 +320,15 @@ pub struct AppState {
 
 impl AppState {
     pub fn new() -> Self {
+        sync_awacy_if_stale();
         let accounts = load_steam_accounts();
         let active_uid = accounts.first().map(|a| a.account_id32);
         let active_sid64 = accounts.first().map(|a| a.steamid64);
         let offline_default = accounts.first().map(|a| a.wants_offline).unwrap_or(false);
         let overrides = load_user_overrides();
         let available_runtimes = discover_proton_runtimes();
+        let has_steam_api_key = read_config_key("STEAM_API_KEY").is_some();
+        let has_sgdb_api_key = read_config_key("STEAMGRIDDB_API_KEY").is_some();
 
         let real_games =
             build_real_library(active_uid, active_sid64, &overrides, &available_runtimes);
@@ -368,6 +377,10 @@ impl AppState {
             accounts,
             active_account_idx: 0,
             account_modal_open: false,
+            has_steam_api_key,
+            has_sgdb_api_key,
+            steam_api_key_input: TextEdit::new(""),
+            sgdb_api_key_input: TextEdit::new(""),
             uninstall_prompt: None,
             games,
             overrides,
@@ -659,27 +672,49 @@ impl AppState {
             return;
         }
         let use_shim = !force_official && game.engine_mode.supports_shim();
-        let engine_label = if use_shim {
+        let appid = game.appid;
+        let title = game.title.clone();
+        let install_dir_name = game.install_dir_name.clone();
+        let launch_offline = self.offline_mode
+            || (matches!(game.engine_mode, EngineMode::AntiCheatOptionalOffline { .. }) && use_shim);
+
+        let (persona_name, account_id32, steamid64) = self
+            .active_account()
+            .map(|a| (a.persona_name.clone(), a.account_id32, a.steamid64))
+            .unwrap_or_else(|| ("Player".into(), 0, 0));
+
+        let ctx = LaunchContext {
+            appid,
+            install_path: expand_tilde(&game.game_path),
+            compat_data_path: expand_tilde(&game.saves_path)
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| expand_tilde(&game.saves_path)),
+            runtime: game.runtime.clone(),
+            launch_options: game.launch_options.clone(),
+            is_native_linux: game.is_native_linux,
+            use_shim,
+            offline: launch_offline,
+            persona_name,
+            account_id32,
+            steamid64,
+        };
+
+        let (pid, ran_with_shim) = if !cfg!(test) {
+            dispatch_real_game_launch(&ctx).unwrap_or((0, false))
+        } else {
+            (41000 + (appid % 9000), use_shim)
+        };
+
+        let engine_label = if ran_with_shim {
             match game.engine_mode {
                 EngineMode::AntiCheatOptionalOffline { .. } => "0 MB Shim (Offline SP)",
                 _ => "0 MB Shim",
             }
-        } else if self.offline_mode {
+        } else if launch_offline {
             "Headless Steam (Offline)"
         } else {
             "Headless Steam"
-        };
-        let appid = game.appid;
-        let title = game.title.clone();
-        let install_dir_name = game.install_dir_name.clone();
-        let launch_offline =
-            self.offline_mode || matches!(game.engine_mode, EngineMode::AntiCheatOptionalOffline { .. }) && use_shim;
-
-        let pid = if !cfg!(test) {
-            dispatch_real_game_launch(appid, use_shim, launch_offline)
-                .unwrap_or(0)
-        } else {
-            41000 + (appid % 9000)
         };
 
         let now = self.last_poll_t;
@@ -935,17 +970,46 @@ impl AppState {
         self.toast(format!("Mods directory set to {new_dir}"));
     }
 
+    pub fn save_api_keys(&mut self) {
+        let sk = self.steam_api_key_input.text.trim().to_string();
+        let gk = self.sgdb_api_key_input.text.trim().to_string();
+        if sk.is_empty() && gk.is_empty() {
+            self.toast("Enter a Steam Web API or SteamGridDB key first".into());
+            return;
+        }
+        match save_config_keys(
+            (!sk.is_empty()).then_some(sk.as_str()),
+            (!gk.is_empty()).then_some(gk.as_str()),
+        ) {
+            Ok(()) => {
+                self.has_steam_api_key = read_config_key("STEAM_API_KEY").is_some();
+                self.has_sgdb_api_key = read_config_key("STEAMGRIDDB_API_KEY").is_some();
+                self.steam_api_key_input = TextEdit::new("");
+                self.sgdb_api_key_input = TextEdit::new("");
+                // Re-trigger live telemetry for selected game with the newly saved keys
+                self.fetched_appids.clear();
+                self.request_live_telemetry_for_selected();
+                self.toast("Saved API keys to ~/.config/steam-rust/config.env (0600)".into());
+            }
+            Err(e) => self.toast(format!("Failed to save config.env: {e}")),
+        }
+    }
+
     pub fn save_launch_options(&mut self) {
         let idx = self.selected_idx;
         let opts = self.launch_opts_input.text.trim().to_string();
+        let uid = self.active_account().map(|a| a.account_id32);
         if let Some(game) = self.games.get_mut(idx) {
             let appid = game.appid;
             game.launch_options = opts.clone();
-            self.overrides.entry(appid).or_default().launch_options = Some(opts);
+            self.overrides.entry(appid).or_default().launch_options = Some(opts.clone());
             save_user_overrides(&self.overrides);
+            if !cfg!(test) {
+                write_steam_launch_options(uid, appid, &opts);
+            }
         }
         self.editing_launch_opts = false;
-        self.toast("Saved launch options".to_string());
+        self.toast("Saved launch options (synced to localconfig.vdf)".to_string());
     }
 
     pub fn set_proton_version(&mut self, version: String) {
@@ -955,9 +1019,12 @@ impl AppState {
             game.runtime = version.clone();
             self.overrides.entry(appid).or_default().runtime = Some(version.clone());
             save_user_overrides(&self.overrides);
+            if !cfg!(test) {
+                write_steam_compat_tool(appid, &version);
+            }
         }
         self.proton_picker_open = false;
-        self.toast(format!("Runtime set to {version}"));
+        self.toast(format!("Runtime set to {version} (synced to config.vdf)"));
     }
 
     pub fn open_target(&mut self, path_or_url: &str, label: &str) {
@@ -1379,6 +1446,7 @@ fn build_real_library(
         return Vec::new();
     }
     let app_configs = load_local_app_configs(account_id32);
+    let awacy_map = load_awacy_anticheat_map();
     let default_proton = available_runtimes
         .first()
         .cloned()
@@ -1394,7 +1462,7 @@ fn build_real_library(
         let cfg = app_configs.get(&appid);
         let ov = overrides.get(&appid);
 
-        let insp = inspect_install_binary_and_ac(appid, &mf.install_path);
+        let insp = inspect_install_binary_and_ac(&mf.name, &mf.install_path, &awacy_map);
         let is_native = insp.is_native;
         let engine_mode = if let Some(reason) = insp.steamstub_drm {
             EngineMode::SteamStubRequired { reason }
@@ -1814,7 +1882,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             cloud_status: CloudStatus::Synced,
             cloud_detail: "Synced (fallback test entry)".into(),
             runtime: default_proton,
-            engine_mode: EngineMode::AntiCheatOptionalOffline { reason: "Easy Anti-Cheat (EAC)" },
+            engine_mode: EngineMode::AntiCheatOptionalOffline { reason: "Easy Anti-Cheat (EAC)".into() },
             launch_options: String::new(),
             install_dir_name: "ELDEN RING".into(),
             game_path: "~/Games/ELDEN RING".into(),

@@ -72,7 +72,22 @@ pub struct WorkshopItemMeta {
 pub struct BinaryInspection {
     pub is_native: bool,
     pub steamstub_drm: Option<&'static str>,
-    pub anticheat: Option<&'static str>,
+    pub anticheat: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LaunchContext {
+    pub appid: u32,
+    pub install_path: PathBuf,
+    pub compat_data_path: PathBuf,
+    pub runtime: String,
+    pub launch_options: String,
+    pub is_native_linux: bool,
+    pub use_shim: bool,
+    pub offline: bool,
+    pub persona_name: String,
+    pub account_id32: u32,
+    pub steamid64: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -454,17 +469,74 @@ fn parse_compat_mapping(raw: &str, out: &mut HashMap<u32, LocalAppConfig>) {
 /// Inspect a game's installation folder to detect:
 /// 1. Native Linux ELF executable vs Windows PE `.exe`
 /// 2. Anti-cheat / SteamStub `.bind` DRM requiring Official Steam
+/// Weekly silent background sync of the community-maintained AreWeAntiCheatYet dataset
+/// (`games.json`) into `~/.cache/steam-rust/awacy.json` — replaces static anti-cheat lists.
+pub fn sync_awacy_if_stale() {
+    if cfg!(test) {
+        return;
+    }
+    let cache_path = app_cache_dir().join("awacy.json");
+    let fresh = fs::metadata(&cache_path)
+        .and_then(|m| m.modified())
+        .and_then(|t| t.elapsed().map_err(|_| std::io::Error::other("clock")))
+        .map(|d| d.as_secs() < 7 * 86_400)
+        .unwrap_or(false);
+    if fresh {
+        return;
+    }
+    std::thread::spawn(move || {
+        if let Some(parent) = cache_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = curl_download(
+            "https://raw.githubusercontent.com/AreWeAntiCheatYet/AreWeAntiCheatYet/master/games.json",
+            &cache_path,
+        );
+    });
+}
+
+/// Load cached AreWeAntiCheatYet mapping (lowercase game title -> primary anti-cheat name).
+pub fn load_awacy_anticheat_map() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let path = app_cache_dir().join("awacy.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return map;
+    };
+    let mut rest = raw.as_str();
+    while let Some(idx) = rest.find("\"name\":") {
+        let slice = &rest[idx..];
+        let next = slice[7..].find("\"url\":");
+        let block = match next {
+            Some(n) => &slice[..7 + n],
+            None => slice,
+        };
+        rest = match next {
+            Some(n) => &slice[7 + n..],
+            None => "",
+        };
+        let name = extract_json_str(block, "\"name\":\"")
+            .or_else(|| extract_json_str(block, "\"name\": \""));
+        let ac = extract_first_array_str(block, "\"anticheats\":[")
+            .or_else(|| extract_first_array_str(block, "\"anticheats\": ["));
+        if let (Some(n), Some(a)) = (name, ac) {
+            if !n.is_empty() && !a.is_empty() {
+                map.insert(n.trim().to_lowercase(), a);
+            }
+        }
+    }
+    map
+}
+
 /// Smart binary & protection classifier:
 /// Distinguishes HARD Steam-binary blockers (Valve SteamStub `.bind` DRM, which crashes without
-/// the real Steam client) from ONLINE-ONLY Anti-Cheat (EAC / BattlEye / VAC), which can safely
-/// run offline single-player through the 0 MB Shim without triggering bans or online servers!
-pub fn inspect_install_binary_and_ac(appid: u32, install_path: &Path) -> BinaryInspection {
-    const VAC_APPS: &[u32] = &[730, 240, 440, 570, 252490, 10, 20, 30, 40, 50, 60, 70, 80, 100];
-    let mut anticheat = if VAC_APPS.contains(&appid) {
-        Some("Valve Anti-Cheat (VAC)")
-    } else {
-        None
-    };
+/// the real Steam client) from ONLINE-ONLY Anti-Cheat (EAC / BattlEye / VAC / AWACY dataset),
+/// which can safely run offline single-player through the 0 MB Shim without triggering bans!
+pub fn inspect_install_binary_and_ac(
+    game_title: &str,
+    install_path: &Path,
+    awacy_map: &HashMap<String, String>,
+) -> BinaryInspection {
+    let mut anticheat: Option<String> = awacy_map.get(&game_title.trim().to_lowercase()).cloned();
     let mut steamstub_drm: Option<&'static str> = None;
 
     if !install_path.is_dir() {
@@ -496,11 +568,11 @@ pub fn inspect_install_binary_and_ac(appid: u32, install_path: &Path) -> BinaryI
 
             if p.is_dir() {
                 if name_low == "easyanticheat" || name_low == "eac" || name_low == "easyanticheat_eos" {
-                    anticheat = Some("Easy Anti-Cheat (EAC)");
+                    anticheat = Some("Easy Anti-Cheat (EAC)".into());
                 } else if name_low == "battleye" {
-                    anticheat = Some("BattlEye Anti-Cheat");
+                    anticheat = Some("BattlEye Anti-Cheat".into());
                 } else if name_low.contains("gameguard") || name_low.contains("nprotect") {
-                    anticheat = Some("nProtect GameGuard");
+                    anticheat = Some("nProtect GameGuard".into());
                 } else if depth < 2
                     && !name_low.starts_with('.')
                     && name_low != "mono"
@@ -512,9 +584,9 @@ pub fn inspect_install_binary_and_ac(appid: u32, install_path: &Path) -> BinaryI
             }
 
             if name_low.contains("easyanticheat") || name_low == "start_protected_game.exe" {
-                anticheat.get_or_insert("Easy Anti-Cheat (EAC)");
+                anticheat.get_or_insert_with(|| "Easy Anti-Cheat (EAC)".into());
             } else if name_low.contains("beservice") || name_low.contains("beclient") {
-                anticheat.get_or_insert("BattlEye Anti-Cheat");
+                anticheat.get_or_insert_with(|| "BattlEye Anti-Cheat".into());
             }
 
             if name_low.ends_with(".exe")
@@ -1275,6 +1347,212 @@ pub fn read_steamgriddb_api_key() -> Option<String> {
     read_config_key("STEAMGRIDDB_API_KEY")
 }
 
+/// Safely save `STEAM_API_KEY` and/or `STEAMGRIDDB_API_KEY` into `~/.config/steam-rust/config.env`
+/// with `0600` permissions (preserving existing keys if a field is left blank).
+pub fn save_config_keys(steam_key: Option<&str>, sgdb_key: Option<&str>) -> Result<(), String> {
+    let dir = app_config_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("config.env");
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if let Ok(raw) = fs::read_to_string(&path) {
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = t.split_once('=') {
+                pairs.push((k.trim().to_string(), v.trim().to_string()));
+            }
+        }
+    }
+
+    let mut upsert = |k: &str, v: &str| {
+        if let Some(entry) = pairs.iter_mut().find(|(ek, _)| ek == k) {
+            entry.1 = v.to_string();
+        } else {
+            pairs.push((k.to_string(), v.to_string()));
+        }
+    };
+
+    if let Some(sk) = steam_key.map(str::trim).filter(|s| !s.is_empty()) {
+        upsert("STEAM_API_KEY", sk);
+    }
+    if let Some(gk) = sgdb_key.map(str::trim).filter(|s| !s.is_empty()) {
+        upsert("STEAMGRIDDB_API_KEY", gk);
+    }
+
+    let content: String = pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={v}\n"))
+        .collect();
+    fs::write(&path, content).map_err(|e| e.to_string())?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Write Launch Options directly back to Steam's `userdata/<uid>/config/localconfig.vdf`
+/// (creating a `.bak` backup first) so official Steam launches obey edits made in Steam Rust.
+pub fn write_steam_launch_options(account_id32: Option<u32>, appid: u32, launch_opts: &str) {
+    let Some(uid) = account_id32 else { return };
+    let vdf_path = steam_root()
+        .join("userdata")
+        .join(uid.to_string())
+        .join("config/localconfig.vdf");
+    let Ok(raw) = fs::read_to_string(&vdf_path) else {
+        return;
+    };
+    let escaped = launch_opts.replace('\\', "\\\\").replace('"', "\\\"");
+    let appid_str = appid.to_string();
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 2);
+
+    let mut in_apps = false;
+    let mut apps_depth = 0i32;
+    let mut in_target = false;
+    let mut target_depth = 0i32;
+    let mut replaced = false;
+    let mut depth = 0i32;
+    let mut pending_key = String::new();
+
+    for line in &lines {
+        let t = line.trim();
+        let toks = parse_vdf_quoted_tokens(t);
+        if t == "{" {
+            depth += 1;
+            if pending_key.eq_ignore_ascii_case("apps") && !in_apps {
+                in_apps = true;
+                apps_depth = depth;
+            } else if in_apps && depth == apps_depth + 1 && pending_key == appid_str {
+                in_target = true;
+                target_depth = depth;
+            }
+            pending_key.clear();
+            out.push((*line).to_string());
+            continue;
+        }
+        if t == "}" {
+            if in_target && depth == target_depth {
+                if !replaced {
+                    out.push(format!("\t\t\t\t\t\t\"LaunchOptions\"\t\t\"{escaped}\""));
+                    replaced = true;
+                }
+                in_target = false;
+            }
+            if in_apps && depth == apps_depth {
+                in_apps = false;
+            }
+            depth -= 1;
+            out.push((*line).to_string());
+            continue;
+        }
+        if toks.len() == 1 {
+            pending_key = toks[0].clone();
+        } else if in_target && depth == target_depth && toks.len() >= 2 && toks[0] == "LaunchOptions" {
+            let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+            out.push(format!("{indent}\"LaunchOptions\"\t\t\"{escaped}\""));
+            replaced = true;
+            continue;
+        }
+        out.push((*line).to_string());
+    }
+
+    if replaced {
+        let _ = fs::copy(&vdf_path, vdf_path.with_extension("vdf.bak"));
+        let _ = fs::write(&vdf_path, out.join("\n") + "\n");
+    }
+}
+
+/// Write Proton compatibility tool override back to Steam's `config/config.vdf` (`CompatToolMapping`).
+pub fn write_steam_compat_tool(appid: u32, runtime_display: &str) {
+    let vdf_path = steam_root().join("config/config.vdf");
+    let Ok(raw) = fs::read_to_string(&vdf_path) else {
+        return;
+    };
+    let tool_id = map_runtime_display_to_vdf_name(runtime_display);
+    let appid_str = appid.to_string();
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 8);
+
+    let mut in_mapping = false;
+    let mut map_depth = 0i32;
+    let mut in_target = false;
+    let mut target_depth = 0i32;
+    let mut replaced = false;
+    let mut depth = 0i32;
+    let mut pending_key = String::new();
+
+    for line in &lines {
+        let t = line.trim();
+        let toks = parse_vdf_quoted_tokens(t);
+        if t == "{" {
+            depth += 1;
+            if pending_key == "CompatToolMapping" && !in_mapping {
+                in_mapping = true;
+                map_depth = depth;
+            } else if in_mapping && depth == map_depth + 1 && pending_key == appid_str {
+                in_target = true;
+                target_depth = depth;
+            }
+            pending_key.clear();
+            out.push((*line).to_string());
+            continue;
+        }
+        if t == "}" {
+            if in_target && depth == target_depth {
+                in_target = false;
+            }
+            if in_mapping && depth == map_depth {
+                if !replaced && !tool_id.is_empty() {
+                    out.push(format!("\t\t\t\t\t\"{appid_str}\""));
+                    out.push("\t\t\t\t\t{".to_string());
+                    out.push(format!("\t\t\t\t\t\t\"name\"\t\t\"{tool_id}\""));
+                    out.push("\t\t\t\t\t\t\"config\"\t\t\"\"".to_string());
+                    out.push("\t\t\t\t\t\t\"priority\"\t\t\"250\"".to_string());
+                    out.push("\t\t\t\t\t}".to_string());
+                    replaced = true;
+                }
+                in_mapping = false;
+            }
+            depth -= 1;
+            out.push((*line).to_string());
+            continue;
+        }
+        if toks.len() == 1 {
+            pending_key = toks[0].clone();
+        } else if in_target && depth == target_depth && toks.len() >= 2 && toks[0] == "name" {
+            let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+            out.push(format!("{indent}\"name\"\t\t\"{tool_id}\""));
+            replaced = true;
+            continue;
+        }
+        out.push((*line).to_string());
+    }
+
+    if replaced {
+        let _ = fs::copy(&vdf_path, vdf_path.with_extension("vdf.bak"));
+        let _ = fs::write(&vdf_path, out.join("\n") + "\n");
+    }
+}
+
+fn map_runtime_display_to_vdf_name(display: &str) -> String {
+    let low = display.to_lowercase();
+    if low == "native linux" || low == "steam default" {
+        String::new()
+    } else if low.contains("experimental") {
+        "proton_experimental".to_string()
+    } else if low.contains("hotfix") {
+        "proton_hotfix".to_string()
+    } else {
+        display.to_string()
+    }
+}
+
 fn parse_owned_cache_json(json: &str) -> Vec<OwnedGameStub> {
     let mut out = Vec::new();
     let Some(apps_idx) = json.find("\"apps\"") else {
@@ -1387,26 +1665,57 @@ pub fn shutdown_steam_reclaim_vram() {
         .status();
 }
 
-/// Open official Steam Client login/main GUI so Valve handles credentials/2FA directly.
-/// Monitors ALL Steam GUI windows (both `"Sign in to Steam"` and `"Steam"`) and automatically
-/// shuts down Steam & reclaims GPU VRAM/RAM as soon as login finishes and the window closes.
-pub fn launch_official_steam_login(on_finished: impl FnOnce() + Send + 'static) {
-    std::thread::spawn(move || {
-        let backend = home_dir().join(".local/bin/steam-tui-backend");
-        if backend.is_file() {
-            let _ = Command::new(&backend)
-                .arg("--open-gui")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            // Ensure Steam is fully closed & VRAM reclaimed even if login dialog closed early
-            shutdown_steam_reclaim_vram();
-            on_finished();
+/// Start Steam natively in minimal headless mode (zero GUI, GPU-disabled CEF, capped JS heap)
+/// and block up to 16s until Steam's local IPC / debug port is ready. 100% standalone (no steam-tui).
+pub fn ensure_headless_steam_ready(offline: bool) {
+    let already_up = Command::new("pgrep")
+        .args(["-x", "steam"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if !already_up {
+        // Clean stale lock files if Steam crashed previously
+        let _ = fs::remove_file(home_dir().join(".steampid"));
+        let mut cmd = Command::new("/usr/bin/steam");
+        cmd.arg("-silent");
+        if offline {
+            cmd.arg("-offline");
+        }
+        cmd.args([
+            "-nofriendsui",
+            "-nochatui",
+            "-noverifyfiles",
+            "-cef-disable-gpu",
+            "-cef-disable-gpu-compositing",
+            "-cef-in-process-gpu",
+            "-cef-disable-hang-timeouts",
+            "-cef-enable-debugging",
+            "-js-flags=--max-old-space-size=64 --lite-mode --optimize-for-size",
+        ])
+        .env("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        let _ = cmd.spawn();
+    }
+
+    // Wait up to 16s for Steam's local CEF/IPC readiness
+    for _ in 0..32 {
+        if curl_get("http://127.0.0.1:8080/json").is_some() {
             return;
         }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
 
-        // Standalone fallback: restart headless Steam into GUI, watch Hyprland steam windows, then shut down
+/// Open official Steam Client login/main GUI so Valve handles credentials/2FA directly.
+/// 100% standalone: shuts down headless Steam if running, opens full GUI, monitors ALL Steam
+/// windows (`"Sign in to Steam"` + `"Steam"`), and automatically shuts down Steam & frees VRAM when closed.
+pub fn launch_official_steam_login(on_finished: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
         let headless_running = Command::new("pgrep")
             .args(["-f", "steam.*-silent"])
             .stdout(Stdio::null())
@@ -1425,17 +1734,34 @@ pub fn launch_official_steam_login(on_finished: impl FnOnce() + Send + 'static) 
             .stderr(Stdio::null())
             .spawn();
 
+        let has_hyprctl = Command::new("which")
+            .arg("hyprctl")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
         let has_steam_gui = || -> bool {
-            Command::new("hyprctl")
-                .args(["-j", "clients"])
-                .output()
-                .ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|j| j.contains("\"class\": \"steam\"") || j.contains("\"class\":\"steam\""))
-                .unwrap_or(false)
+            if has_hyprctl {
+                Command::new("hyprctl")
+                    .args(["-j", "clients"])
+                    .output()
+                    .ok()
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .map(|j| j.contains("\"class\": \"steam\"") || j.contains("\"class\":\"steam\""))
+                    .unwrap_or(false)
+            } else {
+                Command::new("pgrep")
+                    .args(["-x", "steam"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            }
         };
 
-        // Wait up to 25s for Steam login or main window to appear
         let mut appeared = false;
         for _ in 0..50 {
             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -1445,7 +1771,6 @@ pub fn launch_official_steam_login(on_finished: impl FnOnce() + Send + 'static) 
             }
         }
         if appeared {
-            // Poll until user closes Steam login/main window
             while has_steam_gui() {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
@@ -1455,42 +1780,265 @@ pub fn launch_official_steam_login(on_finished: impl FnOnce() + Send + 'static) 
     });
 }
 
-/// Launch a real game via the lightweight 0 MB shim (using `~/.local/bin/steam-tui-backend` if
-/// installed, or native `/usr/bin/steam -silent -applaunch <appid>` fallback).
-pub fn dispatch_real_game_launch(appid: u32, use_shim: bool, offline: bool) -> Result<u32, String> {
-    let backend = home_dir().join(".local/bin/steam-tui-backend");
-    if backend.is_file() {
-        let mut cmd = Command::new(&backend);
-        cmd.arg("--launch-and-monitor").arg(appid.to_string());
-        if use_shim {
-            cmd.arg("--shim");
-        } else {
-            cmd.arg("--official");
+/// 100% standalone native Rust game dispatcher:
+/// - `use_shim == true`: Launches directly via 0 MB Goldberg Shim + Proton/Native ELF
+///   (skipping `start_protected_game.exe` / EAC launchers for safe offline single-player).
+///   Falls back cleanly to native headless Steam if Goldberg DLLs are not yet installed.
+/// - `use_shim == false`: Starts minimal headless Steam and invokes `-applaunch <appid>`.
+pub fn dispatch_real_game_launch(ctx: &LaunchContext) -> Result<(u32, bool), String> {
+    if ctx.use_shim {
+        if let Ok(pid) = launch_via_native_shim(ctx) {
+            return Ok((pid, true));
         }
-        if offline {
-            cmd.arg("--offline");
-        }
-        let child = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        return Ok(child.id());
     }
 
-    let mut cmd = Command::new("/usr/bin/steam");
-    cmd.arg("-silent");
-    if offline {
-        cmd.arg("-offline");
-    }
-    cmd.arg("-applaunch").arg(appid.to_string());
-    let child = cmd
+    // Native Headless Steam fallback / official launch
+    let appid = ctx.appid;
+    let offline = ctx.offline;
+    let child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            "steam_flags='-silent -nofriendsui -nochatui -noverifyfiles -cef-disable-gpu -cef-disable-gpu-compositing -cef-in-process-gpu -cef-disable-hang-timeouts -cef-enable-debugging'; \
+             if ! pgrep -x steam >/dev/null 2>&1; then \
+               /usr/bin/steam $steam_flags {} >/dev/null 2>&1 & \
+               for i in $(seq 1 30); do curl -fsL http://127.0.0.1:8080/json >/dev/null 2>&1 && break; sleep 0.5; done; \
+             fi; \
+             exec /usr/bin/steam -silent {} -applaunch {appid}",
+            if offline { "-offline" } else { "" },
+            if offline { "-offline" } else { "" },
+        ))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
+    Ok((child.id(), false))
+}
+
+fn find_shim_dir() -> Option<PathBuf> {
+    let own = home_dir().join(".local/share/steam-rust/shim");
+    if own.is_dir() {
+        return Some(own);
+    }
+    // Seamlessly discover existing Goldberg shim binaries if installed on the system
+    let legacy = home_dir().join(".local/share/steam_tui/shim");
+    if legacy.is_dir() {
+        return Some(legacy);
+    }
+    None
+}
+
+fn find_proton_binary(runtime: &str) -> Option<PathBuf> {
+    let candidates = [
+        steam_root().join("compatibilitytools.d").join(runtime).join("proton"),
+        PathBuf::from("/usr/share/steam/compatibilitytools.d")
+            .join(runtime)
+            .join("proton"),
+    ];
+    for p in candidates {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for lib in discover_library_folders() {
+        let p = lib.join("steamapps/common").join(runtime).join("proton");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    // Fallback to first auto-discovered Proton runner on disk
+    for r in discover_proton_runtimes() {
+        for base in [
+            steam_root().join("compatibilitytools.d"),
+            PathBuf::from("/usr/share/steam/compatibilitytools.d"),
+        ] {
+            let p = base.join(&r).join("proton");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        for lib in discover_library_folders() {
+            let p = lib.join("steamapps/common").join(&r).join("proton");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Locate the primary game binary in `install_path`, explicitly skipping anti-cheat bootstrappers
+/// (`start_protected_game.exe`, `easyanticheat*`, `battleye*`) and utility binaries so single-player
+/// shim launches target the actual game executable directly.
+fn find_primary_executable(install_path: &Path, prefer_elf: bool) -> Option<(PathBuf, bool)> {
+    let mut best_exe: Option<(PathBuf, u64)> = None;
+    let mut best_elf: Option<(PathBuf, u64)> = None;
+    let mut stack = vec![(install_path.to_path_buf(), 0usize)];
+
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 3 {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let low = entry.file_name().to_str().unwrap_or("").to_lowercase();
+            if p.is_dir() {
+                if !low.starts_with('.')
+                    && low != "easyanticheat"
+                    && low != "battleye"
+                    && low != "_commonredist"
+                    && low != "redist"
+                {
+                    stack.push((p, depth + 1));
+                }
+                continue;
+            }
+            if low.contains("crash")
+                || low.contains("unins")
+                || low.contains("setup")
+                || low.contains("redist")
+                || low.contains("vcredist")
+                || low.contains("dxsetup")
+                || low.contains("easyanticheat")
+                || low.contains("battleye")
+                || low == "start_protected_game.exe"
+                || low.ends_with("_be.exe")
+                || low.ends_with("-eac.exe")
+            {
+                continue;
+            }
+            let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            if low.ends_with(".exe") {
+                if best_exe.as_ref().map(|(_, s)| sz > *s).unwrap_or(true) {
+                    best_exe = Some((p, sz));
+                }
+            } else if (low.ends_with(".x86_64") || low.ends_with(".x86") || !low.contains('.'))
+                && sz > 100_000
+                && is_elf_binary(&p)
+            {
+                if best_elf.as_ref().map(|(_, s)| sz > *s).unwrap_or(true) {
+                    best_elf = Some((p, sz));
+                }
+            }
+        }
+    }
+
+    if prefer_elf {
+        best_elf
+            .map(|(p, _)| (p, true))
+            .or_else(|| best_exe.map(|(p, _)| (p, false)))
+    } else {
+        best_exe
+            .map(|(p, _)| (p, false))
+            .or_else(|| best_elf.map(|(p, _)| (p, true)))
+    }
+}
+
+fn launch_via_native_shim(ctx: &LaunchContext) -> Result<u32, String> {
+    let shim_dir = find_shim_dir().ok_or_else(|| "Goldberg shim directory not found".to_string())?;
+    let (exe_path, is_elf) = find_primary_executable(&ctx.install_path, ctx.is_native_linux)
+        .ok_or_else(|| "Primary game executable not found".to_string())?;
+    let cwd = exe_path.parent().unwrap_or(&ctx.install_path);
+
+    let mut env_vars: Vec<(String, String)> = vec![
+        ("SteamAppId".into(), ctx.appid.to_string()),
+        ("SteamGameId".into(), ctx.appid.to_string()),
+        ("SteamUser".into(), ctx.persona_name.clone()),
+        ("SteamAccountId".into(), ctx.account_id32.to_string()),
+        ("SteamID".into(), ctx.steamid64.to_string()),
+    ];
+
+    let base_cmd: Vec<String> = if is_elf {
+        let ld = format!(
+            "{}:{}:{}",
+            shim_dir.join("x64").display(),
+            shim_dir.join("x32").display(),
+            std::env::var("LD_LIBRARY_PATH").unwrap_or_default()
+        );
+        env_vars.push(("SteamPath".into(), steam_root().to_string_lossy().into_owned()));
+        env_vars.push(("LD_LIBRARY_PATH".into(), ld));
+        vec![exe_path.to_string_lossy().into_owned()]
+    } else {
+        let proton_bin = find_proton_binary(&ctx.runtime)
+            .ok_or_else(|| format!("Proton runtime '{}' not found on disk", ctx.runtime))?;
+        let shim_proton = shim_dir.join("proton");
+        let fake_steam = shim_dir.join("fake_steam");
+        let fake_legacy = fake_steam.join("legacycompat");
+        let _ = fs::create_dir_all(&fake_legacy);
+
+        for dll in ["steamclient64.dll", "steamclient.dll"] {
+            let src = shim_proton.join(dll);
+            if src.is_file() {
+                let tgt = fake_legacy.join(dll);
+                let _ = fs::remove_file(&tgt);
+                let _ = fs::copy(&src, &tgt);
+
+                for sub in [
+                    "pfx/drive_c/Program Files (x86)/Steam",
+                    "pfx/drive_c/windows/system32",
+                    "pfx/drive_c/windows/syswow64",
+                ] {
+                    let dst_dir = ctx.compat_data_path.join(sub);
+                    if dst_dir.is_dir() {
+                        let dst = dst_dir.join(dll);
+                        let _ = fs::remove_file(&dst);
+                        let _ = fs::copy(&src, &dst);
+                    }
+                }
+            }
+        }
+
+        let _ = fs::create_dir_all(&ctx.compat_data_path);
+        env_vars.push(("SteamPath".into(), fake_steam.to_string_lossy().into_owned()));
+        env_vars.push((
+            "STEAM_COMPAT_CLIENT_INSTALL_PATH".into(),
+            fake_steam.to_string_lossy().into_owned(),
+        ));
+        env_vars.push((
+            "STEAM_COMPAT_DATA_PATH".into(),
+            ctx.compat_data_path.to_string_lossy().into_owned(),
+        ));
+        env_vars.push(("PROTON_DISABLE_LSTEAMCLIENT".into(), "1".into()));
+        env_vars.push((
+            "WINEDLLOVERRIDES".into(),
+            "steamclient,steamclient64=n,b;winebrowser.exe=d".into(),
+        ));
+        env_vars.push(("WINEDLLPATH".into(), shim_proton.to_string_lossy().into_owned()));
+
+        vec![
+            proton_bin.to_string_lossy().into_owned(),
+            "run".into(),
+            exe_path.to_string_lossy().into_owned(),
+        ]
+    };
+
+    // Expand user launch_options (`%command%` wrapper & env vars) via `/bin/sh -c`
+    let quoted_base: String = base_cmd
+        .iter()
+        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let shell_cmd = if ctx.launch_options.trim().is_empty() {
+        format!("exec {quoted_base}")
+    } else if ctx.launch_options.contains("%command%") {
+        format!("exec {}", ctx.launch_options.replace("%command%", &quoted_base))
+    } else {
+        format!("exec {quoted_base} {}", ctx.launch_options)
+    };
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(shell_cmd)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (k, v) in env_vars {
+        cmd.env(k, v);
+    }
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
     Ok(child.id())
 }
 
@@ -1618,33 +2166,14 @@ pub fn stop_active_session_and_reclaim(
     });
 }
 
-/// Trigger a real headless Steam download or update for `appid`.
-pub fn dispatch_real_download(appid: u32, is_install: bool) {
+/// Trigger a real standalone headless Steam download or update for `appid` (no steam-tui needed).
+/// Starts minimal headless Steam, waits for IPC readiness, and triggers `steam://install/<appid>`
+/// (which immediately un-schedules pending updates like `StateFlags == 6` and starts new installs).
+pub fn dispatch_real_download(appid: u32, _is_install: bool) {
     std::thread::spawn(move || {
-        let backend = home_dir().join(".local/bin/steam-tui-backend");
-        if backend.is_file() {
-            let flag = if is_install { "--install" } else { "--track-update" };
-            let _ = Command::new(&backend)
-                .args([flag, &appid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            return;
-        }
-        let arg = if is_install {
-            format!("steam://install/{appid}")
-        } else {
-            format!("+app_update {appid}")
-        };
-        let mut cmd = Command::new("/usr/bin/steam");
-        cmd.arg("-silent");
-        if is_install {
-            cmd.arg(arg);
-        } else {
-            cmd.arg("+app_update").arg(appid.to_string());
-        }
-        let _ = cmd
+        ensure_headless_steam_ready(false);
+        let _ = Command::new("/usr/bin/steam")
+            .args(["-silent", &format!("steam://install/{appid}")])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1694,35 +2223,24 @@ pub fn pause_or_stop_download_on_steam(appid: u32, shutdown_if_idle: bool) {
     });
 }
 
-/// Trigger real Steam game uninstallation (only invoked AFTER the user confirms the Safe Uninstall
-/// Save-Backup Guard modal), then reclaims Steam RAM when idle.
+/// Trigger real standalone Steam uninstallation (only invoked AFTER the user confirms the Safe
+/// Uninstall Save-Backup Guard modal), then reclaims Steam RAM when idle.
 pub fn dispatch_real_uninstall(appid: u32) {
     std::thread::spawn(move || {
-        use std::io::Write;
-        let backend = home_dir().join(".local/bin/steam-tui-backend");
-        if backend.is_file() {
-            if let Ok(mut child) = Command::new(&backend)
-                .args(["--uninstall", &appid.to_string()])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(b"y\n");
-                }
-                let _ = child.wait();
-                shutdown_steam_reclaim_vram();
-                return;
-            }
-        }
+        ensure_headless_steam_ready(false);
         let _ = Command::new("/usr/bin/steam")
             .args(["-silent", "+app_uninstall", &appid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        // Wait briefly for Steam to clear the manifest before shutting down
+        for _ in 0..16 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if !poll_manifest_download_progress(appid).installed_on_disk {
+                break;
+            }
+        }
         shutdown_steam_reclaim_vram();
     });
 }
@@ -2047,7 +2565,7 @@ pub fn fetch_hltb_hours(appid: u32, title: &str) -> Option<f32> {
     let auth_hdr = format!("x-auth-token: {token}");
     let out = Command::new("curl")
         .args([
-            "-fsSL",
+            "-fsL",
             "--max-time",
             "5",
             "-X",
@@ -2066,6 +2584,7 @@ pub fn fetch_hltb_hours(appid: u32, title: &str) -> Option<f32> {
             &payload,
             "https://howlongtobeat.com/api/search/site",
         ])
+        .stderr(Stdio::null())
         .output()
         .ok()?;
     if !out.status.success() {
@@ -2292,11 +2811,11 @@ fn parse_workshop_objects(json: &str) -> Vec<WorkshopItemMeta> {
 
 fn curl_get_with_headers(url: &str, headers: &[&str]) -> Option<String> {
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "--max-time", "5"]);
+    cmd.args(["-fsL", "--max-time", "5"]);
     for h in headers {
         cmd.arg("-H").arg(h);
     }
-    cmd.arg(url);
+    cmd.arg(url).stderr(Stdio::null());
     let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
@@ -2396,7 +2915,8 @@ pub fn fetch_workshop_item_details(appid: u32, ids: &[u64]) -> Vec<WorkshopItemM
 
 fn curl_post(url: &str, body: &str) -> Option<String> {
     let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "6", "-X", "POST", "-d", body, url])
+        .args(["-fsL", "--max-time", "6", "-X", "POST", "-d", body, url])
+        .stderr(Stdio::null())
         .output()
         .ok()?;
     if !out.status.success() {
@@ -2444,7 +2964,8 @@ fn clean_workshop_bbcode(raw: &str) -> String {
 
 fn curl_get(url: &str) -> Option<String> {
     let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "4", url])
+        .args(["-fsL", "--max-time", "4", url])
+        .stderr(Stdio::null())
         .output()
         .ok()?;
     if !out.status.success() {
@@ -2456,13 +2977,15 @@ fn curl_get(url: &str) -> Option<String> {
 fn curl_download(url: &str, dest: &Path) -> bool {
     Command::new("curl")
         .args([
-            "-fsSL",
+            "-fsL",
             "--max-time",
             "6",
             "-o",
             &dest.to_string_lossy(),
             url,
         ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
