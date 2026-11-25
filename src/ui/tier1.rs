@@ -368,10 +368,10 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
         }
     };
 
-    let title_block = if let Some(logo) = &s.active_logo {
+    let title_block = if s.active_logo_visible {
         col()
             .gap(8.0)
-            .child(el().w(310.0).h(112.0).pixels_fit(logo, SurfaceFit::Fit))
+            .child(el().w(310.0).h(112.0).pixels_fit(&s.active_logo, SurfaceFit::Fit))
     } else {
         col().gap(6.0).child(
             text(game.title.clone())

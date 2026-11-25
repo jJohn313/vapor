@@ -171,10 +171,10 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
     let is_ac_offline = matches!(game.engine_mode, EngineMode::AntiCheatOptionalOffline { .. });
     let queue_pos = s.queue_position(game.appid);
 
-    let title_el = if let Some(logo) = &s.active_logo {
+    let title_el = if s.active_logo_visible {
         el().w(330.0)
             .h(114.0)
-            .pixels_fit(logo, SurfaceFit::Fit)
+            .pixels_fit(&s.active_logo, SurfaceFit::Fit)
     } else {
         text(game.title.clone())
             .font(typo::DETAIL_DISPLAY)

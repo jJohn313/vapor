@@ -1,22 +1,25 @@
 use crate::art::{
-    DecodedArtData, decode_achievement_emblem_raw, decode_game_art_raw, find_in_librarycache,
-    generate_achievement_emblem, load_cached_achievement_icon, load_game_art_into,
-    make_fallback_palette, update_aurora_surface,
+    BANNER_H, BANNER_W, DecodedArtData, LOGO_H, LOGO_W, decode_achievement_emblem_raw,
+    decode_game_art_raw, find_in_librarycache, generate_achievement_emblem, has_fast_hero_cache,
+    load_cached_achievement_icon, load_game_art_into, make_fallback_palette,
+    release_freed_heap_to_os, update_aurora_surface, warm_fast_hero_cache_if_needed,
+    write_fast_hero_cache,
 };
 use crate::steam::{
-    CachedStoreMeta, CloudStateRaw, CloudSyncReport, LaunchContext, LiveDownloadTelemetry,
-    LocalModEntry, SteamAccount, UserGameOverride, delete_local_mod_on_disk,
-    discover_proton_runtimes, dispatch_real_download, dispatch_real_game_launch,
-    dispatch_real_uninstall, fetch_live_steam_telemetry, format_relative_timestamp, home_dir,
-    inspect_install_binary_and_ac, inspect_steam_cloud_and_saves, install_workshop_mod_real,
-    is_game_or_launcher_alive, launch_official_steam_login, load_awacy_anticheat_map,
-    load_cached_workshop_details, load_local_achievements, load_local_app_configs,
-    load_owned_games_catalog, load_steam_accounts, load_user_overrides, open_path_or_url,
-    pause_or_stop_download_on_steam, poll_live_download_telemetry, query_gpu_vram_mb,
-    read_config_key, save_config_keys, save_user_overrides, scan_installed_manifests,
-    scan_local_mods, shutdown_steam_reclaim_vram, stop_active_session_and_reclaim,
-    sync_awacy_if_stale, toggle_local_mod_on_disk, toggle_workshop_mod_on_disk,
-    uninstall_workshop_mod_on_disk, write_steam_compat_tool, write_steam_launch_options,
+    CachedStoreMeta, CloudStateRaw, CloudSyncReport, InstallDriveOption, LaunchContext,
+    LiveDownloadTelemetry, LocalModEntry, SteamAccount, UserGameOverride, delete_local_mod_on_disk,
+    discover_install_drives, discover_proton_runtimes, dispatch_real_download,
+    dispatch_real_game_launch, dispatch_real_uninstall, ensure_steam_library_skeleton,
+    fetch_live_steam_telemetry, format_relative_timestamp, home_dir, inspect_install_binary_and_ac,
+    inspect_steam_cloud_and_saves, install_workshop_mod_real, is_game_or_launcher_alive,
+    launch_official_steam_login, load_awacy_anticheat_map, load_cached_workshop_details,
+    load_local_achievements, load_local_app_configs, load_owned_games_catalog, load_steam_accounts,
+    load_user_overrides, open_path_or_url, pause_or_stop_download_on_steam,
+    poll_live_download_telemetry, query_gpu_vram_mb, read_config_key, save_config_keys,
+    save_user_overrides, scan_installed_manifests, scan_local_mods, shutdown_steam_reclaim_vram,
+    stop_active_session_and_reclaim, sync_awacy_if_stale, toggle_local_mod_on_disk,
+    toggle_workshop_mod_on_disk, uninstall_workshop_mod_on_disk, write_steam_compat_tool,
+    write_steam_launch_options,
 };
 use crate::theme::GamePalette;
 use rune::{Pixels, TextEdit, Waker};
@@ -24,6 +27,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ViewTier {
@@ -213,6 +217,7 @@ pub struct DownloadJob {
     pub eta_override_secs: Option<u32>,
     pub phase: String,
     pub is_install: bool,
+    pub target_library: Option<PathBuf>,
     pub dispatched: bool,
     pub prev_bytes: u64,
     pub prev_poll_t: f64,
@@ -274,7 +279,16 @@ pub struct UninstallPrompt {
     pub report: CloudSyncReport,
 }
 
-const ART_LRU_CAP: usize = 6;
+const ART_LRU_CAP: usize = 4;
+
+#[derive(Clone, Debug)]
+pub struct InstallPrompt {
+    pub idx: usize,
+    pub title: String,
+    pub install_mb: u32,
+    pub drives: Vec<InstallDriveOption>,
+    pub selected_drive_idx: usize,
+}
 
 pub struct TelemetryUpdate {
     pub appid: u32,
@@ -298,6 +312,27 @@ struct CachedArt {
     data: DecodedArtData,
 }
 
+struct ArtDecodeJob {
+    appid: u32,
+    seq: u64,
+    seed: u32,
+    fallback: [[u8; 3]; 3],
+}
+
+struct EmblemDecodeJob {
+    appid: u32,
+    seq: u64,
+    pending: Vec<(u32, String, f32, bool)>,
+}
+
+#[derive(Default)]
+struct ArtWorkerState {
+    latest: Option<ArtDecodeJob>,
+    prefetch: VecDeque<ArtDecodeJob>,
+    warm_appids: VecDeque<u32>,
+    emblem_job: Option<EmblemDecodeJob>,
+}
+
 pub struct AppState {
     pub accounts: Vec<SteamAccount>,
     pub active_account_idx: usize,
@@ -307,14 +342,19 @@ pub struct AppState {
     pub steam_api_key_input: TextEdit,
     pub sgdb_api_key_input: TextEdit,
     pub uninstall_prompt: Option<UninstallPrompt>,
+    pub install_prompt: Option<InstallPrompt>,
     pub games: Vec<GameEntry>,
-    // Single active GPU texture slot + small 6-slot RAM LRU for instant 0ms game switching
+    // Single fixed-size GPU texture slots (reused in-place so Rune ImageAtlas never leaks pages)
     pub active_banner: Pixels,
-    pub active_logo: Option<Pixels>,
+    pub active_logo: Pixels,
+    pub active_logo_visible: bool,
     pub active_art_appid: u32,
     art_lru: VecDeque<CachedArt>,
+    ach_emblem_pool: Vec<Pixels>,
     art_gen: u64,
     ach_gen: u64,
+    art_worker: Arc<(Mutex<ArtWorkerState>, Condvar)>,
+    pub worker_waker: Arc<Mutex<Option<Waker>>>,
     pub overrides: HashMap<u32, UserGameOverride>,
     pub available_runtimes: Vec<String>,
     pub selected_idx: usize,
@@ -346,9 +386,7 @@ pub struct AppState {
     pub waker: Option<Waker>,
     pub api_tx: Sender<TelemetryUpdate>,
     pub api_rx: Receiver<TelemetryUpdate>,
-    pub art_tx: Sender<DecodedArtMsg>,
     pub art_rx: Receiver<DecodedArtMsg>,
-    pub ach_tx: Sender<DecodedEmblemsMsg>,
     pub ach_rx: Receiver<DecodedEmblemsMsg>,
     pub session_tx: Sender<SessionProbeResult>,
     pub session_rx: Receiver<SessionProbeResult>,
@@ -379,28 +417,30 @@ impl AppState {
             real_games
         };
 
-        // Decode ONLY the single currently selected game's artwork into the reused active slot
+        // Decode ONLY the single currently selected game's artwork into fixed-size reused active slots
         let active_banner = Pixels::new();
+        let active_logo = Pixels::new();
+        let mut active_logo_visible = false;
         let mut active_art_appid = 0;
         let mut art_lru = VecDeque::with_capacity(ART_LRU_CAP);
-        let active_logo = if let Some(first) = games.first_mut() {
+        if let Some(first) = games.first_mut() {
             let decoded = decode_game_art_raw(first.appid, default_seed_colors(1), 1);
-            active_banner.set(decoded.banner_w, decoded.banner_h, decoded.banner_rgba.clone());
-            let logo = decoded.logo.as_ref().map(|(w, h, rgba)| {
-                let p = Pixels::new();
-                p.set(*w, *h, rgba.clone());
-                p
-            });
+            if decoded.needs_disk_cache {
+                write_fast_hero_cache(first.appid, &decoded.banner_rgba);
+            }
+            active_banner.set(BANNER_W, BANNER_H, decoded.banner_rgba.clone());
+            if let Some(ref lrgba) = decoded.logo_rgba {
+                active_logo.set(LOGO_W, LOGO_H, lrgba.clone());
+                active_logo_visible = true;
+            }
             first.palette = decoded.palette;
             active_art_appid = first.appid;
             art_lru.push_back(CachedArt {
                 appid: first.appid,
                 data: decoded,
             });
-            logo
-        } else {
-            None
-        };
+            release_freed_heap_to_os();
+        }
 
         let init_pal = games[0].palette;
         let init_aurora = init_pal.aurora_rgb;
@@ -429,6 +469,31 @@ impl AppState {
         let (dl_tx, dl_rx) = channel();
         let (login_done_tx, login_done_rx) = channel();
 
+        // Single persistent background worker for hero art, neighbor prefetch, fast JPEG warming,
+        // and achievement emblems -> eliminates multi-thread glibc malloc arena bloat!
+        let warm_appids: VecDeque<u32> = games
+            .iter()
+            .filter(|g| g.is_installed() && !has_fast_hero_cache(g.appid))
+            .take(40)
+            .map(|g| g.appid)
+            .collect();
+        let art_worker = Arc::new((
+            Mutex::new(ArtWorkerState {
+                warm_appids,
+                ..Default::default()
+            }),
+            Condvar::new(),
+        ));
+        let worker_waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        if !cfg!(test) {
+            spawn_single_art_worker(
+                Arc::clone(&art_worker),
+                art_tx.clone(),
+                ach_tx.clone(),
+                Arc::clone(&worker_waker),
+            );
+        }
+
         let mut s = Self {
             accounts,
             active_account_idx: 0,
@@ -438,13 +503,18 @@ impl AppState {
             steam_api_key_input: TextEdit::new(""),
             sgdb_api_key_input: TextEdit::new(""),
             uninstall_prompt: None,
+            install_prompt: None,
             games,
             active_banner,
             active_logo,
+            active_logo_visible,
             active_art_appid,
             art_lru,
+            ach_emblem_pool: Vec::new(),
             art_gen: 0,
             ach_gen: 0,
+            art_worker,
+            worker_waker,
             overrides,
             available_runtimes,
             selected_idx: 0,
@@ -474,9 +544,7 @@ impl AppState {
             waker: None,
             api_tx,
             api_rx,
-            art_tx,
             art_rx,
-            ach_tx,
             ach_rx,
             session_tx,
             session_rx,
@@ -486,6 +554,7 @@ impl AppState {
             login_done_rx,
             fetched_appids: HashSet::new(),
         };
+        s.enqueue_neighbor_prefetch(0);
         s.request_live_telemetry_for_selected();
         s
     }
@@ -521,14 +590,19 @@ impl AppState {
         }
     }
 
-    /// Synchronously decode the selected game's hero & logo into the reused active slot (used by `--snap` scenes).
+    /// Synchronously decode the selected game's hero & logo into the reused active slots (`--snap` scenes).
     pub fn load_active_art(&mut self, idx: usize) {
         if let Some(g) = self.games.get_mut(idx) {
             let appid = g.appid;
             let seed = (idx as u32) + 1;
-            let (logo, pal) =
-                load_game_art_into(&self.active_banner, appid, default_seed_colors(seed), seed);
-            self.active_logo = logo;
+            let (has_logo, pal) = load_game_art_into(
+                &self.active_banner,
+                &self.active_logo,
+                appid,
+                default_seed_colors(seed),
+                seed,
+            );
+            self.active_logo_visible = has_logo;
             self.active_art_appid = appid;
             g.palette = pal;
         }
@@ -536,12 +610,13 @@ impl AppState {
 
     fn apply_decoded_art(&mut self, appid: u32, data: &DecodedArtData) {
         self.active_banner
-            .set(data.banner_w, data.banner_h, data.banner_rgba.clone());
-        self.active_logo = data.logo.as_ref().map(|(w, h, rgba)| {
-            let p = Pixels::new();
-            p.set(*w, *h, rgba.clone());
-            p
-        });
+            .set(BANNER_W, BANNER_H, data.banner_rgba.clone());
+        if let Some(ref lrgba) = data.logo_rgba {
+            self.active_logo.set(LOGO_W, LOGO_H, lrgba.clone());
+            self.active_logo_visible = true;
+        } else {
+            self.active_logo_visible = false;
+        }
         self.active_art_appid = appid;
         if let Some(g) = self.games.iter_mut().find(|g| g.appid == appid) {
             g.palette = data.palette;
@@ -560,7 +635,42 @@ impl AppState {
         self.art_lru.push_back(CachedArt { appid, data });
     }
 
-    /// Instant LRU hit (<0.5ms) or zero-stall off-thread decode of hero banner + logo + Matugen palette.
+    /// Quietly prefetch `idx + 1` and `idx - 1` into the 4-slot LRU so rapid Up/Down scrolling hits RAM in 0ms.
+    fn enqueue_neighbor_prefetch(&self, idx: usize) {
+        let list = self.filtered_indices();
+        let Some(pos) = list.iter().position(|&i| i == idx) else {
+            return;
+        };
+        let mut jobs = VecDeque::new();
+        for neighbor_pos in [pos + 1, pos.saturating_sub(1)] {
+            if neighbor_pos == pos || neighbor_pos >= list.len() {
+                continue;
+            }
+            let nidx = list[neighbor_pos];
+            let Some(g) = self.games.get(nidx) else {
+                continue;
+            };
+            if self.art_lru.iter().any(|e| e.appid == g.appid) {
+                continue;
+            }
+            let seed = (nidx as u32) + 1;
+            jobs.push_back(ArtDecodeJob {
+                appid: g.appid,
+                seq: 0,
+                seed,
+                fallback: default_seed_colors(seed),
+            });
+        }
+        if !jobs.is_empty() {
+            let (lock, cv) = &*self.art_worker;
+            if let Ok(mut st) = lock.lock() {
+                st.prefetch = jobs;
+                cv.notify_one();
+            }
+        }
+    }
+
+    /// Instant LRU hit (<0.5ms) or latest-wins single-worker decode (zero thread storms, zero arena bloat).
     fn request_art_async(&mut self, idx: usize, force_reload: bool) {
         let Some(g) = self.games.get(idx) else {
             return;
@@ -578,27 +688,30 @@ impl AppState {
                 self.art_gen = self.art_gen.wrapping_add(1);
                 self.apply_decoded_art(appid, &entry.data);
                 self.art_lru.push_back(entry);
+                self.enqueue_neighbor_prefetch(idx);
                 return;
             }
         }
 
-        // Cache miss: decode entirely off the UI thread so switching games is 0ms instant
+        // Cache miss: overwrite single latest-wins slot so skipped games during rapid scrolling are never decoded
         self.art_gen = self.art_gen.wrapping_add(1);
         let seq = self.art_gen;
         let seed = (idx as u32) + 1;
-        let fallback = default_seed_colors(seed);
-        let tx = self.art_tx.clone();
-        let waker = self.waker.clone();
-        std::thread::spawn(move || {
-            let data = decode_game_art_raw(appid, fallback, seed);
-            let _ = tx.send(DecodedArtMsg { appid, seq, data });
-            if let Some(w) = waker {
-                w();
-            }
-        });
+        let job = ArtDecodeJob {
+            appid,
+            seq,
+            seed,
+            fallback: default_seed_colors(seed),
+        };
+        let (lock, cv) = &*self.art_worker;
+        if let Ok(mut st) = lock.lock() {
+            st.latest = Some(job);
+            cv.notify_one();
+        }
+        self.enqueue_neighbor_prefetch(idx);
     }
 
-    /// Off-thread achievement emblem hydration so opening Tier 2 never stalls the UI thread.
+    /// Off-thread achievement emblem hydration on the single art worker (zero extra thread arenas).
     fn request_achievement_emblems_async(&mut self, idx: usize) {
         let Some(g) = self.games.get(idx) else {
             return;
@@ -615,22 +728,15 @@ impl AppState {
         }
         self.ach_gen = self.ach_gen.wrapping_add(1);
         let seq = self.ach_gen;
-        let tx = self.ach_tx.clone();
-        let waker = self.waker.clone();
-        std::thread::spawn(move || {
-            let items: Vec<(u32, u32, u32, Vec<u8>)> = pending
-                .into_iter()
-                .map(|(id, name, rarity, unlocked)| {
-                    let (w, h, rgba) =
-                        decode_achievement_emblem_raw(appid, id, &name, rarity, unlocked);
-                    (id, w, h, rgba)
-                })
-                .collect();
-            let _ = tx.send(DecodedEmblemsMsg { appid, seq, items });
-            if let Some(w) = waker {
-                w();
-            }
-        });
+        let (lock, cv) = &*self.art_worker;
+        if let Ok(mut st) = lock.lock() {
+            st.emblem_job = Some(EmblemDecodeJob {
+                appid,
+                seq,
+                pending,
+            });
+            cv.notify_one();
+        }
     }
 
     /// Synchronously hydrate achievement emblems (used only by headless `--snap` scenes).
@@ -736,7 +842,74 @@ impl AppState {
         self.download_queue.iter().position(|j| j.appid == appid)
     }
 
+    /// Open the Install Location Picker modal before starting a fresh install.
+    pub fn open_install_picker(&mut self, idx: usize) {
+        let Some(game) = self.games.get(idx) else {
+            return;
+        };
+        if self.queue_position(game.appid).is_some() {
+            return;
+        }
+        let install_mb = match game.install_state {
+            InstallState::Uninstalled { install_mb } => install_mb,
+            _ => {
+                self.enqueue_download_inner(idx, None);
+                return;
+            }
+        };
+        let drives = discover_install_drives();
+        let needed_gb = install_mb as f32 / 1024.0;
+        let selected_drive_idx = drives
+            .iter()
+            .position(|d| d.free_gb >= needed_gb)
+            .unwrap_or(0);
+        self.install_prompt = Some(InstallPrompt {
+            idx,
+            title: game.title.clone(),
+            install_mb,
+            drives,
+            selected_drive_idx,
+        });
+    }
+
+    pub fn confirm_install_from_picker(&mut self) {
+        let Some(prompt) = self.install_prompt.take() else {
+            return;
+        };
+        let Some(drive) = prompt.drives.get(prompt.selected_drive_idx) else {
+            self.enqueue_download_inner(prompt.idx, None);
+            return;
+        };
+        if drive.library_index.is_none() {
+            if let Err(err) = ensure_steam_library_skeleton(&drive.library_path) {
+                self.toast(format!("Library creation failed: {err}"));
+                return;
+            }
+        }
+        let target_label = drive.label.clone();
+        let created = drive.library_index.is_none();
+        let target_path = drive.library_path.clone();
+        self.enqueue_download_inner(prompt.idx, Some(target_path));
+        if created {
+            self.toast(format!(
+                "Created SteamLibrary on {target_label} — installing {}",
+                prompt.title
+            ));
+        }
+    }
+
     pub fn enqueue_download(&mut self, idx: usize) {
+        let Some(game) = self.games.get(idx) else {
+            return;
+        };
+        if matches!(game.install_state, InstallState::Uninstalled { .. }) {
+            self.open_install_picker(idx);
+            return;
+        }
+        self.enqueue_download_inner(idx, None);
+    }
+
+    fn enqueue_download_inner(&mut self, idx: usize, target_library: Option<PathBuf>) {
         let Some(game) = self.games.get(idx) else {
             return;
         };
@@ -762,6 +935,7 @@ impl AppState {
             eta_override_secs: None,
             phase: "Starting Steam…".into(),
             is_install,
+            target_library: target_library.clone(),
             dispatched: is_front && !self.downloads_paused,
             prev_bytes: 0,
             prev_poll_t: self.last_poll_t,
@@ -769,7 +943,7 @@ impl AppState {
             probe_in_flight: false,
         });
         if is_front && !self.downloads_paused && !cfg!(test) {
-            dispatch_real_download(appid, is_install);
+            dispatch_real_download(appid, is_install, target_library);
         }
         let pos = self.download_queue.len() - 1;
         if pos == 0 {
@@ -791,7 +965,7 @@ impl AppState {
                     pause_or_stop_download_on_steam(front.appid, false);
                 } else {
                     front.dispatched = true;
-                    dispatch_real_download(front.appid, front.is_install);
+                    dispatch_real_download(front.appid, front.is_install, front.target_library.clone());
                 }
             }
         }
@@ -814,7 +988,7 @@ impl AppState {
                 if let Some(next) = self.download_queue.front_mut() {
                     if !self.downloads_paused && !next.dispatched {
                         next.dispatched = true;
-                        dispatch_real_download(next.appid, next.is_install);
+                        dispatch_real_download(next.appid, next.is_install, next.target_library.clone());
                     }
                 }
             }
@@ -1287,18 +1461,23 @@ impl AppState {
             self.insert_art_lru(msg.appid, msg.data);
         }
 
-        // 0b. Drain off-thread decoded achievement emblems for active Tier 2 game
+        // 0b. Drain off-thread decoded achievement emblems for active Tier 2 game (reusing pooled 48x48 Pixels slots!)
         while let Ok(msg) = self.ach_rx.try_recv() {
             if msg.seq == self.ach_gen
                 && self.tier == ViewTier::Tier2
                 && msg.appid == selected_appid
             {
                 if let Some(g) = self.games.get_mut(self.selected_idx) {
+                    let mut pool_idx = 0usize;
                     for (id, w, h, rgba) in msg.items {
                         if let Some(a) = g.achievements.iter_mut().find(|a| a.id == id) {
-                            let p = Pixels::new();
-                            p.set(w, h, rgba);
-                            a.emblem = Some(p);
+                            if pool_idx >= self.ach_emblem_pool.len() {
+                                self.ach_emblem_pool.push(Pixels::new());
+                            }
+                            let slot = &self.ach_emblem_pool[pool_idx];
+                            slot.set(w, h, rgba);
+                            a.emblem = Some(slot.clone());
+                            pool_idx += 1;
                         }
                     }
                     changed = true;
@@ -1542,7 +1721,11 @@ impl AppState {
                 if let Some(next) = self.download_queue.front_mut() {
                     if !next.dispatched {
                         next.dispatched = true;
-                        dispatch_real_download(next.appid, next.is_install);
+                        dispatch_real_download(
+                            next.appid,
+                            next.is_install,
+                            next.target_library.clone(),
+                        );
                     }
                 } else if self.active_session.is_none() {
                     std::thread::spawn(shutdown_steam_reclaim_vram);
@@ -1627,7 +1810,11 @@ impl AppState {
             if let Some(front) = self.download_queue.front_mut() {
                 if !front.dispatched {
                     front.dispatched = true;
-                    dispatch_real_download(front.appid, front.is_install);
+                    dispatch_real_download(
+                        front.appid,
+                        front.is_install,
+                        front.target_library.clone(),
+                    );
                 }
                 if !front.probe_in_flight && (t - front.prev_poll_t) >= 1.0 {
                     front.prev_poll_t = t;
@@ -2017,6 +2204,127 @@ fn scan_subscribed_workshop_items(appid: u32, ws_dir: &PathBuf) -> Vec<WorkshopM
     scan_dir(&ws_dir.join(".disabled"), false);
     out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
     out
+}
+
+/// Single persistent background worker thread handling:
+/// 1. High-priority latest-wins hero banner/logo decoding (zero skipped-game waste)
+/// 2. Tier 2 achievement emblem decoding
+/// 3. Neighbor (`±1`) hero prefetching into the 4-slot LRU
+/// 4. Idle `hero_1280.jpg` fast thumbnail pre-warming for installed games
+/// Always calls `release_freed_heap_to_os()` after decoding large PNGs so RSS stays lean.
+fn spawn_single_art_worker(
+    worker: Arc<(Mutex<ArtWorkerState>, Condvar)>,
+    art_tx: Sender<DecodedArtMsg>,
+    ach_tx: Sender<DecodedEmblemsMsg>,
+    waker_slot: Arc<Mutex<Option<Waker>>>,
+) {
+    let wake_ui = move || {
+        if let Ok(guard) = waker_slot.lock() {
+            if let Some(w) = guard.as_ref() {
+                w();
+            }
+        }
+    };
+    let _ = std::thread::Builder::new()
+        .name("steam-rust-art".into())
+        .spawn(move || {
+            loop {
+                enum Work {
+                    Latest(ArtDecodeJob),
+                    Emblems(EmblemDecodeJob),
+                    Prefetch(ArtDecodeJob),
+                    Warm(u32),
+                }
+
+                let next = {
+                    let (lock, cv) = &*worker;
+                    let mut st = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    loop {
+                        if let Some(job) = st.latest.take() {
+                            break Work::Latest(job);
+                        }
+                        if let Some(job) = st.emblem_job.take() {
+                            break Work::Emblems(job);
+                        }
+                        if let Some(job) = st.prefetch.pop_front() {
+                            break Work::Prefetch(job);
+                        }
+                        if let Some(appid) = st.warm_appids.pop_front() {
+                            break Work::Warm(appid);
+                        }
+                        st = match cv.wait(st) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                };
+
+                match next {
+                    Work::Latest(job) => {
+                        let data = decode_game_art_raw(job.appid, job.fallback, job.seed);
+                        let cache_copy = if data.needs_disk_cache {
+                            Some(data.banner_rgba.clone())
+                        } else {
+                            None
+                        };
+                        let _ = art_tx.send(DecodedArtMsg {
+                            appid: job.appid,
+                            seq: job.seq,
+                            data,
+                        });
+                        wake_ui();
+                        if let Some(rgba) = cache_copy {
+                            write_fast_hero_cache(job.appid, &rgba);
+                            release_freed_heap_to_os();
+                        }
+                    }
+                    Work::Emblems(job) => {
+                        let items: Vec<(u32, u32, u32, Vec<u8>)> = job
+                            .pending
+                            .into_iter()
+                            .map(|(id, name, rarity, unlocked)| {
+                                let (w, h, rgba) = decode_achievement_emblem_raw(
+                                    job.appid, id, &name, rarity, unlocked,
+                                );
+                                (id, w, h, rgba)
+                            })
+                            .collect();
+                        let _ = ach_tx.send(DecodedEmblemsMsg {
+                            appid: job.appid,
+                            seq: job.seq,
+                            items,
+                        });
+                        wake_ui();
+                        release_freed_heap_to_os();
+                    }
+                    Work::Prefetch(job) => {
+                        let data = decode_game_art_raw(job.appid, job.fallback, job.seed);
+                        let cache_copy = if data.needs_disk_cache {
+                            Some(data.banner_rgba.clone())
+                        } else {
+                            None
+                        };
+                        let _ = art_tx.send(DecodedArtMsg {
+                            appid: job.appid,
+                            seq: 0,
+                            data,
+                        });
+                        if let Some(rgba) = cache_copy {
+                            write_fast_hero_cache(job.appid, &rgba);
+                            release_freed_heap_to_os();
+                        }
+                    }
+                    Work::Warm(appid) => {
+                        if warm_fast_hero_cache_if_needed(appid) {
+                            release_freed_heap_to_os();
+                        }
+                    }
+                }
+            }
+        });
 }
 
 fn default_seed_colors(seed: u32) -> [[u8; 3]; 3] {

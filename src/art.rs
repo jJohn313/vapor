@@ -5,6 +5,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// Fixed GPU atlas dimensions so Rune's `ImageAtlas` reuses the exact same 2 slots
+/// in-place forever without ever allocating/leaking extra `ImagePage`s on game switch.
+pub const BANNER_W: u32 = 1280;
+pub const BANNER_H: u32 = 414;
+pub const LOGO_W: u32 = 640;
+pub const LOGO_H: u32 = 260;
+
+/// Return freed glibc heap pages (from temporary 4K PNG decodes) back to the Linux kernel.
+pub fn release_freed_heap_to_os() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        let _ = malloc_trim(0);
+    }
+}
+
 static AURORA_PIXELS: OnceLock<Pixels> = OnceLock::new();
 
 pub fn get_aurora_surface() -> &'static Pixels {
@@ -88,63 +106,139 @@ pub fn make_fallback_palette(fallback_colors: [[u8; 3]; 3]) -> GamePalette {
     )
 }
 
-/// Pure-data decoded game artwork safe to produce on background worker threads
-/// and cache in a small bounded LRU without touching GPU textures off-thread.
+/// Pure-data decoded game artwork safe to produce on the single background art worker
+/// and cache in a bounded LRU without touching GPU textures off-thread.
+/// `banner_rgba` is ALWAYS `BANNER_W x BANNER_H` (1280x414) and `logo_rgba` (when `Some`)
+/// is ALWAYS `LOGO_W x LOGO_H` (640x260) centered on transparent pixels so Rune's
+/// `ImageAtlas` reuses the exact same slots forever with zero page leaks.
 #[derive(Clone)]
 pub struct DecodedArtData {
-    pub banner_w: u32,
-    pub banner_h: u32,
     pub banner_rgba: Vec<u8>,
-    pub logo: Option<(u32, u32, Vec<u8>)>,
+    pub logo_rgba: Option<Vec<u8>>,
     pub palette: GamePalette,
+    pub needs_disk_cache: bool,
 }
 
-/// Decode official/SteamGridDB hero & logo artwork off-thread into raw RGBA buffers.
-/// Automatically writes a pre-resized `hero_1280.jpg` fast cache when decoding large (>1280px or >250KB)
-/// SteamGridDB PNG/WebP banners so subsequent loads finish in ~3ms instead of ~400ms.
+/// Check if `hero_1280.jpg` fast disk cache already exists for `appid`.
+pub fn has_fast_hero_cache(appid: u32) -> bool {
+    fast_hero_cache_path(appid).is_some_and(|p| p.is_file())
+}
+
+/// Persist the already-resized `BANNER_W x BANNER_H` RGBA buffer as a fast ~80KB JPEG
+/// (`~/.cache/steam-rust/art/<appid>/hero_1280.jpg`) AFTER delivering pixels to the UI.
+pub fn write_fast_hero_cache(appid: u32, banner_rgba: &[u8]) {
+    if banner_rgba.len() != (BANNER_W * BANNER_H * 4) as usize {
+        return;
+    }
+    let Some(fp) = fast_hero_cache_path(appid) else {
+        return;
+    };
+    if fp.is_file() {
+        return;
+    }
+    if let Some(parent) = fp.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut rgb = Vec::with_capacity((BANNER_W * BANNER_H * 3) as usize);
+    for px in banner_rgba.chunks_exact(4) {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    let tmp = fp.with_extension("jpg.tmp");
+    if let Ok(mut file) = fs::File::create(&tmp) {
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 88);
+        if enc
+            .encode(&rgb, BANNER_W, BANNER_H, image::ExtendedColorType::Rgb8)
+            .is_ok()
+        {
+            let _ = fs::rename(&tmp, &fp);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// Decode official/SteamGridDB hero & logo artwork off-thread into fixed-size RGBA buffers.
 pub fn decode_game_art_raw(
     appid: u32,
     fallback_colors: [[u8; 3]; 3],
     seed: u32,
 ) -> DecodedArtData {
-    let logo = try_decode_steam_logo_raw(appid);
+    let logo_rgba = try_decode_steam_logo_raw(appid);
 
-    if let Some((bw, bh, brgba, pal)) = try_decode_steam_hero_raw(appid, fallback_colors) {
+    if let Some((brgba, pal, needs_disk_cache)) = try_decode_steam_hero_raw(appid, fallback_colors)
+    {
         return DecodedArtData {
-            banner_w: bw,
-            banner_h: bh,
             banner_rgba: brgba,
-            logo,
+            logo_rgba,
             palette: pal,
+            needs_disk_cache,
         };
     }
 
-    let (bw, bh, brgba) = generate_banner_raw(fallback_colors, seed);
+    let brgba = generate_banner_raw(fallback_colors, seed);
     DecodedArtData {
-        banner_w: bw,
-        banner_h: bh,
         banner_rgba: brgba,
-        logo,
+        logo_rgba,
         palette: make_fallback_palette(fallback_colors),
+        needs_disk_cache: false,
     }
 }
 
-/// Decode official/SteamGridDB hero & logo artwork from disk into a single active `Pixels` slot
-/// (reusing `banner_slot` in-place so only ONE hero texture exists in VRAM at a time).
+/// Pre-warm `hero_1280.jpg` on disk for an installed game if a large uncached source exists.
+/// Returns `true` if a new thumbnail was generated (so caller can `malloc_trim`).
+pub fn warm_fast_hero_cache_if_needed(appid: u32) -> bool {
+    if has_fast_hero_cache(appid) {
+        return false;
+    }
+    let Some(path) = find_in_librarycache(
+        appid,
+        &[
+            "sgdb_hero.png",
+            "sgdb_hero.jpg",
+            "sgdb_hero.webp",
+            "library_hero_2x.jpg",
+            "library_hero.jpg",
+            "library_header.jpg",
+            "header.jpg",
+        ],
+    ) else {
+        return false;
+    };
+    let Ok(img) = image::open(&path) else {
+        return false;
+    };
+    let sized = if img.dimensions() == (BANNER_W, BANNER_H) {
+        img
+    } else {
+        img.resize_to_fill(BANNER_W, BANNER_H, image::imageops::FilterType::Triangle)
+    };
+    let rgba = sized.to_rgba8();
+    write_fast_hero_cache(appid, rgba.as_raw());
+    true
+}
+
+/// Synchronously decode hero & logo into reused fixed-size active `Pixels` slots (startup / `--snap`).
 pub fn load_game_art_into(
     banner_slot: &Pixels,
+    logo_slot: &Pixels,
     appid: u32,
     fallback_colors: [[u8; 3]; 3],
     seed: u32,
-) -> (Option<Pixels>, GamePalette) {
+) -> (bool, GamePalette) {
     let art = decode_game_art_raw(appid, fallback_colors, seed);
-    banner_slot.set(art.banner_w, art.banner_h, art.banner_rgba);
-    let logo = art.logo.map(|(w, h, rgba)| {
-        let p = Pixels::new();
-        p.set(w, h, rgba);
-        p
-    });
-    (logo, art.palette)
+    if art.needs_disk_cache {
+        write_fast_hero_cache(appid, &art.banner_rgba);
+    }
+    banner_slot.set(BANNER_W, BANNER_H, art.banner_rgba);
+    let has_logo = if let Some(lrgba) = art.logo_rgba {
+        logo_slot.set(LOGO_W, LOGO_H, lrgba);
+        true
+    } else {
+        false
+    };
+    (has_logo, art.palette)
 }
 
 fn fast_hero_cache_path(appid: u32) -> Option<PathBuf> {
@@ -194,7 +288,7 @@ pub fn find_in_librarycache(appid: u32, filenames: &[&str]) -> Option<PathBuf> {
 fn try_decode_steam_hero_raw(
     appid: u32,
     fallback_colors: [[u8; 3]; 3],
-) -> Option<(u32, u32, Vec<u8>, GamePalette)> {
+) -> Option<(Vec<u8>, GamePalette, bool)> {
     let fast_path = fast_hero_cache_path(appid);
     let (path, from_fast_cache) = if let Some(ref fp) = fast_path {
         if fp.is_file() {
@@ -235,51 +329,18 @@ fn try_decode_steam_hero_raw(
     };
 
     let img = image::open(&path).ok()?;
-    let (orig_w, _orig_h) = img.dimensions();
-    let sized = if orig_w > 1280 {
-        img.resize(1280, 414, image::imageops::FilterType::Triangle)
-    } else {
+    let sized = if img.dimensions() == (BANNER_W, BANNER_H) {
         img
+    } else {
+        img.resize_to_fill(BANNER_W, BANNER_H, image::imageops::FilterType::Triangle)
     };
-
-    // Persist a pre-resized JPEG thumbnail when the original hero is huge (>1280px or >250KB)
-    // so subsequent switches decode an ~80KB JPEG in ~3ms instead of a 5MB 4K PNG.
-    if !from_fast_cache {
-        let src_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if orig_w > 1280 || src_bytes > 250_000 {
-            if let Some(fp) = fast_path {
-                if let Some(parent) = fp.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let tmp = fp.with_extension("jpg.tmp");
-                let rgb = sized.to_rgb8();
-                if let Ok(mut file) = fs::File::create(&tmp) {
-                    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 88);
-                    if enc
-                        .encode(
-                            rgb.as_raw(),
-                            rgb.width(),
-                            rgb.height(),
-                            image::ExtendedColorType::Rgb8,
-                        )
-                        .is_ok()
-                    {
-                        let _ = fs::rename(&tmp, &fp);
-                    } else {
-                        let _ = fs::remove_file(&tmp);
-                    }
-                }
-            }
-        }
-    }
 
     let rgba = sized.to_rgba8();
     let palette = extract_matugen_palette_rgba(&rgba, fallback_colors);
-    let (w, h) = (rgba.width(), rgba.height());
-    Some((w, h, rgba.into_raw(), palette))
+    Some((rgba.into_raw(), palette, !from_fast_cache))
 }
 
-fn try_decode_steam_logo_raw(appid: u32) -> Option<(u32, u32, Vec<u8>)> {
+fn try_decode_steam_logo_raw(appid: u32) -> Option<Vec<u8>> {
     let path = find_in_librarycache(
         appid,
         &[
@@ -350,19 +411,33 @@ pub fn load_cached_achievement_icon(appid: u32, internal_name: &str, unlocked: b
     Some(p)
 }
 
-fn load_transparent_logo_raw(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+fn load_transparent_logo_raw(path: &Path) -> Option<Vec<u8>> {
     let img = image::open(path).ok()?;
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
         return None;
     }
-    let resized = if w > 640 {
-        img.resize(640, 260, image::imageops::FilterType::Triangle)
+    let resized = if w > LOGO_W || h > LOGO_H {
+        img.resize(LOGO_W, LOGO_H, image::imageops::FilterType::Triangle)
     } else {
         img
     };
     let rgba = resized.to_rgba8();
-    Some((rgba.width(), rgba.height(), rgba.into_raw()))
+    let (rw, rh) = (rgba.width(), rgba.height());
+    // Blit left-bottom-centered into fixed LOGO_W x LOGO_H transparent canvas so Rune reuses 1 atlas slot
+    let mut canvas = vec![0u8; (LOGO_W * LOGO_H * 4) as usize];
+    let ox = 0usize; // left-aligned like Steam hero titles
+    let oy = (LOGO_H.saturating_sub(rh) / 2) as usize;
+    let src = rgba.as_raw();
+    let copy_w = rw.min(LOGO_W) as usize;
+    let copy_h = rh.min(LOGO_H) as usize;
+    for y in 0..copy_h {
+        let dst_off = ((oy + y) * LOGO_W as usize + ox) * 4;
+        let src_off = y * rw as usize * 4;
+        canvas[dst_off..dst_off + copy_w * 4]
+            .copy_from_slice(&src[src_off..src_off + copy_w * 4]);
+    }
+    Some(canvas)
 }
 
 /// Matugen-inspired multi-hue extractor operating directly on an already-sized `RgbaImage`
@@ -582,8 +657,8 @@ fn generate_achievement_emblem_raw(id: u32, rarity_pct: f32, unlocked: bool) -> 
     (w, h, rgba)
 }
 
-fn generate_banner_raw(palette: [[u8; 3]; 3], seed: u32) -> (u32, u32, Vec<u8>) {
-    let (w, h) = (480u32, 180u32);
+fn generate_banner_raw(palette: [[u8; 3]; 3], seed: u32) -> Vec<u8> {
+    let (w, h) = (BANNER_W, BANNER_H);
     let [deep, mid, accent] = palette;
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
 
@@ -633,7 +708,7 @@ fn generate_banner_raw(palette: [[u8; 3]; 3], seed: u32) -> (u32, u32, Vec<u8>) 
         }
     }
 
-    (w, h, rgba)
+    rgba
 }
 
 #[inline]

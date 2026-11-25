@@ -258,26 +258,190 @@ pub fn load_steam_accounts() -> Vec<SteamAccount> {
     accounts
 }
 
+#[derive(Clone, Debug)]
+pub struct InstallDriveOption {
+    pub label: String,
+    pub library_path: PathBuf,
+    pub fs_type: String,
+    pub free_gb: f32,
+    pub total_gb: f32,
+    pub library_index: Option<i32>,
+}
+
 /// Discover all mounted Steam library roots from `libraryfolders.vdf`.
 pub fn discover_library_folders() -> Vec<PathBuf> {
+    discover_indexed_library_folders()
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect()
+}
+
+fn discover_indexed_library_folders() -> Vec<(i32, PathBuf)> {
     let root = steam_root();
-    let mut paths = Vec::new();
-    if root.is_dir() {
-        paths.push(root.clone());
-    }
+    let mut entries: Vec<(i32, PathBuf)> = Vec::new();
     let vdf = root.join("steamapps/libraryfolders.vdf");
-    if let Ok(raw) = fs::read_to_string(vdf) {
+    if let Ok(raw) = fs::read_to_string(&vdf) {
+        let mut cur_idx: Option<i32> = None;
         for line in raw.lines() {
-            let tokens = parse_vdf_quoted_tokens(line.trim());
-            if tokens.len() >= 2 && tokens[0] == "path" {
+            let trimmed = line.trim();
+            let tokens = parse_vdf_quoted_tokens(trimmed);
+            if tokens.len() == 1 {
+                if let Ok(n) = tokens[0].parse::<i32>() {
+                    cur_idx = Some(n);
+                }
+            } else if tokens.len() >= 2 && tokens[0] == "path" {
                 let p = PathBuf::from(tokens[1].replace("\\\\", "/"));
-                if p.is_dir() && !paths.contains(&p) {
-                    paths.push(p);
+                if p.is_dir() && !entries.iter().any(|(_, e)| e == &p) {
+                    entries.push((cur_idx.unwrap_or(entries.len() as i32), p));
                 }
             }
         }
     }
-    paths
+    if root.is_dir() && !entries.iter().any(|(_, e)| e == &root) {
+        entries.insert(0, (0, root));
+    }
+    entries
+}
+
+/// Discover all existing Steam libraries PLUS mounted disks without a Steam library yet,
+/// with real filesystem type and free/total capacity from `df -B1`.
+pub fn discover_install_drives() -> Vec<InstallDriveOption> {
+    let mut mounts: Vec<(PathBuf, String, f32, f32)> = Vec::new();
+    if let Ok(out) = Command::new("df")
+        .args(["-B1", "--output=target,fstype,size,avail"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines().skip(1) {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 4 {
+                continue;
+            }
+            let avail: u64 = parts[parts.len() - 1].parse().unwrap_or(0);
+            let size: u64 = parts[parts.len() - 2].parse().unwrap_or(0);
+            let fstype = parts[parts.len() - 3].to_string();
+            let target = parts[..parts.len() - 3].join(" ");
+            if size == 0 {
+                continue;
+            }
+            let total_gb = (size as f64 / 1_073_741_824.0) as f32;
+            let free_gb = (avail as f64 / 1_073_741_824.0) as f32;
+            mounts.push((PathBuf::from(target), fstype, total_gb, free_gb));
+        }
+    }
+
+    // Helper: find deepest mountpoint matching `path`
+    let match_mount = |path: &Path| -> (PathBuf, String, f32, f32) {
+        let mut best: Option<&(PathBuf, String, f32, f32)> = None;
+        for m in &mounts {
+            if path.starts_with(&m.0) {
+                if best.is_none_or(|b| m.0.as_os_str().len() > b.0.as_os_str().len()) {
+                    best = Some(m);
+                }
+            }
+        }
+        best.cloned()
+            .unwrap_or_else(|| (PathBuf::from("/"), "linux".into(), 0.0, 0.0))
+    };
+
+    let friendly_label = |mount: &Path, lib: &Path| -> String {
+        let home = home_dir();
+        if lib.starts_with(&home) {
+            return "Home Drive (Default Steam)".into();
+        }
+        if let Some(name) = mount.file_name().and_then(|s| s.to_str()) {
+            let clean = name.replace(['_', '-'], " ");
+            let titled: String = clean
+                .split_whitespace()
+                .map(|w| {
+                    let mut c = w.chars();
+                    match c.next() {
+                        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !titled.is_empty() {
+                return titled;
+            }
+        }
+        mount.to_string_lossy().to_string()
+    };
+
+    let mut out = Vec::new();
+    let mut covered_mounts: HashSet<PathBuf> = HashSet::new();
+
+    for (idx, lib_path) in discover_indexed_library_folders() {
+        let (mp, fs_type, total_gb, free_gb) = match_mount(&lib_path);
+        covered_mounts.insert(mp.clone());
+        out.push(InstallDriveOption {
+            label: friendly_label(&mp, &lib_path),
+            library_path: lib_path,
+            fs_type,
+            free_gb,
+            total_gb,
+            library_index: Some(idx),
+        });
+    }
+
+    // Add mounted data drives (/mnt/*, /media/*, /run/media/*) that do not yet have a Steam library
+    for (mp, fs_type, total_gb, free_gb) in &mounts {
+        if covered_mounts.contains(mp) || *total_gb < 12.0 {
+            continue;
+        }
+        let s = mp.to_string_lossy();
+        let is_user_mount =
+            s.starts_with("/mnt/") || s.starts_with("/media/") || s.starts_with("/run/media/");
+        if !is_user_mount {
+            continue;
+        }
+        if !matches!(
+            fs_type.as_str(),
+            "btrfs" | "ext4" | "ext3" | "xfs" | "ntfs" | "ntfs3" | "fuseblk" | "exfat" | "f2fs" | "zfs"
+        ) {
+            continue;
+        }
+        let candidate_lib = mp.join("SteamLibrary");
+        let label = friendly_label(mp, &candidate_lib);
+        out.push(InstallDriveOption {
+            label,
+            library_path: candidate_lib,
+            fs_type: fs_type.clone(),
+            free_gb: *free_gb,
+            total_gb: *total_gb,
+            library_index: None,
+        });
+    }
+
+    // Sort: existing Steam libraries first (most free space first), then new disks (most free space first)
+    out.sort_by(|a, b| {
+        b.library_index
+            .is_some()
+            .cmp(&a.library_index.is_some())
+            .then_with(|| {
+                b.free_gb
+                    .partial_cmp(&a.free_gb)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    out
+}
+
+/// Ensure `<lib_path>/steamapps/{common,compatdata}` and `libraryfolder.vdf` exist on disk
+/// before registering a brand-new Steam library folder via CDP.
+pub fn ensure_steam_library_skeleton(lib_path: &Path) -> Result<(), String> {
+    fs::create_dir_all(lib_path.join("steamapps/common"))
+        .map_err(|e| format!("Cannot create {}: {e}", lib_path.display()))?;
+    let _ = fs::create_dir_all(lib_path.join("steamapps/compatdata"));
+    let marker = lib_path.join("libraryfolder.vdf");
+    if !marker.is_file() {
+        let body = "\"libraryfolder\"\n{\n\t\"label\"\t\t\"\"\n}\n";
+        let _ = fs::write(&marker, body);
+    }
+    Ok(())
 }
 
 pub fn is_filtered_tool(name: &str) -> bool {
@@ -2336,20 +2500,56 @@ pub fn stop_active_session_and_reclaim(
 ///   `StartRequestedInstall()` + `ResumeAppUpdate(appid, '0')`.
 /// - For updates (`is_install == false`): calls `EnableAllDownloads(true)`, `QueueAppUpdate`, and
 ///   `ResumeAppUpdate(appid, '0')`, retrying up to 4 times until Steam's manifest enters active download/complete.
-pub fn dispatch_real_download(appid: u32, is_install: bool) {
+pub fn dispatch_real_download(appid: u32, is_install: bool, target_library: Option<PathBuf>) {
     std::thread::spawn(move || {
-        dispatch_real_download_sync(appid, is_install);
+        dispatch_real_download_sync(appid, is_install, target_library);
     });
 }
 
-pub fn dispatch_real_download_sync(appid: u32, is_install: bool) {
+pub fn dispatch_real_download_sync(appid: u32, is_install: bool, target_library: Option<PathBuf>) {
+    if is_install {
+        if let Some(ref lib_path) = target_library {
+            let _ = ensure_steam_library_skeleton(lib_path);
+        }
+    }
     ensure_headless_steam_ready(false);
 
     if is_install {
-        // Dynamically locate Steam's InstallManager in webpackChunksteamui (no hardcoded module ID!)
+        let target_js = target_library
+            .as_ref()
+            .map(|p| {
+                let escaped = p
+                    .to_string_lossy()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
+                format!("\"{escaped}\"")
+            })
+            .unwrap_or_else(|| "null".into());
+
+        // Dynamically locate Steam's InstallManager in webpackChunksteamui (no hardcoded module ID!),
+        // ensure/register target install library folder if chosen, accept EULAs, and start install.
         let js = format!(
             r#"(async () => {{
                 try {{
+                    const targetPath = {target_js};
+                    let chosenIdx = null;
+                    if (targetPath && SteamClient && SteamClient.InstallFolder) {{
+                        const norm = (s) => (s || '').replace(/\/+$/, '');
+                        let folders = await SteamClient.InstallFolder.GetInstallFolders();
+                        let found = (folders || []).find(f => norm(f.strFolderPath) === norm(targetPath));
+                        if (!found && typeof SteamClient.InstallFolder.AddInstallFolder === 'function') {{
+                            try {{ await SteamClient.InstallFolder.AddInstallFolder(targetPath); }} catch(e) {{}}
+                            await new Promise(r => setTimeout(r, 350));
+                            folders = await SteamClient.InstallFolder.GetInstallFolders();
+                            found = (folders || []).find(f => norm(f.strFolderPath) === norm(targetPath));
+                        }}
+                        if (found && typeof found.nFolderIndex === 'number') {{
+                            chosenIdx = found.nFolderIndex;
+                            if (typeof SteamClient.InstallFolder.SetDefaultInstallFolder === 'function') {{
+                                try {{ SteamClient.InstallFolder.SetDefaultInstallFolder(chosenIdx); }} catch(e) {{}}
+                            }}
+                        }}
+                    }}
                     let req;
                     window.webpackChunksteamui.push([[Symbol()], {{}}, (r) => {{ req = r; }}]);
                     let manager = null;
@@ -2371,6 +2571,15 @@ pub fn dispatch_real_download_sync(appid: u32, is_install: bool) {
                             await new Promise(r => setTimeout(r, 120));
                             const im = manager.GetInstallManager && manager.GetInstallManager();
                             if (im && im.rgApps && im.rgApps.length > 0) break;
+                        }}
+                        if (chosenIdx !== null) {{
+                            try {{
+                                if (typeof manager.SetInstallFolder === 'function') {{
+                                    manager.SetInstallFolder(chosenIdx);
+                                }} else if (typeof manager.SelectInstallFolder === 'function') {{
+                                    manager.SelectInstallFolder(chosenIdx);
+                                }}
+                            }} catch(e) {{}}
                         }}
                         try {{
                             const eula = await SteamClient.Apps.LoadEula({appid});

@@ -10,6 +10,9 @@ use rune::{AppSpec, Key, KeyEvent, Tx, Waker};
 use std::time::Duration;
 
 fn setup_background_api(s: &mut AppState, waker: Waker) {
+    if let Ok(mut guard) = s.worker_waker.lock() {
+        *guard = Some(waker.clone());
+    }
     s.waker = Some(waker);
     s.request_live_telemetry_for_selected();
 }
@@ -32,7 +35,9 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
     match ev.key {
         Key::Escape => {
-            if s.uninstall_prompt.is_some() {
+            if s.install_prompt.is_some() {
+                s.install_prompt = None;
+            } else if s.uninstall_prompt.is_some() {
                 s.uninstall_prompt = None;
             } else if s.account_modal_open {
                 s.account_modal_open = false;
@@ -101,6 +106,7 @@ fn main() {
                     eta_override_secs: None,
                     phase: "Downloading".into(),
                     is_install: matches!(g.install_state, model::InstallState::Uninstalled { .. }),
+                    target_library: None,
                     dispatched: true,
                     prev_bytes: 0,
                     prev_poll_t: 0.0,
@@ -234,6 +240,16 @@ fn main() {
         ("account-login", |s| {
             s.account_modal_open = true;
         }),
+        ("install-picker", |s| {
+            let idx = s
+                .games
+                .iter()
+                .position(|g| matches!(g.install_state, model::InstallState::Uninstalled { .. }))
+                .unwrap_or(0);
+            s.select_game(idx);
+            s.load_active_art(idx);
+            s.open_install_picker(idx);
+        }),
     ];
 
     rune::run(AppSpec::<AppState> {
@@ -296,6 +312,13 @@ mod tests {
     }
 
     #[test]
+    fn install_drive_discovery_finds_libraries_and_capacity() {
+        let drives = steam::discover_install_drives();
+        assert!(!drives.is_empty(), "expected at least one Steam library/drive");
+        assert!(drives.iter().any(|d| d.total_gb > 1.0));
+    }
+
+    #[test]
     #[ignore]
     fn live_cold_start_update_dispatch() {
         let appid = std::env::var("TEST_APPID")
@@ -304,7 +327,7 @@ mod tests {
             .unwrap_or(105600);
         let before = steam::poll_manifest_download_progress(appid);
         println!("BEFORE appid={appid}: {:?}", before);
-        steam::dispatch_real_download_sync(appid, false);
+        steam::dispatch_real_download_sync(appid, false, None);
         for i in 0..15 {
             let mp = steam::poll_manifest_download_progress(appid);
             println!("POLL {i}: {:?}", mp);
