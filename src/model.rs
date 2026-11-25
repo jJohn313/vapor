@@ -5,6 +5,10 @@ use crate::art::{
     release_freed_heap_to_os, update_aurora_surface, warm_fast_hero_cache_if_needed,
     write_fast_hero_cache,
 };
+use crate::launch_opts::{
+    LaunchSuggestion, LaunchToggle, SystemLaunchProfile, TokenKind, compose_launch_string,
+    fetch_dynamic_launch_quirks, merge_toggles_preserving_disabled, parse_launch_tokens,
+};
 use crate::steam::{
     CachedStoreMeta, CloudStateRaw, CloudSyncReport, InstallDriveOption, LaunchContext,
     LiveDownloadTelemetry, LocalModEntry, SteamAccount, UserGameOverride, delete_local_mod_on_disk,
@@ -177,6 +181,7 @@ pub struct GameEntry {
     pub runtime: String,
     pub engine_mode: EngineMode,
     pub launch_options: String,
+    pub launch_toggles: Vec<LaunchToggle>,
     pub install_dir_name: String,
     pub game_path: String,
     pub saves_path: String,
@@ -281,6 +286,26 @@ pub struct UninstallPrompt {
 
 const ART_LRU_CAP: usize = 4;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WizardPhase {
+    Loading,
+    Quirks,
+    Utilities,
+}
+
+pub struct LaunchWizardState {
+    pub idx: usize,
+    pub appid: u32,
+    pub title: String,
+    pub phase: WizardPhase,
+    pub quirks: Vec<LaunchSuggestion>,
+    pub step_idx: usize,
+    pub step_input: TextEdit,
+    pub utilities: Vec<LaunchSuggestion>,
+    pub gamescope_input: TextEdit,
+    pub draft_toggles: Vec<LaunchToggle>,
+}
+
 #[derive(Clone, Debug)]
 pub struct InstallPrompt {
     pub idx: usize,
@@ -343,6 +368,8 @@ pub struct AppState {
     pub sgdb_api_key_input: TextEdit,
     pub uninstall_prompt: Option<UninstallPrompt>,
     pub install_prompt: Option<InstallPrompt>,
+    pub launch_wizard: Option<LaunchWizardState>,
+    pub sys_launch_profile: SystemLaunchProfile,
     pub games: Vec<GameEntry>,
     // Single fixed-size GPU texture slots (reused in-place so Rune ImageAtlas never leaks pages)
     pub active_banner: Pixels,
@@ -394,6 +421,8 @@ pub struct AppState {
     pub dl_rx: Receiver<LiveDownloadTelemetry>,
     pub login_done_tx: Sender<()>,
     pub login_done_rx: Receiver<()>,
+    pub quirks_tx: Sender<(u32, Vec<LaunchSuggestion>)>,
+    pub quirks_rx: Receiver<(u32, Vec<LaunchSuggestion>)>,
     pub fetched_appids: HashSet<u32>,
 }
 
@@ -468,6 +497,8 @@ impl AppState {
         let (session_tx, session_rx) = channel();
         let (dl_tx, dl_rx) = channel();
         let (login_done_tx, login_done_rx) = channel();
+        let (quirks_tx, quirks_rx) = channel();
+        let sys_launch_profile = SystemLaunchProfile::detect();
 
         // Single persistent background worker for hero art, neighbor prefetch, fast JPEG warming,
         // and achievement emblems -> eliminates multi-thread glibc malloc arena bloat!
@@ -504,6 +535,8 @@ impl AppState {
             sgdb_api_key_input: TextEdit::new(""),
             uninstall_prompt: None,
             install_prompt: None,
+            launch_wizard: None,
+            sys_launch_profile,
             games,
             active_banner,
             active_logo,
@@ -552,6 +585,8 @@ impl AppState {
             dl_rx,
             login_done_tx,
             login_done_rx,
+            quirks_tx,
+            quirks_rx,
             fetched_appids: HashSet::new(),
         };
         s.enqueue_neighbor_prefetch(0);
@@ -1381,6 +1416,7 @@ impl AppState {
         let uid = self.active_account().map(|a| a.account_id32);
         if let Some(game) = self.games.get_mut(idx) {
             let appid = game.appid;
+            game.launch_toggles = merge_toggles_preserving_disabled(&opts, &game.launch_toggles);
             game.launch_options = opts.clone();
             self.overrides.entry(appid).or_default().launch_options = Some(opts.clone());
             save_user_overrides(&self.overrides);
@@ -1390,6 +1426,310 @@ impl AppState {
         }
         self.editing_launch_opts = false;
         self.toast("Saved launch options (synced to localconfig.vdf)".to_string());
+    }
+
+    /// 1-click toggle for any parsed or wizard-configured launch chip in Tier 2.
+    pub fn toggle_launch_chip(&mut self, chip_idx: usize) {
+        let idx = self.selected_idx;
+        let uid = self.active_account().map(|a| a.account_id32);
+        if let Some(game) = self.games.get_mut(idx) {
+            if let Some(chip) = game.launch_toggles.get_mut(chip_idx) {
+                chip.enabled = !chip.enabled;
+                let composed = compose_launch_string(&game.launch_toggles);
+                game.launch_options = composed.clone();
+                let appid = game.appid;
+                self.launch_opts_input = TextEdit::new(&composed);
+                self.overrides.entry(appid).or_default().launch_options = Some(composed.clone());
+                save_user_overrides(&self.overrides);
+                if !cfg!(test) {
+                    write_steam_launch_options(uid, appid, &composed);
+                }
+            }
+        }
+    }
+
+    /// Launch the dynamic step-by-step Launch Options Walkthrough for the active game.
+    pub fn open_launch_wizard(&mut self) {
+        let idx = self.selected_idx;
+        let Some(game) = self.games.get(idx) else {
+            return;
+        };
+        let appid = game.appid;
+        let title = game.title.clone();
+        let draft_toggles = if game.launch_toggles.is_empty() && !game.launch_options.is_empty() {
+            parse_launch_tokens(&game.launch_options)
+        } else {
+            game.launch_toggles.clone()
+        };
+        let utilities = self.sys_launch_profile.optional_utilities();
+        let existing_gs = draft_toggles
+            .iter()
+            .find(|t| t.id == "wrap:gamescope")
+            .map(|t| t.raw_token.clone())
+            .or_else(|| {
+                utilities
+                    .iter()
+                    .find(|u| u.id == "wrap:gamescope")
+                    .map(|u| u.default_token.clone())
+            })
+            .unwrap_or_default();
+
+        self.launch_wizard = Some(LaunchWizardState {
+            idx,
+            appid,
+            title,
+            phase: WizardPhase::Loading,
+            quirks: Vec::new(),
+            step_idx: 0,
+            step_input: TextEdit::new(""),
+            utilities,
+            gamescope_input: TextEdit::new(&existing_gs),
+            draft_toggles,
+        });
+
+        let sys = self.sys_launch_profile.clone();
+        let tx = self.quirks_tx.clone();
+        let waker = self.waker.clone();
+        let game_title = self.games[idx].title.clone();
+        if !cfg!(test) {
+            std::thread::spawn(move || {
+                let quirks = fetch_dynamic_launch_quirks(appid, &game_title, &sys);
+                let _ = tx.send((appid, quirks));
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+        }
+    }
+
+    /// Synchronously hydrate walkthrough suggestions (used for headless `--snap` verification).
+    pub fn hydrate_launch_wizard_sync(&mut self, quirks: Vec<LaunchSuggestion>) {
+        if let Some(wiz) = &mut self.launch_wizard {
+            wiz.quirks = quirks;
+            wiz.step_idx = 0;
+            if let Some(first) = wiz.quirks.first() {
+                let initial = wiz
+                    .draft_toggles
+                    .iter()
+                    .find(|t| t.id == first.id)
+                    .map(|t| t.raw_token.clone())
+                    .unwrap_or_else(|| first.default_token.clone());
+                wiz.step_input = TextEdit::new(&initial);
+                wiz.phase = WizardPhase::Quirks;
+            } else {
+                wiz.phase = WizardPhase::Utilities;
+            }
+        }
+    }
+
+    fn sync_wizard_step_input(wiz: &mut LaunchWizardState) {
+        if let Some(q) = wiz.quirks.get(wiz.step_idx) {
+            let val = wiz
+                .draft_toggles
+                .iter()
+                .find(|t| t.id == q.id)
+                .map(|t| t.raw_token.clone())
+                .unwrap_or_else(|| q.default_token.clone());
+            wiz.step_input = TextEdit::new(&val);
+        }
+    }
+
+    pub fn wizard_enable_current_and_next(&mut self) {
+        let Some(wiz) = &mut self.launch_wizard else {
+            return;
+        };
+        if let Some(q) = wiz.quirks.get(wiz.step_idx).cloned() {
+            let chosen = wiz.step_input.text.trim().to_string();
+            let final_tok = if chosen.is_empty() {
+                q.default_token.clone()
+            } else {
+                chosen
+            };
+            if let Some(existing) = wiz.draft_toggles.iter_mut().find(|t| t.id == q.id) {
+                existing.raw_token = final_tok.clone();
+                existing.label = if q.kind == TokenKind::GameArg {
+                    final_tok
+                } else {
+                    q.label.clone()
+                };
+                existing.enabled = true;
+            } else {
+                wiz.draft_toggles.push(LaunchToggle {
+                    id: q.id.clone(),
+                    label: if q.kind == TokenKind::GameArg {
+                        final_tok.clone()
+                    } else {
+                        q.label.clone()
+                    },
+                    kind: q.kind,
+                    raw_token: final_tok,
+                    description: q.description.clone(),
+                    enabled: true,
+                });
+            }
+        }
+        if wiz.step_idx + 1 < wiz.quirks.len() {
+            wiz.step_idx += 1;
+            Self::sync_wizard_step_input(wiz);
+        } else {
+            wiz.phase = WizardPhase::Utilities;
+        }
+    }
+
+    pub fn wizard_skip_current(&mut self) {
+        let Some(wiz) = &mut self.launch_wizard else {
+            return;
+        };
+        if wiz.step_idx + 1 < wiz.quirks.len() {
+            wiz.step_idx += 1;
+            Self::sync_wizard_step_input(wiz);
+        } else {
+            wiz.phase = WizardPhase::Utilities;
+        }
+    }
+
+    pub fn wizard_prev_step(&mut self) {
+        let Some(wiz) = &mut self.launch_wizard else {
+            return;
+        };
+        if wiz.phase == WizardPhase::Utilities {
+            if !wiz.quirks.is_empty() {
+                wiz.phase = WizardPhase::Quirks;
+                wiz.step_idx = wiz.quirks.len() - 1;
+                Self::sync_wizard_step_input(wiz);
+            }
+        } else if wiz.step_idx > 0 {
+            wiz.step_idx -= 1;
+            Self::sync_wizard_step_input(wiz);
+        }
+    }
+
+    pub fn wizard_toggle_utility(&mut self, util_idx: usize) {
+        let Some(wiz) = &mut self.launch_wizard else {
+            return;
+        };
+        let Some(u) = wiz.utilities.get(util_idx).cloned() else {
+            return;
+        };
+        let tok = if u.id == "wrap:gamescope" && !wiz.gamescope_input.text.trim().is_empty() {
+            wiz.gamescope_input.text.trim().to_string()
+        } else {
+            u.default_token.clone()
+        };
+        if let Some(existing) = wiz.draft_toggles.iter_mut().find(|t| t.id == u.id) {
+            existing.enabled = !existing.enabled;
+            if existing.enabled && u.id == "wrap:gamescope" {
+                existing.raw_token = tok;
+            }
+        } else {
+            wiz.draft_toggles.push(LaunchToggle {
+                id: u.id,
+                label: u.label,
+                kind: u.kind,
+                raw_token: tok,
+                description: u.description,
+                enabled: true,
+            });
+        }
+    }
+
+    pub fn wizard_sync_gamescope_input(&mut self) {
+        if let Some(wiz) = &mut self.launch_wizard {
+            let txt = wiz.gamescope_input.text.trim().to_string();
+            if let Some(gs) = wiz.draft_toggles.iter_mut().find(|t| t.id == "wrap:gamescope") {
+                if !txt.is_empty() {
+                    gs.raw_token = txt;
+                }
+            }
+        }
+    }
+
+    pub fn wizard_apply_and_save(&mut self) {
+        self.wizard_sync_gamescope_input();
+        let Some(wiz) = self.launch_wizard.take() else {
+            return;
+        };
+        let uid = self.active_account().map(|a| a.account_id32);
+        let composed = compose_launch_string(&wiz.draft_toggles);
+        if let Some(game) = self.games.get_mut(wiz.idx) {
+            game.launch_toggles = wiz.draft_toggles;
+            game.launch_options = composed.clone();
+            self.overrides.entry(wiz.appid).or_default().launch_options = Some(composed.clone());
+            save_user_overrides(&self.overrides);
+            if !cfg!(test) {
+                write_steam_launch_options(uid, wiz.appid, &composed);
+            }
+        }
+        self.launch_opts_input = TextEdit::new(&composed);
+        self.toast("Applied guided launch options (synced to Steam)".into());
+    }
+
+    /// Post-install event: re-scan Steam manifests to populate real install path, prefix,
+    /// storage size, anti-cheat mode, and Steam Cloud status right when an install finishes.
+    pub fn rehydrate_installed_game(&mut self, appid: u32, fallback_mb: f32) {
+        let uid = self.active_account().map(|a| a.account_id32);
+        let awacy_map = load_awacy_anticheat_map();
+        let mf = scan_installed_manifests()
+            .into_iter()
+            .find(|m| m.appid == appid);
+
+        let mut new_mods_dir_for_selected: Option<String> = None;
+        let selected_appid = self.games.get(self.selected_idx).map(|g| g.appid).unwrap_or(0);
+
+        if let Some(g) = self.games.iter_mut().find(|g| g.appid == appid) {
+            g.install_state = InstallState::Playable;
+            if let Some(mf) = mf {
+                let insp = inspect_install_binary_and_ac(&mf.name, &mf.install_path, &awacy_map);
+                let is_native = insp.is_native;
+                g.is_native_linux = is_native;
+                g.engine_mode = if let Some(reason) = insp.steamstub_drm {
+                    EngineMode::SteamStubRequired { reason }
+                } else if let Some(reason) = insp.anticheat {
+                    EngineMode::AntiCheatOptionalOffline { reason }
+                } else {
+                    EngineMode::ShimZeroMb
+                };
+                if is_native {
+                    g.runtime = "Native Linux".into();
+                }
+                g.install_dir_name = mf.install_dir_name.clone();
+                g.game_path = mf.install_path.to_string_lossy().into_owned();
+                g.saves_path = if is_native {
+                    format!("~/.local/share/{}", mf.install_dir_name)
+                } else {
+                    format!(
+                        "{}/steamapps/compatdata/{}/pfx",
+                        mf.library_root.display(),
+                        appid
+                    )
+                };
+                let mods_dir_path = mf.install_path.join("mods");
+                g.mods_dir = mods_dir_path.to_string_lossy().into_owned();
+                g.local_mods = scan_local_mods(&mods_dir_path);
+                let disk_gb = (mf.size_on_disk as f64 / 1_073_741_824.0) as f32;
+                g.storage_gb = if disk_gb > 0.01 {
+                    disk_gb
+                } else {
+                    (fallback_mb / 1024.0).max(0.1)
+                };
+                let cloud = inspect_steam_cloud_and_saves(
+                    appid,
+                    uid,
+                    &mf.install_path,
+                    &g.saves_path,
+                    is_native,
+                );
+                g.cloud_status = CloudStatus::from_raw(&cloud.state);
+                if appid == selected_appid {
+                    new_mods_dir_for_selected = Some(g.mods_dir.clone());
+                }
+            } else if fallback_mb > 0.0 {
+                g.storage_gb = (fallback_mb / 1024.0).max(0.1);
+            }
+        }
+        if let Some(md) = new_mods_dir_for_selected {
+            self.mods_dir_input = TextEdit::new(&md);
+        }
     }
 
     pub fn set_proton_version(&mut self, version: String) {
@@ -1632,6 +1972,14 @@ impl AppState {
             changed = true;
         }
 
+        // 1b2. Drain dynamically discovered launch quirks for the active Guided Launch Wizard
+        while let Ok((appid, quirks)) = self.quirks_rx.try_recv() {
+            if self.launch_wizard.as_ref().is_some_and(|w| w.appid == appid) {
+                self.hydrate_launch_wizard_sync(quirks);
+                changed = true;
+            }
+        }
+
         // 1c. Drain live active session process & VRAM telemetry probes
         while let Ok(probe) = self.session_rx.try_recv() {
             let mut ended_title = None;
@@ -1712,12 +2060,7 @@ impl AppState {
             }
             if completed {
                 let done = self.download_queue.pop_front().unwrap();
-                if let Some(g) = self.games.iter_mut().find(|g| g.appid == done.appid) {
-                    if done.is_install && done.total_mb > 0.0 {
-                        g.storage_gb = (done.total_mb / 1024.0).max(0.1);
-                    }
-                    g.install_state = InstallState::Playable;
-                }
+                self.rehydrate_installed_game(done.appid, done.total_mb);
                 if let Some(next) = self.download_queue.front_mut() {
                     if !next.dispatched {
                         next.dispatched = true;
@@ -2009,6 +2352,7 @@ fn build_real_library(
             cloud_detail,
             runtime,
             engine_mode,
+            launch_toggles: parse_launch_tokens(&launch_options),
             launch_options,
             install_dir_name: mf.install_dir_name,
             game_path: game_path_str,
@@ -2069,6 +2413,7 @@ fn build_real_library(
             cloud_detail: "Not installed locally".into(),
             runtime,
             engine_mode: EngineMode::ShimZeroMb,
+            launch_toggles: parse_launch_tokens(&launch_options),
             launch_options,
             install_dir_name: String::new(),
             game_path: "Not installed locally".into(),
@@ -2375,6 +2720,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             cloud_detail: "Synced (fallback test entry)".into(),
             runtime: default_proton.clone(),
             engine_mode: EngineMode::ShimZeroMb,
+            launch_toggles: parse_launch_tokens("gamemoderun mangohud %command%"),
             launch_options: "gamemoderun mangohud %command%".into(),
             install_dir_name: "Sekiro".into(),
             game_path: "~/Games/Sekiro".into(),
@@ -2425,6 +2771,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             cloud_detail: "Synced (fallback test entry)".into(),
             runtime: default_proton,
             engine_mode: EngineMode::AntiCheatOptionalOffline { reason: "Easy Anti-Cheat (EAC)".into() },
+            launch_toggles: Vec::new(),
             launch_options: String::new(),
             install_dir_name: "ELDEN RING".into(),
             game_path: "~/Games/ELDEN RING".into(),
@@ -2456,6 +2803,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             cloud_detail: "Synced (fallback test entry)".into(),
             runtime: "Native Linux".into(),
             engine_mode: EngineMode::ShimZeroMb,
+            launch_toggles: Vec::new(),
             launch_options: String::new(),
             install_dir_name: "Terraria".into(),
             game_path: "~/Games/Terraria".into(),

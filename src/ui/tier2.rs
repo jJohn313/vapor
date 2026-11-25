@@ -523,19 +523,99 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
         } else {
             game.launch_options.clone()
         };
-        left = left.child(editorial_row(
-            "cfg-launch-opts",
-            "Launch Options",
-            preview,
-            gp.primary,
-            None,
-            |s: &mut AppState| {
-                let current = s.selected_game().launch_options.clone();
-                s.launch_opts_input = rune::TextEdit::new(&current);
-                s.launch_opts_input.focused = true;
-                s.editing_launch_opts = true;
-            },
-        ));
+        left = left.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().grow(1.0).min_w(0.0).child(editorial_row(
+                        "cfg-launch-opts",
+                        "Launch Options",
+                        preview,
+                        gp.primary,
+                        None,
+                        |s: &mut AppState| {
+                            let current = s.selected_game().launch_options.clone();
+                            s.launch_opts_input = rune::TextEdit::new(&current);
+                            s.launch_opts_input.focused = true;
+                            s.editing_launch_opts = true;
+                        },
+                    )),
+                )
+                .child(
+                    row()
+                        .key("btn-launch-wizard")
+                        .px(11.0)
+                        .py(6.0)
+                        .gap(5.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(gp.accent_soft)
+                        .border(1.0, gp.accent_border)
+                        .hover(gp.primary.alpha(0.32))
+                        .on_press(|s: &mut AppState| s.open_launch_wizard())
+                        .child(svg(&icons::SPARKLE, 11.0, gp.primary))
+                        .child(text("Guided Setup").font(typo::BADGE).color(gp.primary)),
+                ),
+        );
+
+        // 1-click toggle chips for every active & disabled launch option (including manually typed flags)
+        if !game.launch_toggles.is_empty() {
+            let mut chips_col = col().key("launch-toggles-strip").w_full().gap(6.0).pb(4.0);
+            for chunk in game.launch_toggles.chunks(4).enumerate() {
+                let (row_idx, slice) = chunk;
+                let mut r = row().key(format!("lt-row-{row_idx}")).w_full().gap(6.0);
+                for (offset, chip) in slice.iter().enumerate() {
+                    let chip_idx = row_idx * 4 + offset;
+                    let active = chip.enabled;
+                    r = r.child(
+                        row()
+                            .key(format!("lt-chip-{chip_idx}"))
+                            .px(9.0)
+                            .py(4.0)
+                            .gap(5.0)
+                            .center_y()
+                            .radius(999.0)
+                            .fill(if active {
+                                gp.accent_soft
+                            } else {
+                                rgba(255, 255, 255, 10)
+                            })
+                            .border(
+                                1.0,
+                                if active {
+                                    gp.accent_border
+                                } else {
+                                    palette::HAIRLINE_SOFT
+                                },
+                            )
+                            .hover(gp.primary.alpha(0.28))
+                            .on_press(move |s: &mut AppState| s.toggle_launch_chip(chip_idx))
+                            .child(svg(
+                                if active { &icons::CHECK } else { &icons::DOT },
+                                9.0,
+                                if active {
+                                    gp.primary
+                                } else {
+                                    palette::TEXT_MUTED
+                                },
+                            ))
+                            .child(
+                                text(chip.label.clone())
+                                    .font(typo::MONO_SM)
+                                    .color(if active {
+                                        palette::TEXT
+                                    } else {
+                                        palette::TEXT_MUTED
+                                    }),
+                            ),
+                    );
+                }
+                chips_col = chips_col.child(r);
+            }
+            left = left.child(chips_col);
+        }
     }
 
     let runtime_sub = if game.is_native_linux && game.runtime == "Native Linux" {

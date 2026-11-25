@@ -1,5 +1,6 @@
 mod art;
 mod icons;
+mod launch_opts;
 mod model;
 mod steam;
 mod theme;
@@ -35,7 +36,9 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
     match ev.key {
         Key::Escape => {
-            if s.install_prompt.is_some() {
+            if s.launch_wizard.is_some() {
+                s.launch_wizard = None;
+            } else if s.install_prompt.is_some() {
                 s.install_prompt = None;
             } else if s.uninstall_prompt.is_some() {
                 s.uninstall_prompt = None;
@@ -250,6 +253,22 @@ fn main() {
             s.load_active_art(idx);
             s.open_install_picker(idx);
         }),
+        ("launch-wizard", |s| {
+            let idx = s
+                .games
+                .iter()
+                .position(|g| g.appid == 730)
+                .unwrap_or(0);
+            s.open_tier2(idx);
+            s.load_active_art(idx);
+            s.open_launch_wizard();
+            let quirks = launch_opts::fetch_dynamic_launch_quirks(
+                s.games[idx].appid,
+                &s.games[idx].title,
+                &s.sys_launch_profile,
+            );
+            s.hydrate_launch_wizard_sync(quirks);
+        }),
     ];
 
     rune::run(AppSpec::<AppState> {
@@ -329,6 +348,48 @@ mod tests {
             steam::format_goldberg_save_root(p, false),
             r"Z:\home\john\.local\share\Steam\userdata\384899101"
         );
+    }
+
+    #[test]
+    fn launch_options_parse_toggle_and_compose_roundtrip() {
+        let raw = "ENABLE_HDR_WSI=1 gamemoderun gamescope -w 1920 -h 1080 -W 3440 -H 1440 -r 175 -f -S stretch -- %command% -novid -nojoy +fps_max 0";
+        let mut toggles = launch_opts::parse_launch_tokens(raw);
+        assert_eq!(toggles.len(), 6);
+        // Disable -nojoy via 1-click toggle and verify composed output drops only -nojoy
+        toggles.iter_mut().find(|t| t.id == "arg:-nojoy").unwrap().enabled = false;
+        let composed = launch_opts::compose_launch_string(&toggles);
+        assert!(composed.contains("ENABLE_HDR_WSI=1"));
+        assert!(composed.contains("gamemoderun"));
+        assert!(composed.contains("gamescope -w 1920 -h 1080 -W 3440 -H 1440 -r 175 -f -S stretch -- %command%"));
+        assert!(composed.contains("-novid"));
+        assert!(composed.contains("+fps_max 0"));
+        assert!(!composed.contains("-nojoy"));
+    }
+
+    #[test]
+    fn dynamic_protonfixes_and_pcgw_parsers_extract_quirks() {
+        let py = "# Fix broken videos on Linux\nutil.set_environment('PROTON_ENABLE_NVAPI', '1')\n# Skip launcher\nutil.append_argument('-skipintro')\n";
+        let pf = launch_opts::parse_umu_protonfixes_py(py);
+        assert_eq!(pf.len(), 2);
+        assert_eq!(pf[0].id, "env:PROTON_ENABLE_NVAPI");
+        assert_eq!(pf[1].default_token, "-skipintro");
+
+        let sys = launch_opts::SystemLaunchProfile {
+            monitor_w: 3440,
+            monitor_h: 1440,
+            refresh_hz: 175,
+            hdr_capable: true,
+            vrr_capable: true,
+            gpu_vendor: "NVIDIA".into(),
+            has_gamescope: true,
+            has_gamemode: true,
+            has_mangohud: true,
+        };
+        let wiki = "* {{code|-novid}} skips intro logos on startup.\n* {{code|-w <width>}} sets horizontal resolution.\n";
+        let pcgw = launch_opts::parse_pcgw_command_args(wiki, &sys);
+        assert_eq!(pcgw.len(), 2);
+        assert_eq!(pcgw[0].default_token, "-novid");
+        assert_eq!(pcgw[1].default_token, "-w 3440");
     }
 
     #[test]

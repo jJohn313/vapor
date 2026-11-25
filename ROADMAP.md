@@ -14,7 +14,7 @@ A lightweight, native Rust/GPU alternative to the Chromium Steam client (~125 MB
 ---
 
 ## Future Library Updates
-- [ ] **Dynamic Launch Options Walkthrough & Auto-Parsed 1-Click Toggles**:
+- [x] **Dynamic Launch Options Walkthrough & Auto-Parsed 1-Click Toggles**:
   - Automatically discovers system hardware/environment telemetry (monitor resolution/Hz, HDR, GPU vendor, installed wrappers like `gamescope`, `gamemoderun`, `mangohud`) plus live per-game community quirks & common flags (`Open-Wine-Components/umu-protonfixes` `gamefixes-steam/<appid>.py` + PCGamingWiki Cargo API — zero hardcoded per-game rules).
   - Step-by-step interactive walkthrough guiding the user through each discovered quirk/option with a plain-English description and editable values (e.g. custom stretched/native resolutions for CS2, DX version, skip-intro, DLL overrides).
   - End-of-walkthrough optional utility toggles (`MangoHud`, `GameMode`, `Gamescope`, `HDR`, `NVAPI/DLSS`, `Native Wayland`) for anything not yet enabled.

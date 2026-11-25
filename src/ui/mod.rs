@@ -4,7 +4,8 @@ pub mod top_bar;
 
 use crate::art::get_aurora_surface;
 use crate::icons::{self, svg};
-use crate::model::{AppState, ViewTier};
+use crate::launch_opts::compose_launch_string;
+use crate::model::{AppState, ViewTier, WizardPhase};
 use crate::theme::{GamePalette, palette, rgba, typo};
 use rune::{Cx, El, ScrollSpec, SurfaceFit, col, el, row, spacer, text, text_input};
 
@@ -35,6 +36,10 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
 
     if s.install_prompt.is_some() {
         root = root.child(install_location_modal(s, gp));
+    }
+
+    if s.launch_wizard.is_some() {
+        root = root.child(launch_wizard_modal(s, gp));
     }
 
     if let Some((msg, _)) = &s.status_toast {
@@ -681,6 +686,525 @@ fn install_location_modal(s: &AppState, gp: GamePalette) -> El {
     el().key("install-picker-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(rgba(5, 7, 11, 178))
+        .center()
+        .child(modal)
+}
+
+/// Dynamic Step-by-Step Launch Options Walkthrough Modal:
+/// Phase 1: Walks through dynamically discovered per-game quirks (`umu-protonfixes` + PCGamingWiki)
+///          with plain-English explanations and live editable values.
+/// Phase 2: Offers optional system utilities discovered from live hardware/installed wrappers
+///          (`gamescope`, `gamemoderun`, `mangohud`, HDR WSI, NVIDIA NVAPI, Wayland) + live preview.
+fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
+    let Some(wiz) = &s.launch_wizard else {
+        return el();
+    };
+
+    let composed_preview = {
+        let p = compose_launch_string(&wiz.draft_toggles);
+        if p.is_empty() {
+            "(standard default launch — no flags enabled yet)".to_string()
+        } else {
+            p
+        }
+    };
+
+    let body = match wiz.phase {
+        WizardPhase::Loading => col()
+            .w_full()
+            .py(34.0)
+            .gap(10.0)
+            .center()
+            .child(
+                text("Scanning live community launch options & engine quirks…")
+                    .font(typo::ROW_TITLE_ACTIVE)
+                    .color(palette::TEXT),
+            )
+            .child(
+                text("Checking Open-Wine-Components/umu-protonfixes + PCGamingWiki API")
+                    .font(typo::MONO_SM)
+                    .color(palette::TEXT_MUTED),
+            ),
+        WizardPhase::Quirks => {
+            if let Some(q) = wiz.quirks.get(wiz.step_idx) {
+                let already_on = wiz
+                    .draft_toggles
+                    .iter()
+                    .any(|t| t.id == q.id && t.enabled);
+                col()
+                    .w_full()
+                    .gap(12.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .child(
+                                row()
+                                    .gap(8.0)
+                                    .center_y()
+                                    .child(
+                                        row()
+                                            .px(8.0)
+                                            .py(3.0)
+                                            .radius(5.0)
+                                            .fill(gp.accent_soft)
+                                            .border(1.0, gp.accent_border)
+                                            .child(
+                                                text(format!(
+                                                    "STEP {} OF {}",
+                                                    wiz.step_idx + 1,
+                                                    wiz.quirks.len()
+                                                ))
+                                                .font(typo::BADGE)
+                                                .color(gp.primary),
+                                            ),
+                                    )
+                                    .child(
+                                        row()
+                                            .px(7.0)
+                                            .py(3.0)
+                                            .radius(5.0)
+                                            .fill(rgba(255, 255, 255, 16))
+                                            .child(
+                                                text(q.kind.badge())
+                                                    .font(typo::BADGE)
+                                                    .color(palette::TEXT_SECONDARY),
+                                            ),
+                                    )
+                                    .child(
+                                        row()
+                                            .px(7.0)
+                                            .py(3.0)
+                                            .radius(5.0)
+                                            .fill(palette::PLAYABLE_GREEN_BG)
+                                            .child(
+                                                text(q.source.clone())
+                                                    .font(typo::BADGE)
+                                                    .color(palette::PLAYABLE_GREEN),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .key("btn-wiz-skip-to-utils")
+                                    .px(9.0)
+                                    .py(4.0)
+                                    .radius(6.0)
+                                    .hover(palette::HOVER_WHITE)
+                                    .on_press(|s: &mut AppState| {
+                                        if let Some(w) = &mut s.launch_wizard {
+                                            w.phase = WizardPhase::Utilities;
+                                        }
+                                    })
+                                    .child(
+                                        text("Jump to Utilities →")
+                                            .font(typo::MONO_SM)
+                                            .color(palette::TEXT_SECONDARY),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .w_full()
+                            .padding(16.0)
+                            .gap(10.0)
+                            .radius(10.0)
+                            .fill(rgba(0, 0, 0, 62))
+                            .border(1.0, palette::HAIRLINE_SOFT)
+                            .child(
+                                text(q.label.clone())
+                                    .font(typo::STAT_BIG)
+                                    .color(palette::TEXT),
+                            )
+                            .child(
+                                text(q.description.clone())
+                                    .font(typo::BODY)
+                                    .color(palette::TEXT_SECONDARY)
+                                    .wrap(),
+                            )
+                            .child(
+                                col()
+                                    .w_full()
+                                    .gap(5.0)
+                                    .child(
+                                        text(if q.customizable {
+                                            "CUSTOMIZE VALUE (pre-filled from your rig telemetry — edit freely)"
+                                        } else {
+                                            "COMMAND TOKEN (editable)"
+                                        })
+                                        .font(typo::BADGE)
+                                        .color(gp.primary),
+                                    )
+                                    .child(
+                                        row()
+                                            .w_full()
+                                            .h(36.0)
+                                            .px(12.0)
+                                            .center_y()
+                                            .radius(7.0)
+                                            .fill(rgba(0, 0, 0, 96))
+                                            .border(1.0, gp.accent_border)
+                                            .child(
+                                                text_input(&wiz.step_input, typo::MONO)
+                                                    .key("wiz-step-input")
+                                                    .single_line()
+                                                    .w_full()
+                                                    .color(palette::TEXT)
+                                                    .on_edit(|s: &mut AppState| {
+                                                        &mut s
+                                                            .launch_wizard
+                                                            .as_mut()
+                                                            .unwrap()
+                                                            .step_input
+                                                    })
+                                                    .on_submit(|s: &mut AppState, _| {
+                                                        s.wizard_enable_current_and_next()
+                                                    }),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .center_y()
+                            .child(
+                                row()
+                                    .key("btn-wiz-back")
+                                    .h(34.0)
+                                    .px(12.0)
+                                    .center_y()
+                                    .radius(7.0)
+                                    .hover(palette::HOVER_WHITE)
+                                    .on_press(|s: &mut AppState| s.wizard_prev_step())
+                                    .child(
+                                        text("← Back")
+                                            .font(typo::BUTTON)
+                                            .color(if wiz.step_idx > 0 {
+                                                palette::TEXT_SECONDARY
+                                            } else {
+                                                palette::TEXT_MUTED
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .gap(8.0)
+                                    .child(
+                                        row()
+                                            .key("btn-wiz-skip")
+                                            .h(34.0)
+                                            .px(14.0)
+                                            .center_y()
+                                            .radius(7.0)
+                                            .fill(rgba(255, 255, 255, 14))
+                                            .border(1.0, palette::HAIRLINE_SOFT)
+                                            .hover(palette::HOVER_WHITE)
+                                            .on_press(|s: &mut AppState| s.wizard_skip_current())
+                                            .child(
+                                                text("Skip")
+                                                    .font(typo::BUTTON)
+                                                    .color(palette::TEXT_SECONDARY),
+                                            ),
+                                    )
+                                    .child(
+                                        row()
+                                            .key("btn-wiz-enable")
+                                            .h(34.0)
+                                            .px(16.0)
+                                            .gap(6.0)
+                                            .center_y()
+                                            .radius(7.0)
+                                            .fill(gp.primary)
+                                            .hover(gp.primary.alpha(0.86))
+                                            .on_press(|s: &mut AppState| {
+                                                s.wizard_enable_current_and_next()
+                                            })
+                                            .child(svg(&icons::CHECK, 12.0, gp.accent_ink))
+                                            .child(
+                                                text(if already_on {
+                                                    "Keep & Next →"
+                                                } else {
+                                                    "Enable & Next →"
+                                                })
+                                                .font(typo::BUTTON)
+                                                .color(gp.accent_ink),
+                                            ),
+                                    ),
+                            ),
+                    )
+            } else {
+                col()
+            }
+        }
+        WizardPhase::Utilities => {
+            let mut ulist = col().w_full().gap(8.0);
+            for (ui, u) in wiz.utilities.iter().enumerate() {
+                let active = wiz
+                    .draft_toggles
+                    .iter()
+                    .any(|t| t.id == u.id && t.enabled);
+                let mut item = col()
+                    .key(format!("wiz-util-{ui}"))
+                    .w_full()
+                    .px(13.0)
+                    .py(10.0)
+                    .gap(6.0)
+                    .radius(9.0)
+                    .fill(if active {
+                        gp.accent_soft
+                    } else {
+                        rgba(0, 0, 0, 52)
+                    })
+                    .border(
+                        1.0,
+                        if active {
+                            gp.primary
+                        } else {
+                            palette::HAIRLINE_SOFT
+                        },
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .hover(palette::HOVER_WHITE)
+                            .on_press(move |s: &mut AppState| s.wizard_toggle_utility(ui))
+                            .child(
+                                row()
+                                    .gap(8.0)
+                                    .center_y()
+                                    .child(svg(
+                                        if active { &icons::CHECK } else { &icons::DOT },
+                                        11.0,
+                                        if active {
+                                            gp.primary
+                                        } else {
+                                            palette::TEXT_MUTED
+                                        },
+                                    ))
+                                    .child(
+                                        text(u.label.clone())
+                                            .font(typo::ROW_TITLE_ACTIVE)
+                                            .color(palette::TEXT),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .px(7.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(if active {
+                                        palette::PLAYABLE_GREEN_BG
+                                    } else {
+                                        rgba(255, 255, 255, 14)
+                                    })
+                                    .child(
+                                        text(if active { "ENABLED" } else { "OFF" })
+                                            .font(typo::BADGE)
+                                            .color(if active {
+                                                palette::PLAYABLE_GREEN
+                                            } else {
+                                                palette::TEXT_MUTED
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        text(u.description.clone())
+                            .font(typo::MONO_SM)
+                            .color(palette::TEXT_SECONDARY)
+                            .wrap(),
+                    );
+
+                // Inline editable Gamescope command box so custom CS2 / stretched resolutions are effortless
+                if u.id == "wrap:gamescope" && active {
+                    item = item.child(
+                        row()
+                            .w_full()
+                            .h(32.0)
+                            .px(10.0)
+                            .center_y()
+                            .radius(6.0)
+                            .fill(rgba(0, 0, 0, 96))
+                            .border(1.0, gp.accent_border)
+                            .child(
+                                text_input(&wiz.gamescope_input, typo::MONO_SM)
+                                    .key("wiz-gamescope-edit")
+                                    .single_line()
+                                    .w_full()
+                                    .color(palette::TEXT)
+                                    .on_edit(|s: &mut AppState| {
+                                        &mut s.launch_wizard.as_mut().unwrap().gamescope_input
+                                    })
+                                    .on_submit(|s: &mut AppState, _| {
+                                        s.wizard_sync_gamescope_input()
+                                    }),
+                            ),
+                    );
+                }
+                ulist = ulist.child(item);
+            }
+
+            col()
+                .w_full()
+                .gap(10.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .child(
+                            text(if wiz.quirks.is_empty() {
+                                "NO SPECIAL ENGINE QUIRKS FOUND · OPTIONAL SYSTEM UTILITIES"
+                            } else {
+                                "FINAL STEP · OPTIONAL SYSTEM UTILITIES"
+                            })
+                            .font(typo::LABEL)
+                            .color(gp.primary),
+                        )
+                        .child(if !wiz.quirks.is_empty() {
+                            row()
+                                .key("btn-wiz-back-quirks")
+                                .px(8.0)
+                                .py(3.0)
+                                .radius(5.0)
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(|s: &mut AppState| s.wizard_prev_step())
+                                .child(
+                                    text("← Review Quirks")
+                                        .font(typo::MONO_SM)
+                                        .color(palette::TEXT_SECONDARY),
+                                )
+                        } else {
+                            el()
+                        }),
+                )
+                .child(
+                    ulist
+                        .max_h(320.0)
+                        .scroll(ScrollSpec { stick_bottom: false }),
+                )
+        }
+    };
+
+    let modal = col()
+        .key("launch-wizard-card")
+        .w(660.0)
+        .padding(22.0)
+        .gap(13.0)
+        .radius(14.0)
+        .fill(gp.glass_strong)
+        .border_gradient(1.5, gp.primary.alpha(0.75), gp.secondary.alpha(0.45))
+        .backdrop_blur(20.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    row()
+                        .gap(9.0)
+                        .center_y()
+                        .child(svg(&icons::SPARKLE, 15.0, gp.primary))
+                        .child(
+                            text(format!("GUIDED LAUNCH SETUP · {}", wiz.title))
+                                .font(typo::LABEL)
+                                .color(gp.primary),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("close-launch-wizard")
+                        .padding(6.0)
+                        .radius(6.0)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.launch_wizard = None)
+                        .child(svg(&icons::CLOSE, 13.0, palette::TEXT_SECONDARY)),
+                ),
+        )
+        .child(
+            text(format!("Detected rig: {}", s.sys_launch_profile.summary_line()))
+                .font(typo::MONO_SM)
+                .color(palette::TEXT_MUTED),
+        )
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        .child(body)
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        .child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(
+                    text("LIVE LAUNCH COMMAND PREVIEW")
+                        .font(typo::BADGE)
+                        .color(palette::TEXT_MUTED),
+                )
+                .child(
+                    el().w_full()
+                        .px(12.0)
+                        .py(8.0)
+                        .radius(7.0)
+                        .fill(rgba(0, 0, 0, 72))
+                        .clip_rounded(7.0)
+                        .child(
+                            text(composed_preview)
+                                .w_full()
+                                .font(typo::MONO_SM)
+                                .color(gp.primary)
+                                .wrap(),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .justify_end()
+                .center_y()
+                .child(
+                    row()
+                        .key("btn-wiz-cancel")
+                        .h(36.0)
+                        .px(14.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(rgba(255, 255, 255, 14))
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.launch_wizard = None)
+                        .child(
+                            text("Cancel")
+                                .font(typo::BUTTON)
+                                .color(palette::TEXT_SECONDARY),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("btn-wiz-apply")
+                        .h(36.0)
+                        .px(18.0)
+                        .gap(7.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(gp.primary)
+                        .hover(gp.primary.alpha(0.86))
+                        .on_press(|s: &mut AppState| s.wizard_apply_and_save())
+                        .child(svg(&icons::CHECK, 12.0, gp.accent_ink))
+                        .child(
+                            text("Apply & Save to Steam")
+                                .font(typo::BUTTON)
+                                .color(gp.accent_ink),
+                        ),
+                ),
+        );
+
+    el().key("launch-wizard-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(rgba(5, 7, 11, 182))
         .center()
         .child(modal)
 }
