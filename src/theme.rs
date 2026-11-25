@@ -20,7 +20,6 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
 #[derive(Clone, Copy, Debug)]
 pub struct GamePalette {
     pub bg_deep: Color,
-    pub bg_stage: Color,
     pub glass: Color,
     pub glass_strong: Color,
     pub primary: Color,
@@ -80,7 +79,6 @@ impl GamePalette {
 
         Self {
             bg_deep,
-            bg_stage,
             glass,
             glass_strong,
             primary,

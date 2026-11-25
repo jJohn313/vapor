@@ -1,3 +1,4 @@
+use crate::art::get_aurora_surface;
 use crate::icons::{self, svg};
 use crate::model::{
     Achievement, AppState, CloudStatus, DetailTab, EngineMode, InstallState, RarityTier,
@@ -24,21 +25,28 @@ pub fn view(s: &AppState) -> El {
             el().w_full()
                 .h_full()
                 .pixels_fit(&game.banner, SurfaceFit::Fill)
-                .blur(4.5)
-                .opacity(0.76),
+                .blur(3.5)
+                .opacity(0.68),
         );
 
-    // 2. Translucent directional vignette blending the hero with the 3-color Aurora beneath
+    // 2. Flowing 3-color Matugen Aurora atmospheric tint layered over the hero art
+    let aurora_tint = el()
+        .key("tier2-aurora-tint")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .pixels_fit(get_aurora_surface(), SurfaceFit::Fill)
+        .opacity(0.36);
+
+    // 3. Translucent directional vignette keeping foreground typography crisp
     let scrim = el()
         .key("tier2-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .linear_gradient(
             180.0,
             [
-                (0.0, gp.bg_deep.alpha(0.28)),
-                (0.35, gp.bg_deep.alpha(0.50)),
-                (0.60, gp.bg_deep.alpha(0.80)),
-                (1.0, gp.bg_deep.alpha(0.92)),
+                (0.0, gp.bg_deep.alpha(0.16)),
+                (0.38, gp.bg_deep.alpha(0.36)),
+                (0.68, gp.bg_deep.alpha(0.62)),
+                (1.0, gp.bg_deep.alpha(0.76)),
             ],
         );
 
@@ -131,6 +139,7 @@ pub fn view(s: &AppState) -> El {
         .w_full()
         .h_full()
         .child(hero_bg)
+        .child(aurora_tint)
         .child(scrim)
         .child(foreground);
 
@@ -417,6 +426,7 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
         .grow(1.1)
         .h_full()
         .min_w(0.0)
+        .clip_rounded(0.0)
         .gap(12.0)
         .child(
             text("RUNTIME & LAUNCH CONFIGURATION")
@@ -520,7 +530,19 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
 
     if s.proton_picker_open {
         let mut picker = row().key("proton-list").w_full().py(4.0).gap(6.0).flex_wrap();
+        let mut choices: Vec<String> = Vec::new();
+        if game.is_native_linux {
+            choices.push("Native Linux".to_string());
+        }
         for ver in &s.available_runtimes {
+            if !choices.iter().any(|c| c == ver) {
+                choices.push(ver.clone());
+            }
+        }
+        if choices.is_empty() {
+            choices.push("Steam Default".to_string());
+        }
+        for ver in &choices {
             let active = &game.runtime == ver;
             let ver_owned = ver.clone();
             picker = picker.child(
@@ -770,21 +792,47 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
             )
             .child(
                 row()
-                    .key("btn-mods-folder")
-                    .px(12.0)
-                    .py(6.0)
-                    .gap(7.0)
+                    .gap(8.0)
                     .center_y()
-                    .radius(7.0)
-                    .fill(gp.glass)
-                    .border(1.0, palette::HAIRLINE)
-                    .hover(palette::HOVER_WHITE)
-                    .on_press(move |s: &mut AppState| s.open_folder(&mods_folder, "mods folder"))
-                    .child(svg(&icons::FOLDER, 12.0, gp.primary))
                     .child(
-                        text("Open Mods Folder")
-                            .font(typo::MONO_SM)
-                            .color(palette::TEXT),
+                        row()
+                            .key("btn-browse-workshop-hub")
+                            .px(12.0)
+                            .py(6.0)
+                            .gap(7.0)
+                            .center_y()
+                            .radius(7.0)
+                            .fill(gp.primary)
+                            .hover(gp.primary.alpha(0.88))
+                            .on_press(|s: &mut AppState| s.open_steam_workshop_hub())
+                            .child(svg(&icons::GLOBE, 12.0, gp.accent_ink))
+                            .child(
+                                text("Browse Steam Workshop")
+                                    .font(typo::BADGE)
+                                    .color(gp.accent_ink),
+                            )
+                            .child(svg(&icons::EXTERNAL, 10.0, gp.accent_ink)),
+                    )
+                    .child(
+                        row()
+                            .key("btn-mods-folder")
+                            .px(12.0)
+                            .py(6.0)
+                            .gap(7.0)
+                            .center_y()
+                            .radius(7.0)
+                            .fill(gp.glass)
+                            .border(1.0, palette::HAIRLINE)
+                            .hover(palette::HOVER_WHITE)
+                            .on_press(move |s: &mut AppState| {
+                                s.open_folder(&mods_folder, "mods folder")
+                            })
+                            .child(svg(&icons::FOLDER, 12.0, gp.primary))
+                            .child(
+                                text("Open Mods Folder")
+                                    .font(typo::MONO_SM)
+                                    .color(palette::TEXT),
+                            ),
                     ),
             )
     } else if s.editing_mods_dir {
@@ -1024,12 +1072,20 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                                     ),
                             )
                             .child(
-                                text(format!(
-                                    "{}  ·  by {}  ·  {} MB",
-                                    m.category, m.author, m.size_mb
-                                ))
+                                text(if m.subscribers > 0 {
+                                    format!(
+                                        "{}  ·  {} MB  ·  Updated {}",
+                                        m.category, m.size_mb, m.updated_label
+                                    )
+                                } else {
+                                    format!(
+                                        "{}  ·  by {}  ·  {} MB",
+                                        m.category, m.author, m.size_mb
+                                    )
+                                })
                                 .font(typo::MONO_SM)
-                                .color(palette::TEXT_MUTED),
+                                .color(palette::TEXT_MUTED)
+                                .truncate(),
                             ),
                     )
                     .child(if m.installed {
@@ -1090,7 +1146,7 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                     .child(text("·").font(typo::MONO_SM).color(palette::TEXT_MUTED))
                     .child(svg(&icons::STAR, 11.0, palette::UPDATE_AMBER))
                     .child(
-                        text(format!("{} Rating", m.rating))
+                        text(m.rating.clone())
                             .font(typo::MONO_SM)
                             .color(palette::UPDATE_AMBER),
                     )
@@ -1108,9 +1164,20 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                     .wrap(),
             )
             .child(
-                text(format!("Author: {}", m.author))
-                    .font(typo::MONO_SM)
-                    .color(palette::TEXT_MUTED),
+                text(if m.subscribers > 0 || m.views > 0 {
+                    format!(
+                        "ID {}  ·  {} Views  ·  {} Favorites  ·  Updated {}",
+                        m.id,
+                        format_players(m.views),
+                        format_players(m.favorited),
+                        m.updated_label
+                    )
+                } else {
+                    format!("Author: {}  ·  ID {}", m.author, m.id)
+                })
+                .font(typo::MONO_SM)
+                .color(palette::TEXT_MUTED)
+                .truncate(),
             )
             .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
             .child(
@@ -1172,7 +1239,13 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                             ))
                             .child(
                                 text(if m.enabled {
-                                    "Enabled in Mods Folder"
+                                    if game.workshop_supported {
+                                        "Enabled (Workshop)"
+                                    } else {
+                                        "Enabled in Mods Folder"
+                                    }
+                                } else if game.workshop_supported {
+                                    "Disabled — Enable"
                                 } else {
                                     "Staged in .disabled/ — Enable"
                                 })
@@ -1271,8 +1344,11 @@ fn collect_display_mods(game: &crate::model::GameEntry) -> Vec<crate::model::Wor
                     "Managed locally at {}.\nToggle moves this entry cleanly between the active mods directory and .disabled/ without deleting files.",
                     lm.path.display()
                 ),
-                guide_notes: String::new(),
                 size_mb: lm.size_mb.max(1),
+                subscribers: 0,
+                favorited: 0,
+                views: 0,
+                updated_label: "Local".to_string(),
                 installed: true,
                 enabled: lm.enabled,
                 workshop_url: String::new(),
@@ -1756,10 +1832,20 @@ fn editorial_row(
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
     let mut val_row = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .gap(7.0)
         .center_y()
-        .min_w(0.0)
-        .child(text(value).font(typo::MONO_SM).color(accent).truncate());
+        .justify_end()
+        .child(
+            text(value)
+                .font(typo::MONO_SM)
+                .color(accent)
+                .min_w(0.0)
+                .shrink()
+                .truncate(),
+        );
     if let Some(ic) = trailing_icon {
         val_row = val_row.child(svg(ic, 12.0, accent));
     }
@@ -1767,16 +1853,19 @@ fn editorial_row(
     col()
         .key(key)
         .w_full()
+        .min_w(0.0)
         .gap(8.0)
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .py(6.0)
                 .px(8.0)
-                .gap(12.0)
+                .gap(16.0)
                 .center_y()
                 .justify_between()
                 .radius(7.0)
+                .clip_rounded(7.0)
                 .hover(palette::HOVER_WHITE)
                 .press(palette::PRESS_WHITE)
                 .on_press(on_press)

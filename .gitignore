@@ -2,3 +2,10 @@
 **/*.rs.bk
 *.png
 .DS_Store
+
+# Secrets & editor swap files
+*.env
+.*.env*
+*.kate-swp
+*.swp
+*.swo

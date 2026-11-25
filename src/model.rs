@@ -1,12 +1,14 @@
 use crate::art::{
-    find_in_librarycache, generate_achievement_emblem, load_game_art, update_aurora_surface,
+    find_in_librarycache, generate_achievement_emblem, load_game_art, make_placeholder_art,
+    update_aurora_surface,
 };
 use crate::steam::{
     CachedStoreMeta, LocalModEntry, SteamAccount, UserGameOverride, delete_local_mod_on_disk,
-    dispatch_real_game_launch, fetch_live_steam_telemetry, format_relative_timestamp, home_dir,
-    inspect_install_binary_and_ac, launch_official_steam_login, load_local_achievements,
-    load_local_app_configs, load_steam_accounts, load_user_overrides, open_path_or_url,
-    save_user_overrides, scan_installed_manifests, scan_local_mods, steam_root,
+    discover_proton_runtimes, dispatch_real_game_launch, fetch_live_steam_telemetry,
+    format_relative_timestamp, home_dir, inspect_install_binary_and_ac,
+    launch_official_steam_login, load_cached_workshop_details, load_local_achievements,
+    load_local_app_configs, load_owned_games_catalog, load_steam_accounts, load_user_overrides,
+    open_path_or_url, save_user_overrides, scan_installed_manifests, scan_local_mods,
     toggle_local_mod_on_disk,
 };
 use crate::theme::GamePalette;
@@ -15,31 +17,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
-
-pub fn discover_proton_runtimes() -> Vec<String> {
-    let mut found = Vec::new();
-    let compat_dir = steam_root().join("compatibilitytools.d");
-    if let Ok(entries) = fs::read_dir(compat_dir) {
-        for e in entries.flatten() {
-            if e.path().is_dir() {
-                if let Some(name) = e.file_name().to_str() {
-                    found.push(name.to_string());
-                }
-            }
-        }
-    }
-    for default in [
-        "Proton Experimental",
-        "Proton 9.0-4",
-        "GE-Proton11-7-x86_64",
-        "Native Linux",
-    ] {
-        if !found.iter().any(|x| x == default) {
-            found.push(default.to_string());
-        }
-    }
-    found
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ViewTier {
@@ -80,6 +57,7 @@ pub enum EngineMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)]
 pub enum CloudStatus {
     Synced,
     LocalOnly,
@@ -148,9 +126,12 @@ pub struct WorkshopMod {
     pub category: String,
     pub rating: String,
     pub summary: String,
-    pub guide_notes: String,
     pub workshop_url: String,
     pub size_mb: u32,
+    pub subscribers: u32,
+    pub favorited: u32,
+    pub views: u32,
+    pub updated_label: String,
     pub installed: bool,
     pub enabled: bool,
 }
@@ -159,8 +140,8 @@ pub struct WorkshopMod {
 pub struct GameEntry {
     pub appid: u32,
     pub title: String,
-    pub developer: String,
-    pub release_year: u16,
+    pub developer: Option<String>,
+    pub release_year: Option<u16>,
     pub is_native_linux: bool,
     pub install_state: InstallState,
     pub storage_gb: f32,
@@ -183,6 +164,7 @@ pub struct GameEntry {
     pub banner: Pixels,
     pub logo: Option<Pixels>,
     pub palette: GamePalette,
+    pub art_loaded: bool,
 }
 
 impl GameEntry {
@@ -192,16 +174,6 @@ impl GameEntry {
 
     pub fn unlocked_count(&self) -> usize {
         self.achievements.iter().filter(|a| a.unlocked).count()
-    }
-
-    pub fn active_mods_count(&self) -> usize {
-        if self.workshop_supported {
-            self.mods.iter().filter(|m| m.installed && m.enabled).count()
-                + self.local_mods.iter().filter(|m| m.enabled).count()
-        } else {
-            self.mods.iter().filter(|m| m.installed && m.enabled).count()
-                + self.local_mods.iter().filter(|m| m.enabled).count()
-        }
     }
 
     pub fn installed_mods_count(&self) -> usize {
@@ -279,6 +251,7 @@ pub struct AppState {
     pub last_poll_t: f64,
     // Live 3-color Matugen Aurora state
     pub aurora_phase: f32,
+    pub last_aurora_t: f64,
     pub aurora_colors: [[f32; 3]; 3],
     pub aurora_target_colors: [[f32; 3]; 3],
     pub aurora_dirty: bool,
@@ -293,15 +266,29 @@ impl AppState {
     pub fn new() -> Self {
         let accounts = load_steam_accounts();
         let active_uid = accounts.first().map(|a| a.account_id32);
+        let active_sid64 = accounts.first().map(|a| a.steamid64);
         let offline_default = accounts.first().map(|a| a.wants_offline).unwrap_or(false);
         let overrides = load_user_overrides();
+        let available_runtimes = discover_proton_runtimes();
 
-        let real_games = build_real_library(active_uid, &overrides);
-        let games = if real_games.is_empty() {
-            build_fallback_library()
+        let real_games =
+            build_real_library(active_uid, active_sid64, &overrides, &available_runtimes);
+        let mut games = if real_games.is_empty() {
+            build_fallback_library(&available_runtimes)
         } else {
             real_games
         };
+
+        // Ensure first selected game has its real local art decoded immediately
+        if let Some(first) = games.first_mut() {
+            if !first.art_loaded {
+                let art = load_game_art(first.appid, default_seed_colors(1), 1);
+                first.banner = art.banner;
+                first.logo = art.logo;
+                first.palette = art.palette;
+                first.art_loaded = true;
+            }
+        }
 
         let init_pal = games[0].palette;
         let init_aurora = init_pal.aurora_rgb;
@@ -331,7 +318,7 @@ impl AppState {
             account_modal_open: false,
             games,
             overrides,
-            available_runtimes: discover_proton_runtimes(),
+            available_runtimes,
             selected_idx: 0,
             tier: ViewTier::Tier1,
             detail_tab: DetailTab::Overview,
@@ -352,6 +339,7 @@ impl AppState {
             status_toast: None,
             last_poll_t: 0.0,
             aurora_phase: 0.0,
+            last_aurora_t: 0.0,
             aurora_colors: init_aurora,
             aurora_target_colors: init_aurora,
             aurora_dirty: false,
@@ -389,6 +377,16 @@ impl AppState {
     pub fn select_game(&mut self, idx: usize) {
         if idx < self.games.len() {
             self.selected_idx = idx;
+            // Lazy-decode local Steam librarycache / CDN artwork on first selection
+            if !self.games[idx].art_loaded {
+                let appid = self.games[idx].appid;
+                let seed = (idx as u32) + 1;
+                let art = load_game_art(appid, default_seed_colors(seed), seed);
+                self.games[idx].banner = art.banner;
+                self.games[idx].logo = art.logo;
+                self.games[idx].palette = art.palette;
+                self.games[idx].art_loaded = true;
+            }
             self.editing_launch_opts = false;
             self.editing_mods_dir = false;
             self.proton_picker_open = false;
@@ -410,7 +408,13 @@ impl AppState {
         if cfg!(test) {
             return;
         }
-        let appid = self.selected_game().appid;
+        let (appid, workshop_ids) = {
+            let game = self.selected_game();
+            (
+                game.appid,
+                game.mods.iter().map(|m| m.id).collect::<Vec<u64>>(),
+            )
+        };
         if !self.fetched_appids.insert(appid) {
             return;
         }
@@ -422,7 +426,7 @@ impl AppState {
         let tx = self.api_tx.clone();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
-            let meta = fetch_live_steam_telemetry(appid, need_art);
+            let meta = fetch_live_steam_telemetry(appid, need_art, &workshop_ids);
             let _ = tx.send(TelemetryUpdate { appid, meta });
             if let Some(w) = waker {
                 w();
@@ -704,6 +708,12 @@ impl AppState {
         self.open_target(&url, "mod page in browser");
     }
 
+    pub fn open_steam_workshop_hub(&mut self) {
+        let appid = self.selected_game().appid;
+        let url = format!("https://steamcommunity.com/app/{appid}/workshop/");
+        self.open_target(&url, "Steam Workshop hub in browser");
+    }
+
     pub fn sign_in_via_official_steam(&mut self) {
         self.trigger_steam_sign_in();
     }
@@ -804,16 +814,24 @@ impl AppState {
                     g.live_players = p;
                 }
                 if let Some(dev) = upd.meta.developer {
-                    g.developer = dev;
+                    g.developer = Some(dev);
                 }
                 if let Some(yr) = upd.meta.release_year {
-                    g.release_year = yr;
+                    g.release_year = Some(yr);
                 }
                 if let Some(desc) = upd.meta.short_desc {
                     g.description = desc;
                 }
                 if let Some(ws) = upd.meta.has_workshop {
                     g.workshop_supported = ws;
+                }
+                if !upd.meta.workshop_items.is_empty() {
+                    for wm in &upd.meta.workshop_items {
+                        if let Some(m) = g.mods.iter_mut().find(|m| m.id == wm.id) {
+                            apply_workshop_meta(m, wm);
+                        }
+                    }
+                    g.mods.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
                 }
                 if !upd.meta.global_rarities.is_empty() {
                     for (name, pct) in &upd.meta.global_rarities {
@@ -829,12 +847,13 @@ impl AppState {
                     g.achievements
                         .sort_by(|a, b| a.rarity_pct.partial_cmp(&b.rarity_pct).unwrap());
                 }
-                let refreshed = load_game_art(upd.appid, [[16, 18, 26], [42, 54, 78], [96, 184, 248]], upd.appid % 17);
+                let refreshed = load_game_art(upd.appid, default_seed_colors(upd.appid), upd.appid % 17);
                 g.banner = refreshed.banner;
                 if refreshed.logo.is_some() {
                     g.logo = refreshed.logo;
                 }
                 g.palette = refreshed.palette;
+                g.art_loaded = true;
                 if upd.appid == selected_appid {
                     new_target_aurora = Some(g.palette.aurora_rgb);
                 }
@@ -846,7 +865,7 @@ impl AppState {
             }
         }
 
-        // 2. Smooth 3-color Matugen Aurora interpolation
+        // 2. Smooth 3-color Matugen Aurora interpolation + gentle continuous wave drift (~18 fps)
         let mut colors_moving = false;
         for z in 0..3 {
             for c in 0..3 {
@@ -862,8 +881,10 @@ impl AppState {
                 }
             }
         }
-        if colors_moving || self.aurora_dirty {
-            self.aurora_phase = (t as f32) * 0.55;
+        let drift_due = (t - self.last_aurora_t) >= 0.055;
+        if colors_moving || self.aurora_dirty || drift_due {
+            self.last_aurora_t = t;
+            self.aurora_phase = (t as f32) * 0.72;
             let gp = self.selected_game().palette;
             update_aurora_surface(
                 &self.aurora_colors,
@@ -946,24 +967,35 @@ pub fn format_eta(secs: u32) -> String {
     }
 }
 
-/// Build the user's real installed Steam library from disk (`libraryfolders.vdf`,
-/// `appmanifest_*.acf`, `localconfig.vdf`, `UserGameStatsSchema_*.bin`, and local mods folders).
+/// Build the user's FULL Steam library (both installed manifests across all library folders
+/// AND uninstalled owned titles from local caches / Steam Web API).
 fn build_real_library(
     account_id32: Option<u32>,
+    steamid64: Option<u64>,
     overrides: &HashMap<u32, UserGameOverride>,
+    available_runtimes: &[String],
 ) -> Vec<GameEntry> {
     if cfg!(test) {
         return Vec::new();
     }
     let manifests = scan_installed_manifests();
-    if manifests.is_empty() {
+    let owned_catalog = load_owned_games_catalog(steamid64);
+    if manifests.is_empty() && owned_catalog.is_empty() {
         return Vec::new();
     }
     let app_configs = load_local_app_configs(account_id32);
-    let mut entries = Vec::with_capacity(manifests.len());
+    let default_proton = available_runtimes
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "Steam Default".to_string());
 
+    let mut installed_ids = HashSet::with_capacity(manifests.len());
+    let mut entries = Vec::with_capacity(manifests.len() + owned_catalog.len());
+
+    // 1. Installed games (full disk telemetry + local achievements + local/Workshop mods)
     for (idx, mf) in manifests.into_iter().enumerate() {
         let appid = mf.appid;
+        installed_ids.insert(appid);
         let cfg = app_configs.get(&appid);
         let ov = overrides.get(&appid);
 
@@ -980,7 +1012,7 @@ fn build_real_library(
                 if is_native {
                     "Native Linux".to_string()
                 } else {
-                    "Proton Experimental".to_string()
+                    default_proton.clone()
                 }
             });
 
@@ -989,13 +1021,15 @@ fn build_real_library(
             .or_else(|| cfg.map(|c| c.launch_options.clone()))
             .unwrap_or_default();
 
-        let install_state = if (mf.state_flags & 2) != 0 || mf.bytes_to_download > mf.bytes_downloaded {
-            let rem_mb = ((mf.bytes_to_download.saturating_sub(mf.bytes_downloaded)) / (1024 * 1024))
-                .max(120) as u32;
-            InstallState::UpdateRequired { update_mb: rem_mb }
-        } else {
-            InstallState::Playable
-        };
+        let install_state =
+            if (mf.state_flags & 2) != 0 || mf.bytes_to_download > mf.bytes_downloaded {
+                let rem_mb = ((mf.bytes_to_download.saturating_sub(mf.bytes_downloaded))
+                    / (1024 * 1024))
+                    .max(120) as u32;
+                InstallState::UpdateRequired { update_mb: rem_mb }
+            } else {
+                InstallState::Playable
+            };
 
         let storage_gb = (mf.size_on_disk as f64 / 1_073_741_824.0) as f32;
         let hours_played = cfg.map(|c| c.playtime_mins as f32 / 60.0).unwrap_or(0.0);
@@ -1016,7 +1050,6 @@ fn build_real_library(
             .unwrap_or_else(|| format!("{game_path_str}/mods"));
         let local_mods = scan_local_mods(&expand_tilde(&mods_dir));
 
-        // Load real achievements from local binary Steam schema cache
         let raw_achs = load_local_achievements(appid, account_id32);
         let achievements: Vec<Achievement> = raw_achs
             .into_iter()
@@ -1036,7 +1069,6 @@ fn build_real_library(
             })
             .collect();
 
-        // Check cached store metadata if previously fetched
         let cached = fetch_cached_meta_only(appid);
         let workshop_dir = mf
             .library_root
@@ -1047,13 +1079,18 @@ fn build_real_library(
 
         let seed = (idx as u32) + 1;
         let fallback_pal = default_seed_colors(seed);
-        let art = load_game_art(appid, fallback_pal, seed);
+        // Eagerly decode art for the first game; lazy-decode others on selection for instant boot
+        let (art, art_loaded) = if idx == 0 {
+            (load_game_art(appid, fallback_pal, seed), true)
+        } else {
+            (make_placeholder_art(fallback_pal, seed), false)
+        };
 
         entries.push(GameEntry {
             appid,
             title: mf.name,
-            developer: cached.developer.unwrap_or_else(|| "Steam Title".into()),
-            release_year: cached.release_year.unwrap_or(2022),
+            developer: cached.developer,
+            release_year: cached.release_year,
             is_native_linux: is_native,
             install_state,
             storage_gb,
@@ -1067,7 +1104,7 @@ fn build_real_library(
             saves_path: saves_path_str,
             mods_dir,
             description: cached.short_desc.unwrap_or_else(|| {
-                "Installed locally in Steam library. Live synopsis, player telemetry, and global achievement rarity sync automatically on selection.".into()
+                "Installed locally in Steam library. Synopsis, live players, and global achievement rarity sync automatically on selection.".into()
             }),
             live_players: cached.live_players.unwrap_or(0),
             hltb_hours: None,
@@ -1078,6 +1115,67 @@ fn build_real_library(
             banner: art.banner,
             logo: art.logo,
             palette: art.palette,
+            art_loaded,
+        });
+    }
+
+    // 2. Uninstalled owned Steam games (dimmed in ALL, hidden in INSTALLED, lazy-loaded art)
+    for (u_idx, owned) in owned_catalog.into_iter().enumerate() {
+        if installed_ids.contains(&owned.appid) {
+            continue;
+        }
+        let appid = owned.appid;
+        let cfg = app_configs.get(&appid);
+        let ov = overrides.get(&appid);
+        let cached = fetch_cached_meta_only(appid);
+        let mins = cfg
+            .map(|c| c.playtime_mins)
+            .filter(|&m| m > 0)
+            .unwrap_or(owned.playtime_mins);
+        let hours_played = mins as f32 / 60.0;
+
+        let runtime = ov
+            .and_then(|o| o.runtime.clone())
+            .or_else(|| cfg.and_then(|c| c.compat_tool.clone()))
+            .unwrap_or_else(|| default_proton.clone());
+        let launch_options = ov
+            .and_then(|o| o.launch_options.clone())
+            .or_else(|| cfg.map(|c| c.launch_options.clone()))
+            .unwrap_or_default();
+
+        let seed = (entries.len() + u_idx + 1) as u32;
+        let art = make_placeholder_art(default_seed_colors(seed), seed);
+
+        entries.push(GameEntry {
+            appid,
+            title: owned.name,
+            developer: cached.developer,
+            release_year: cached.release_year,
+            is_native_linux: false,
+            install_state: InstallState::Uninstalled { install_mb: 0 },
+            storage_gb: 0.0,
+            last_played: "Not installed".into(),
+            hours_played,
+            cloud_status: CloudStatus::Synced,
+            runtime,
+            engine_mode: EngineMode::ShimZeroMb,
+            launch_options,
+            game_path: "Not installed locally".into(),
+            saves_path: format!("~/.local/share/Steam/steamapps/compatdata/{appid}/pfx"),
+            mods_dir: format!("~/.local/share/steam-rust/mods/{appid}"),
+            description: cached.short_desc.unwrap_or_else(|| {
+                "Owned in your Steam library (not currently installed on disk). Select to sync live store synopsis and artwork.".into()
+            }),
+            live_players: cached.live_players.unwrap_or(0),
+            hltb_hours: None,
+            achievements: Vec::new(),
+            workshop_supported: cached.has_workshop.unwrap_or(false),
+            mods: Vec::new(),
+            local_mods: Vec::new(),
+            banner: art.banner,
+            logo: None,
+            palette: art.palette,
+            art_loaded: false,
         });
     }
 
@@ -1103,6 +1201,29 @@ fn fetch_cached_meta_only(appid: u32) -> CachedStoreMeta {
         live_players: None,
         has_workshop,
         global_rarities: Vec::new(),
+        workshop_items: Vec::new(),
+    }
+}
+
+fn apply_workshop_meta(m: &mut WorkshopMod, wm: &crate::steam::WorkshopItemMeta) {
+    if !wm.title.is_empty() {
+        m.title = wm.title.clone();
+    }
+    if !wm.category.is_empty() {
+        m.category = wm.category.clone();
+    }
+    if !wm.description.is_empty() {
+        m.summary = wm.description.clone();
+    }
+    if wm.file_size_bytes > 0 {
+        m.size_mb = ((wm.file_size_bytes / (1024 * 1024)) as u32).max(1);
+    }
+    m.subscribers = wm.subscriptions;
+    m.favorited = wm.favorited;
+    m.views = wm.views;
+    m.updated_label = format_relative_timestamp(wm.time_updated);
+    if wm.subscriptions > 0 {
+        m.rating = format!("{} subs", format_players(wm.subscriptions));
     }
 }
 
@@ -1111,6 +1232,7 @@ fn scan_subscribed_workshop_items(appid: u32, ws_dir: &PathBuf) -> Vec<WorkshopM
     let Ok(rd) = fs::read_dir(ws_dir) else {
         return out;
     };
+    let cached_ws = load_cached_workshop_details(appid);
     for e in rd.flatten() {
         let Some(id_str) = e.file_name().to_str().map(String::from) else {
             continue;
@@ -1127,20 +1249,28 @@ fn scan_subscribed_workshop_items(appid: u32, ws_dir: &PathBuf) -> Vec<WorkshopM
             .filter_map(|f| f.metadata().ok().map(|m| m.len()))
             .sum::<u64>();
         let size_mb = ((bytes / (1024 * 1024)) as u32).max(1);
-        out.push(WorkshopMod {
+        let mut item = WorkshopMod {
             id: wid,
             title: format!("Workshop Item #{wid}"),
             author: "Steam Workshop".into(),
             category: "Subscribed Add-on".into(),
-            rating: "4.8".into(),
+            rating: "Syncing…".into(),
             summary: format!("Downloaded Steam Workshop package for AppID {appid} stored in workshop/content/{appid}/{wid}."),
-            guide_notes: "Open the full Workshop page in browser to view screenshots, load-order instructions, and author changelog.".into(),
             workshop_url: format!("https://steamcommunity.com/sharedfiles/filedetails/?id={wid}"),
             size_mb,
+            subscribers: 0,
+            favorited: 0,
+            views: 0,
+            updated_label: "—".into(),
             installed: true,
             enabled: true,
-        });
+        };
+        if let Some(wm) = cached_ws.get(&wid) {
+            apply_workshop_meta(&mut item, wm);
+        }
+        out.push(item);
     }
+    out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
     out
 }
 
@@ -1156,7 +1286,11 @@ fn default_seed_colors(seed: u32) -> [[u8; 3]; 3] {
 }
 
 /// Fallback showcase library used in `cargo test` or on fresh machines without Steam installed.
-fn build_fallback_library() -> Vec<GameEntry> {
+fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
+    let default_proton = available_runtimes
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "Steam Default".to_string());
     let mk_ach = |id: u32, name: &str, title: &str, desc: &str, unlocked: bool, rarity_pct: f32| {
         Achievement {
             id,
@@ -1177,15 +1311,15 @@ fn build_fallback_library() -> Vec<GameEntry> {
         GameEntry {
             appid: 814380,
             title: "Sekiro: Shadows Die Twice".into(),
-            developer: "FromSoftware".into(),
-            release_year: 2019,
+            developer: Some("FromSoftware".into()),
+            release_year: Some(2019),
             is_native_linux: false,
             install_state: InstallState::Playable,
             storage_gb: 14.2,
             last_played: "Today".into(),
             hours_played: 84.6,
             cloud_status: CloudStatus::Synced,
-            runtime: "GE-Proton11-7-x86_64".into(),
+            runtime: default_proton.clone(),
             engine_mode: EngineMode::ShimZeroMb,
             launch_options: "gamemoderun mangohud %command%".into(),
             game_path: "~/Games/Sekiro".into(),
@@ -1223,19 +1357,20 @@ fn build_fallback_library() -> Vec<GameEntry> {
             banner: art1.banner,
             logo: art1.logo,
             palette: art1.palette,
+            art_loaded: true,
         },
         GameEntry {
             appid: 1245620,
             title: "ELDEN RING".into(),
-            developer: "FromSoftware".into(),
-            release_year: 2022,
+            developer: Some("FromSoftware".into()),
+            release_year: Some(2022),
             is_native_linux: false,
             install_state: InstallState::UpdateRequired { update_mb: 1420 },
             storage_gb: 66.8,
             last_played: "3 days ago".into(),
             hours_played: 162.4,
             cloud_status: CloudStatus::Synced,
-            runtime: "Proton Experimental".into(),
+            runtime: default_proton,
             engine_mode: EngineMode::OfficialHeadless { reason: "Easy Anti-Cheat (EAC)" },
             launch_options: String::new(),
             game_path: "~/Games/ELDEN RING".into(),
@@ -1254,12 +1389,13 @@ fn build_fallback_library() -> Vec<GameEntry> {
             banner: art2.banner,
             logo: art2.logo,
             palette: art2.palette,
+            art_loaded: true,
         },
         GameEntry {
             appid: 105600,
             title: "Terraria".into(),
-            developer: "Re-Logic".into(),
-            release_year: 2011,
+            developer: Some("Re-Logic".into()),
+            release_year: Some(2011),
             is_native_linux: true,
             install_state: InstallState::UpdateRequired { update_mb: 310 },
             storage_gb: 0.7,
@@ -1285,11 +1421,14 @@ fn build_fallback_library() -> Vec<GameEntry> {
                     title: "Calamity Texture Pack".into(),
                     author: "CalamityTeam".into(),
                     category: "Resource Pack".into(),
-                    rating: "4.9".into(),
+                    rating: "184,200 subs".into(),
                     summary: "High-contrast pixel art resprites for vanilla bosses, weapons, and biomes.".into(),
-                    guide_notes: "Enable inside Terraria's Workshop Resource Packs menu or toggle directly here. Includes 14 boss resprites and custom biome lighting.".into(),
                     workshop_url: "https://steamcommunity.com/sharedfiles/filedetails/?id=2440766780".into(),
                     size_mb: 46,
+                    subscribers: 184200,
+                    favorited: 12400,
+                    views: 642000,
+                    updated_label: "2 months ago".into(),
                     installed: true,
                     enabled: true,
                 },
@@ -1298,6 +1437,7 @@ fn build_fallback_library() -> Vec<GameEntry> {
             banner: art3.banner,
             logo: art3.logo,
             palette: art3.palette,
+            art_loaded: true,
         },
     ]
 }

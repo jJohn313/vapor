@@ -17,9 +17,12 @@ fn setup_background_api(s: &mut AppState, waker: Waker) {
 fn on_poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     let changed = s.tick(t);
 
-    if changed && (!s.download_queue.is_empty() || s.active_session.is_some()) {
-        tx.wake_after(Duration::from_millis(32));
-    }
+    let interval_ms = if !s.download_queue.is_empty() || s.active_session.is_some() {
+        32
+    } else {
+        55
+    };
+    tx.wake_after(Duration::from_millis(interval_ms));
     changed
 }
 
@@ -100,6 +103,72 @@ fn main() {
                     1.2,
                 );
             }
+        }),
+        ("tier2-overview", |s| {
+            let idx = s
+                .games
+                .iter()
+                .position(|g| g.appid == 814380)
+                .unwrap_or(0);
+            s.open_tier2(idx);
+            s.detail_tab = DetailTab::Overview;
+            s.aurora_colors = s.games[idx].palette.aurora_rgb;
+            let gp = s.games[idx].palette;
+            art::update_aurora_surface(
+                &s.aurora_colors,
+                [gp.bg_deep.r * 255.0, gp.bg_deep.g * 255.0, gp.bg_deep.b * 255.0],
+                1.4,
+            );
+        }),
+        ("tier2-workshop", |s| {
+            let idx = s
+                .games
+                .iter()
+                .position(|g| g.appid == 221100)
+                .or_else(|| s.games.iter().position(|g| g.workshop_supported && !g.mods.is_empty()))
+                .unwrap_or(0);
+            s.open_tier2(idx);
+            s.detail_tab = DetailTab::Workshop;
+            // Synchronously hydrate Workshop item titles for snapshot verification
+            let appid = s.games[idx].appid;
+            let ids: Vec<u64> = s.games[idx].mods.iter().map(|m| m.id).collect();
+            if !ids.is_empty() {
+                let items = steam::fetch_workshop_item_details(appid, &ids);
+                for wm in &items {
+                    if let Some(m) = s.games[idx].mods.iter_mut().find(|m| m.id == wm.id) {
+                        if !wm.title.is_empty() {
+                            m.title = wm.title.clone();
+                        }
+                        if !wm.category.is_empty() {
+                            m.category = wm.category.clone();
+                        }
+                        if !wm.description.is_empty() {
+                            m.summary = wm.description.clone();
+                        }
+                        if wm.file_size_bytes > 0 {
+                            m.size_mb = ((wm.file_size_bytes / (1024 * 1024)) as u32).max(1);
+                        }
+                        m.subscribers = wm.subscriptions;
+                        m.favorited = wm.favorited;
+                        m.views = wm.views;
+                        m.updated_label = steam::format_relative_timestamp(wm.time_updated);
+                        if wm.subscriptions > 0 {
+                            m.rating = format!("{} subs", model::format_players(wm.subscriptions));
+                        }
+                    }
+                }
+                s.games[idx]
+                    .mods
+                    .sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+                s.selected_mod_id = s.games[idx].mods.first().map(|m| m.id);
+            }
+            s.aurora_colors = s.games[idx].palette.aurora_rgb;
+            let gp = s.games[idx].palette;
+            art::update_aurora_surface(
+                &s.aurora_colors,
+                [gp.bg_deep.r * 255.0, gp.bg_deep.g * 255.0, gp.bg_deep.b * 255.0],
+                2.1,
+            );
         }),
         ("tier2-local-mods", |s| {
             s.open_tier2(0); // Sekiro: non-Workshop -> Universal Local / Nexus Mod Folder

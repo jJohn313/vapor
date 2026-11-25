@@ -14,8 +14,7 @@ pub fn view(s: &AppState) -> El {
     let mut outer = col()
         .key("tier1-root")
         .w_full()
-        .h_full()
-        .fill(gp.bg_deep.alpha(0.55));
+        .h_full();
 
     if let Some(strip) = top_strip(s) {
         outer = outer.child(el().w_full().px(18.0).pt(14.0).pb(4.0).child(strip));
@@ -270,7 +269,7 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
         .px(16.0)
         .py(16.0)
         .gap(10.0)
-        .fill(gp.bg_deep.alpha(0.62))
+        .fill(gp.bg_deep.alpha(0.28))
         .backdrop_blur(14.0)
         .child(header)
         .child(search_bar)
@@ -445,24 +444,32 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                 .pin(Some(28.0), None, Some(28.0), Some(14.0))
                 .gap(14.0)
                 .child(
-                    title_block.child(
-                        row()
-                            .gap(10.0)
-                            .center_y()
-                            .child(
-                                text(format!("{}  ·  {}", game.developer, game.release_year))
-                                    .font(typo::ROW_TITLE_ACTIVE)
-                                    .color(palette::TEXT_SECONDARY),
-                            )
-                            .child(text("·").font(typo::ROW_TITLE).color(palette::TEXT_MUTED))
+                    title_block.child({
+                        let mut meta_row = row().gap(10.0).center_y();
+                        let dev_yr = match (&game.developer, game.release_year) {
+                            (Some(d), Some(y)) => Some(format!("{d}  ·  {y}")),
+                            (Some(d), None) => Some(d.clone()),
+                            (None, Some(y)) => Some(y.to_string()),
+                            (None, None) => None,
+                        };
+                        if let Some(dy) = dev_yr {
+                            meta_row = meta_row
+                                .child(
+                                    text(dy)
+                                        .font(typo::ROW_TITLE_ACTIVE)
+                                        .color(palette::TEXT_SECONDARY),
+                                )
+                                .child(text("·").font(typo::ROW_TITLE).color(palette::TEXT_MUTED));
+                        }
+                        meta_row
                             .child(text(engine_tag).font(typo::MONO_SM).color(gp.primary))
                             .child(text("·").font(typo::ROW_TITLE).color(palette::TEXT_MUTED))
                             .child(
                                 text(game.runtime.clone())
                                     .font(typo::MONO_SM)
                                     .color(gp.secondary),
-                            ),
-                    ),
+                            )
+                    }),
                 )
                 .child(
                     row()
@@ -634,7 +641,11 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
             format!("Update ({:.1} GB)", update_mb as f32 / 1024.0)
         }
         (InstallState::Uninstalled { install_mb }, None) => {
-            format!("Uninstalled ({:.0} GB)", install_mb as f32 / 1024.0)
+            if install_mb > 0 {
+                format!("Uninstalled ({:.0} GB)", install_mb as f32 / 1024.0)
+            } else {
+                "Uninstalled".to_string()
+            }
         }
     };
     let status_col = match (game.install_state, queue_pos) {
@@ -719,8 +730,8 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
         .px(28.0)
         .py(20.0)
         .gap(28.0)
-        .fill(gp.bg_deep.alpha(0.45))
-        .backdrop_blur(18.0)
+        .fill(gp.bg_deep.alpha(0.32))
+        .backdrop_blur(16.0)
         .child(narrative_col)
         .child(el().w(1.0).h_full().fill(palette::HAIRLINE_SOFT))
         .child(telemetry_col);
