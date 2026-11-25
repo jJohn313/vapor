@@ -27,7 +27,7 @@ pub fn top_strip(s: &AppState) -> Option<El> {
             ("UPDATING", gp.primary, gp.accent_soft)
         };
 
-        let pct_label = if job.total_mb > 0.0 {
+        let pct_label = if job.total_mb > 0.0 || job.pct_override.is_some() {
             format!("{:>4.1}%", pct * 100.0)
         } else {
             "…".to_string()
@@ -38,22 +38,41 @@ pub fn top_strip(s: &AppState) -> Option<El> {
                 job.downloaded_mb.min(job.total_mb),
                 job.total_mb
             )
-        } else if job.total_mb <= 0.0 {
-            "Contacting Steam manifest…".to_string()
-        } else if job.speed_mb_s <= 0.05 {
+        } else if job.speed_mb_s > 0.05 {
+            let eta_s = job.eta_seconds();
+            if eta_s > 0 {
+                format!(
+                    "{:.0} / {:.0} MB  ·  {:.1} MB/s  ·  {}",
+                    job.downloaded_mb.min(job.total_mb),
+                    job.total_mb,
+                    job.speed_mb_s,
+                    format_eta(eta_s)
+                )
+            } else {
+                format!(
+                    "{:.0} / {:.0} MB  ·  {:.1} MB/s",
+                    job.downloaded_mb.min(job.total_mb),
+                    job.total_mb,
+                    job.speed_mb_s
+                )
+            }
+        } else if job.disc_mb_s > 0.1 {
             format!(
-                "{:.0} / {:.0} MB  ·  Allocating…",
-                job.downloaded_mb.min(job.total_mb),
-                job.total_mb
-            )
-        } else {
-            format!(
-                "{:.0} / {:.0} MB  ·  {:.1} MB/s  ·  {}",
+                "{:.0} / {:.0} MB  ·  {} ({:.1} MB/s disk)",
                 job.downloaded_mb.min(job.total_mb),
                 job.total_mb,
-                job.speed_mb_s,
-                format_eta(job.eta_seconds())
+                job.phase,
+                job.disc_mb_s
             )
+        } else if job.total_mb > 0.0 {
+            format!(
+                "{:.0} / {:.0} MB  ·  {}",
+                job.downloaded_mb.min(job.total_mb),
+                job.total_mb,
+                job.phase
+            )
+        } else {
+            job.phase.clone()
         };
 
         let track_w = 220.0;

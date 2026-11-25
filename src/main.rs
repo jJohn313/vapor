@@ -97,11 +97,16 @@ fn main() {
                     downloaded_mb: 822.0,
                     total_mb: 1777.0,
                     speed_mb_s: 82.0,
+                    disc_mb_s: 0.0,
+                    pct_override: None,
+                    eta_override_secs: None,
+                    phase: "Downloading".into(),
                     is_install: matches!(g.install_state, model::InstallState::Uninstalled { .. }),
                     dispatched: true,
                     prev_bytes: 0,
                     prev_poll_t: 0.0,
                     saw_active_bytes: true,
+                    probe_in_flight: false,
                 });
             }
             if let Some(&first) = upd_indices.first() {
@@ -276,6 +281,20 @@ mod tests {
         assert_eq!(model::RarityTier::from_pct(19.7), model::RarityTier::EpicUnder25);
         assert_eq!(model::RarityTier::from_pct(28.4), model::RarityTier::RareUnder50);
         assert_eq!(model::RarityTier::from_pct(61.2), model::RarityTier::Common);
+    }
+
+    #[test]
+    fn cdp_download_overview_json_parses_live_metrics() {
+        let raw_cdp = r#"{"id":1,"result":{"result":{"type":"string","value":"{\"appid\":2290180,\"state\":\"Downloading\",\"net\":52428800,\"disc\":83886080,\"pct\":42.5,\"eta\":18,\"b_in\":67108864,\"b_tot\":158078496}"}}}"#;
+        let parsed = steam::parse_cdp_download_overview(2290180, raw_cdp).expect("parsed");
+        assert!(parsed.cdp_active_for_app);
+        assert_eq!(parsed.phase, "Downloading");
+        assert_eq!(parsed.net_bytes_per_sec, 52_428_800);
+        assert_eq!(parsed.disc_bytes_per_sec, 83_886_080);
+        assert_eq!(parsed.bytes_in_progress, 67_108_864);
+        assert_eq!(parsed.bytes_total, 158_078_496);
+        assert_eq!(parsed.percent_complete, Some(42.5));
+        assert_eq!(parsed.eta_secs, Some(18));
     }
 
     #[test]

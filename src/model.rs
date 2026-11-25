@@ -3,19 +3,19 @@ use crate::art::{
     make_placeholder_art, update_aurora_surface,
 };
 use crate::steam::{
-    CachedStoreMeta, CloudStateRaw, CloudSyncReport, LaunchContext, LocalModEntry, SteamAccount,
-    UserGameOverride, delete_local_mod_on_disk, discover_proton_runtimes, dispatch_real_download,
-    dispatch_real_game_launch, dispatch_real_uninstall, fetch_live_steam_telemetry,
-    format_relative_timestamp, home_dir, inspect_install_binary_and_ac,
-    inspect_steam_cloud_and_saves, install_workshop_mod_real, is_game_or_launcher_alive,
-    launch_official_steam_login, load_awacy_anticheat_map, load_cached_workshop_details,
-    load_local_achievements, load_local_app_configs, load_owned_games_catalog, load_steam_accounts,
-    load_user_overrides, open_path_or_url, pause_or_stop_download_on_steam,
-    poll_manifest_download_progress, query_gpu_vram_mb, read_config_key, save_config_keys,
-    save_user_overrides, scan_installed_manifests, scan_local_mods, shutdown_steam_reclaim_vram,
-    stop_active_session_and_reclaim, sync_awacy_if_stale, toggle_local_mod_on_disk,
-    toggle_workshop_mod_on_disk, uninstall_workshop_mod_on_disk, write_steam_compat_tool,
-    write_steam_launch_options,
+    CachedStoreMeta, CloudStateRaw, CloudSyncReport, LaunchContext, LiveDownloadTelemetry,
+    LocalModEntry, SteamAccount, UserGameOverride, delete_local_mod_on_disk,
+    discover_proton_runtimes, dispatch_real_download, dispatch_real_game_launch,
+    dispatch_real_uninstall, fetch_live_steam_telemetry, format_relative_timestamp, home_dir,
+    inspect_install_binary_and_ac, inspect_steam_cloud_and_saves, install_workshop_mod_real,
+    is_game_or_launcher_alive, launch_official_steam_login, load_awacy_anticheat_map,
+    load_cached_workshop_details, load_local_achievements, load_local_app_configs,
+    load_owned_games_catalog, load_steam_accounts, load_user_overrides, open_path_or_url,
+    pause_or_stop_download_on_steam, poll_live_download_telemetry, query_gpu_vram_mb,
+    read_config_key, save_config_keys, save_user_overrides, scan_installed_manifests,
+    scan_local_mods, shutdown_steam_reclaim_vram, stop_active_session_and_reclaim,
+    sync_awacy_if_stale, toggle_local_mod_on_disk, toggle_workshop_mod_on_disk,
+    uninstall_workshop_mod_on_disk, write_steam_compat_tool, write_steam_launch_options,
 };
 use crate::theme::GamePalette;
 use rune::{Pixels, TextEdit, Waker};
@@ -210,15 +210,23 @@ pub struct DownloadJob {
     pub downloaded_mb: f32,
     pub total_mb: f32,
     pub speed_mb_s: f32,
+    pub disc_mb_s: f32,
+    pub pct_override: Option<f32>,
+    pub eta_override_secs: Option<u32>,
+    pub phase: String,
     pub is_install: bool,
     pub dispatched: bool,
     pub prev_bytes: u64,
     pub prev_poll_t: f64,
     pub saw_active_bytes: bool,
+    pub probe_in_flight: bool,
 }
 
 impl DownloadJob {
     pub fn progress(&self) -> f32 {
+        if let Some(p) = self.pct_override {
+            return (p / 100.0).clamp(0.0, 1.0);
+        }
         if self.total_mb <= 0.0 {
             return 0.0;
         }
@@ -226,6 +234,9 @@ impl DownloadJob {
     }
 
     pub fn eta_seconds(&self) -> u32 {
+        if let Some(eta) = self.eta_override_secs {
+            return eta;
+        }
         let rem = (self.total_mb - self.downloaded_mb).max(0.0);
         if self.speed_mb_s <= 0.1 {
             0
@@ -313,6 +324,8 @@ pub struct AppState {
     pub api_rx: Receiver<TelemetryUpdate>,
     pub session_tx: Sender<SessionProbeResult>,
     pub session_rx: Receiver<SessionProbeResult>,
+    pub dl_tx: Sender<LiveDownloadTelemetry>,
+    pub dl_rx: Receiver<LiveDownloadTelemetry>,
     pub login_done_tx: Sender<()>,
     pub login_done_rx: Receiver<()>,
     pub fetched_appids: HashSet<u32>,
@@ -371,6 +384,7 @@ impl AppState {
 
         let (api_tx, api_rx) = channel();
         let (session_tx, session_rx) = channel();
+        let (dl_tx, dl_rx) = channel();
         let (login_done_tx, login_done_rx) = channel();
 
         let mut s = Self {
@@ -414,6 +428,8 @@ impl AppState {
             api_rx,
             session_tx,
             session_rx,
+            dl_tx,
+            dl_rx,
             login_done_tx,
             login_done_rx,
             fetched_appids: HashSet::new(),
@@ -556,11 +572,16 @@ impl AppState {
             downloaded_mb: 0.0,
             total_mb,
             speed_mb_s: 0.0,
+            disc_mb_s: 0.0,
+            pct_override: None,
+            eta_override_secs: None,
+            phase: "Starting Steam…".into(),
             is_install,
             dispatched: is_front && !self.downloads_paused,
             prev_bytes: 0,
             prev_poll_t: self.last_poll_t,
             saw_active_bytes: false,
+            probe_in_flight: false,
         });
         if is_front && !self.downloads_paused && !cfg!(test) {
             dispatch_real_download(appid, is_install);
@@ -1269,6 +1290,76 @@ impl AppState {
             }
         }
 
+        // 1d. Drain non-blocking live Steam download telemetry (CDP DownloadOverview + .acf)
+        while let Ok(dl) = self.dl_rx.try_recv() {
+            let mut completed = false;
+            if let Some(front) = self.download_queue.front_mut() {
+                if front.appid == dl.appid {
+                    front.probe_in_flight = false;
+                    front.phase = dl.phase.clone();
+
+                    if dl.cdp_active_for_app {
+                        front.saw_active_bytes = true;
+                        if dl.bytes_total > 0 {
+                            front.total_mb = (dl.bytes_total as f64 / 1_048_576.0) as f32;
+                            front.downloaded_mb = (dl.bytes_in_progress as f64 / 1_048_576.0) as f32;
+                        } else if dl.manifest.bytes_to_download > 0 {
+                            front.total_mb = (dl.manifest.bytes_to_download as f64 / 1_048_576.0) as f32;
+                            if let Some(pct) = dl.percent_complete {
+                                front.downloaded_mb = front.total_mb * (pct / 100.0);
+                            }
+                        }
+                        front.pct_override = dl.percent_complete;
+                        front.eta_override_secs = dl.eta_secs;
+                        front.speed_mb_s = (dl.net_bytes_per_sec as f64 / 1_048_576.0) as f32;
+                        front.disc_mb_s = (dl.disc_bytes_per_sec as f64 / 1_048_576.0) as f32;
+                        front.prev_bytes = dl.bytes_in_progress.max(dl.manifest.bytes_downloaded);
+                    } else if dl.manifest.bytes_to_download > 0 {
+                        front.total_mb = (dl.manifest.bytes_to_download as f64 / 1_048_576.0) as f32;
+                        front.downloaded_mb = (dl.manifest.bytes_downloaded as f64 / 1_048_576.0) as f32;
+                        if dl.manifest.bytes_downloaded > 0 {
+                            front.saw_active_bytes = true;
+                            if dl.manifest.bytes_downloaded > front.prev_bytes {
+                                let delta_mb = (dl.manifest.bytes_downloaded - front.prev_bytes) as f64
+                                    / 1_048_576.0;
+                                front.speed_mb_s = (delta_mb as f32).max(0.2);
+                            }
+                            front.prev_bytes = dl.manifest.bytes_downloaded;
+                        }
+                    }
+
+                    if !dl.cdp_active_for_app
+                        && dl.manifest.installed_on_disk
+                        && dl.manifest.state_flags == 4
+                        && (front.saw_active_bytes || !front.is_install)
+                        && dl.manifest.bytes_to_download <= dl.manifest.bytes_downloaded
+                    {
+                        completed = true;
+                    }
+                    changed = true;
+                }
+            }
+            if completed {
+                let done = self.download_queue.pop_front().unwrap();
+                if let Some(g) = self.games.iter_mut().find(|g| g.appid == done.appid) {
+                    if done.is_install && done.total_mb > 0.0 {
+                        g.storage_gb = (done.total_mb / 1024.0).max(0.1);
+                    }
+                    g.install_state = InstallState::Playable;
+                }
+                if let Some(next) = self.download_queue.front_mut() {
+                    if !next.dispatched {
+                        next.dispatched = true;
+                        dispatch_real_download(next.appid, next.is_install);
+                    }
+                } else if self.active_session.is_none() {
+                    std::thread::spawn(shutdown_steam_reclaim_vram);
+                }
+                self.status_toast = Some((format!("{} ready to play", done.title), t + 3.5));
+                changed = true;
+            }
+        }
+
         // 2. Smooth 3-color Matugen Aurora interpolation + gentle continuous wave drift (~18 fps)
         let mut colors_moving = false;
         for z in 0..3 {
@@ -1340,58 +1431,25 @@ impl AppState {
         }
 
         if !self.downloads_paused && !cfg!(test) {
-            let mut completed = false;
             if let Some(front) = self.download_queue.front_mut() {
                 if !front.dispatched {
                     front.dispatched = true;
                     dispatch_real_download(front.appid, front.is_install);
                 }
-                if (t - front.prev_poll_t) >= 1.0 {
-                    let elapsed = (t - front.prev_poll_t).max(0.5);
-                    let mp = poll_manifest_download_progress(front.appid);
-                    if mp.bytes_to_download > 0 {
-                        front.total_mb = (mp.bytes_to_download as f64 / 1_048_576.0) as f32;
-                        front.downloaded_mb = (mp.bytes_downloaded as f64 / 1_048_576.0) as f32;
-                        if mp.bytes_downloaded > 0 {
-                            front.saw_active_bytes = true;
-                        }
-                        if mp.bytes_downloaded >= front.prev_bytes && front.prev_bytes > 0 {
-                            let delta_mb =
-                                (mp.bytes_downloaded - front.prev_bytes) as f64 / 1_048_576.0;
-                            front.speed_mb_s = (delta_mb / elapsed) as f32;
-                        }
-                        front.prev_bytes = mp.bytes_downloaded;
-                    }
+                if !front.probe_in_flight && (t - front.prev_poll_t) >= 1.0 {
                     front.prev_poll_t = t;
-                    // StateFlags == 4 (Fully Installed) with all bytes fetched completes the job
-                    if mp.installed_on_disk
-                        && mp.state_flags == 4
-                        && (front.saw_active_bytes || !front.is_install)
-                        && mp.bytes_to_download <= mp.bytes_downloaded
-                    {
-                        completed = true;
-                    }
-                    changed = true;
+                    front.probe_in_flight = true;
+                    let appid = front.appid;
+                    let tx = self.dl_tx.clone();
+                    let waker = self.waker.clone();
+                    std::thread::spawn(move || {
+                        let res = poll_live_download_telemetry(appid);
+                        let _ = tx.send(res);
+                        if let Some(w) = waker {
+                            w();
+                        }
+                    });
                 }
-            }
-            if completed {
-                let done = self.download_queue.pop_front().unwrap();
-                if let Some(g) = self.games.iter_mut().find(|g| g.appid == done.appid) {
-                    if done.is_install && done.total_mb > 0.0 {
-                        g.storage_gb = (done.total_mb / 1024.0).max(0.1);
-                    }
-                    g.install_state = InstallState::Playable;
-                }
-                if let Some(next) = self.download_queue.front_mut() {
-                    if !next.dispatched {
-                        next.dispatched = true;
-                        dispatch_real_download(next.appid, next.is_install);
-                    }
-                } else if self.active_session.is_none() {
-                    std::thread::spawn(shutdown_steam_reclaim_vram);
-                }
-                self.status_toast = Some((format!("{} ready to play", done.title), t + 3.5));
-                changed = true;
             }
         }
 

@@ -114,6 +114,20 @@ pub struct ManifestProgress {
     pub installed_on_disk: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct LiveDownloadTelemetry {
+    pub appid: u32,
+    pub manifest: ManifestProgress,
+    pub cdp_active_for_app: bool,
+    pub bytes_in_progress: u64,
+    pub bytes_total: u64,
+    pub net_bytes_per_sec: u64,
+    pub disc_bytes_per_sec: u64,
+    pub percent_complete: Option<f32>,
+    pub eta_secs: Option<u32>,
+    pub phase: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct OwnedGameStub {
     pub appid: u32,
@@ -2411,6 +2425,124 @@ pub fn dispatch_real_download_sync(appid: u32, is_install: bool) {
             }
         }
     }
+}
+
+/// Poll live in-memory Steam download telemetry via CDP (`SteamClient.Downloads.RegisterForDownloadOverview`)
+/// combined with on-disk `appmanifest_<appid>.acf`. Steam does not continuously flush `BytesDownloaded`
+/// to `.acf` mid-download, so CDP provides real-time progress %, MB/s, ETA, and phase (`Downloading`,
+/// `Staging`, `Committing`, etc.).
+pub fn poll_live_download_telemetry(appid: u32) -> LiveDownloadTelemetry {
+    let manifest = poll_manifest_download_progress(appid);
+    let mut out = LiveDownloadTelemetry {
+        appid,
+        manifest: manifest.clone(),
+        ..Default::default()
+    };
+
+    let js = r#"(async () => {
+        try {
+            if (typeof SteamClient === 'undefined' || !SteamClient.Downloads) return '';
+            const ov = await new Promise(res => {
+                let done = false;
+                const u = SteamClient.Downloads.RegisterForDownloadOverview(d => {
+                    if (!done) { done = true; try { u.unregister(); } catch(e) {} res(d); }
+                });
+                setTimeout(() => { if (!done) { done = true; try { u.unregister(); } catch(e) {} res(null); } }, 800);
+            });
+            if (!ov) return '';
+            let dl_b = 0, dl_tot = 0, stg_b = 0, stg_tot = 0;
+            if (Array.isArray(ov.progress)) {
+                for (const p of ov.progress) {
+                    if (p && p.bytes_total > 0) {
+                        if (dl_tot === 0) { dl_b = p.bytes_in_progress || 0; dl_tot = p.bytes_total || 0; }
+                        else if (stg_tot === 0) { stg_b = p.bytes_in_progress || 0; stg_tot = p.bytes_total || 0; }
+                    }
+                }
+            }
+            return JSON.stringify({
+                appid: ov.update_appid || 0,
+                state: ov.update_state || '',
+                net: ov.update_network_bytes_per_second || 0,
+                disc: ov.update_disc_bytes_per_second || 0,
+                pct: ov.overall_percent_complete || 0,
+                eta: ov.overall_estimated_time_remaining_sec || -1,
+                b_in: dl_b || stg_b,
+                b_tot: dl_tot || stg_tot
+            });
+        } catch(e) { return ''; }
+    })()"#;
+
+    if let Some(raw_cdp) = cdp_eval_shared(js) {
+        if let Some(parsed) = parse_cdp_download_overview(appid, &raw_cdp) {
+            out.cdp_active_for_app = parsed.cdp_active_for_app;
+            out.phase = parsed.phase;
+            out.net_bytes_per_sec = parsed.net_bytes_per_sec;
+            out.disc_bytes_per_sec = parsed.disc_bytes_per_sec;
+            out.bytes_in_progress = parsed.bytes_in_progress;
+            out.bytes_total = parsed.bytes_total;
+            out.percent_complete = parsed.percent_complete;
+            out.eta_secs = parsed.eta_secs;
+        }
+    }
+
+    if out.phase.is_empty() {
+        let steam_up = curl_get("http://127.0.0.1:8080/json")
+            .map(|j| j.contains("SharedJSContext"))
+            .unwrap_or(false);
+        out.phase = if !steam_up {
+            "Starting Steam…".to_string()
+        } else if (manifest.state_flags & 1024) != 0 {
+            "Updating…".to_string()
+        } else if (manifest.state_flags & 256) != 0 || (manifest.state_flags & 512) != 0 {
+            "Staging…".to_string()
+        } else if manifest.installed_on_disk && manifest.state_flags == 4 {
+            "Finishing…".to_string()
+        } else {
+            "Queued with Steam…".to_string()
+        };
+    }
+
+    out
+}
+
+pub fn parse_cdp_download_overview(appid: u32, raw_cdp: &str) -> Option<LiveDownloadTelemetry> {
+    let val_str = extract_json_str(raw_cdp, "\"value\":\"")?;
+    let active_appid = extract_json_u32(&val_str, "\"appid\":").unwrap_or(0);
+    let state = extract_json_str(&val_str, "\"state\":\"").unwrap_or_default();
+    if active_appid != appid || state.is_empty() || state == "None" {
+        return None;
+    }
+    let mut out = LiveDownloadTelemetry {
+        appid,
+        cdp_active_for_app: true,
+        phase: state,
+        net_bytes_per_sec: extract_json_u64(&val_str, "\"net\":").unwrap_or(0),
+        disc_bytes_per_sec: extract_json_u64(&val_str, "\"disc\":").unwrap_or(0),
+        bytes_in_progress: extract_json_u64(&val_str, "\"b_in\":").unwrap_or(0),
+        bytes_total: extract_json_u64(&val_str, "\"b_tot\":").unwrap_or(0),
+        ..Default::default()
+    };
+    if let Some(pct) = extract_json_f32(&val_str, "\"pct\":") {
+        if pct >= 0.0 {
+            out.percent_complete = Some(pct.clamp(0.0, 100.0));
+        }
+    }
+    if let Some(eta) = extract_json_u32(&val_str, "\"eta\":") {
+        if eta > 0 && eta < 86_400 * 7 {
+            out.eta_secs = Some(eta);
+        }
+    }
+    Some(out)
+}
+
+fn extract_json_f32(json: &str, needle: &str) -> Option<f32> {
+    let rest = &json[json.find(needle)? + needle.len()..];
+    let tok: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .collect();
+    tok.parse().ok()
 }
 
 /// Poll real Steam download/update progress directly from `appmanifest_<appid>.acf`.
