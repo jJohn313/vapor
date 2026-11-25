@@ -272,13 +272,13 @@ pub struct InstallDriveOption {
 pub fn discover_library_folders() -> Vec<PathBuf> {
     discover_indexed_library_folders()
         .into_iter()
-        .map(|(_, p)| p)
+        .map(|(_, p, _)| p)
         .collect()
 }
 
-fn discover_indexed_library_folders() -> Vec<(i32, PathBuf)> {
+fn discover_indexed_library_folders() -> Vec<(i32, PathBuf, String)> {
     let root = steam_root();
-    let mut entries: Vec<(i32, PathBuf)> = Vec::new();
+    let mut entries: Vec<(i32, PathBuf, String)> = Vec::new();
     let vdf = root.join("steamapps/libraryfolders.vdf");
     if let Ok(raw) = fs::read_to_string(&vdf) {
         let mut cur_idx: Option<i32> = None;
@@ -291,14 +291,20 @@ fn discover_indexed_library_folders() -> Vec<(i32, PathBuf)> {
                 }
             } else if tokens.len() >= 2 && tokens[0] == "path" {
                 let p = PathBuf::from(tokens[1].replace("\\\\", "/"));
-                if p.is_dir() && !entries.iter().any(|(_, e)| e == &p) {
-                    entries.push((cur_idx.unwrap_or(entries.len() as i32), p));
+                if p.is_dir() && !entries.iter().any(|(_, e, _)| e == &p) {
+                    entries.push((cur_idx.unwrap_or(entries.len() as i32), p, String::new()));
+                }
+            } else if tokens.len() >= 2 && tokens[0] == "label" && !tokens[1].is_empty() {
+                if let Some(last) = entries.last_mut() {
+                    if last.2.is_empty() {
+                        last.2 = tokens[1].clone();
+                    }
                 }
             }
         }
     }
-    if root.is_dir() && !entries.iter().any(|(_, e)| e == &root) {
-        entries.insert(0, (0, root));
+    if root.is_dir() && !entries.iter().any(|(_, e, _)| e == &root) {
+        entries.insert(0, (0, root, String::new()));
     }
     entries
 }
@@ -374,11 +380,16 @@ pub fn discover_install_drives() -> Vec<InstallDriveOption> {
     let mut out = Vec::new();
     let mut covered_mounts: HashSet<PathBuf> = HashSet::new();
 
-    for (idx, lib_path) in discover_indexed_library_folders() {
+    for (idx, lib_path, vdf_label) in discover_indexed_library_folders() {
         let (mp, fs_type, total_gb, free_gb) = match_mount(&lib_path);
         covered_mounts.insert(mp.clone());
+        let label = if !vdf_label.is_empty() {
+            vdf_label
+        } else {
+            friendly_label(&mp, &lib_path)
+        };
         out.push(InstallDriveOption {
-            label: friendly_label(&mp, &lib_path),
+            label,
             library_path: lib_path,
             fs_type,
             free_gb,
@@ -2262,12 +2273,47 @@ fn find_primary_executable(install_path: &Path, prefer_elf: bool) -> Option<(Pat
     }
 }
 
+/// Convert a Linux path into a Wine/Proton `Z:\...` path for `gbe_fork`'s `GseSavePath`.
+pub fn format_goldberg_save_root(userdata_root: &Path, is_native_linux: bool) -> String {
+    let raw = userdata_root.to_string_lossy();
+    if is_native_linux {
+        raw.into_owned()
+    } else {
+        format!("Z:{}", raw.replace('/', "\\"))
+    }
+}
+
+/// Keep `gbe_fork`'s `settings/configs.user.ini` synced with the active Steam account identity
+/// so achievements/saves under `userdata/<account_id32>` match official Steam 1:1.
+fn sync_goldberg_user_config(shim_dir: &Path, persona_name: &str, steamid64: u64) {
+    if steamid64 == 0 {
+        return;
+    }
+    let settings_dir = shim_dir.join("settings");
+    let _ = fs::create_dir_all(&settings_dir);
+    let ini = format!(
+        "[user::general]\naccount_name={}\naccount_steamid={}\nlanguage=english\nip_country=US\n",
+        if persona_name.is_empty() {
+            "Player"
+        } else {
+            persona_name
+        },
+        steamid64
+    );
+    let _ = fs::write(settings_dir.join("configs.user.ini"), ini);
+}
+
 fn launch_via_native_shim(ctx: &LaunchContext) -> Result<u32, String> {
     let shim_dir = find_shim_dir().ok_or_else(|| "Goldberg shim directory not found".to_string())?;
     let (exe_path, is_elf) = find_primary_executable(&ctx.install_path, ctx.is_native_linux)
         .ok_or_else(|| "Primary game executable not found".to_string())?;
     let cwd = exe_path.parent().unwrap_or(&ctx.install_path);
 
+    sync_goldberg_user_config(&shim_dir, &ctx.persona_name, ctx.steamid64);
+
+    // Direct Goldberg Save Root (zero symlinks, zero split-brain saves):
+    // Point `gbe_fork` (`GseSavePath`) straight at `~/.local/share/Steam/userdata/<account_id32>`
+    // so both 0 MB Shim and Official Steam read/write `<userdata>/<uid>/<appid>/remote/` identically.
     let mut env_vars: Vec<(String, String)> = vec![
         ("SteamAppId".into(), ctx.appid.to_string()),
         ("SteamGameId".into(), ctx.appid.to_string()),
@@ -2275,6 +2321,14 @@ fn launch_via_native_shim(ctx: &LaunchContext) -> Result<u32, String> {
         ("SteamAccountId".into(), ctx.account_id32.to_string()),
         ("SteamID".into(), ctx.steamid64.to_string()),
     ];
+    if ctx.account_id32 > 0 {
+        let userdata_root = steam_root()
+            .join("userdata")
+            .join(ctx.account_id32.to_string());
+        let _ = fs::create_dir_all(&userdata_root);
+        let gse_save = format_goldberg_save_root(&userdata_root, is_elf);
+        env_vars.push(("GseSavePath".into(), gse_save));
+    }
 
     let base_cmd: Vec<String> = if is_elf {
         let ld = format!(
@@ -2526,10 +2580,16 @@ pub fn dispatch_real_download_sync(appid: u32, is_install: bool, target_library:
             })
             .unwrap_or_else(|| "null".into());
 
-        // Dynamically locate Steam's InstallManager in webpackChunksteamui (no hardcoded module ID!),
-        // ensure/register target install library folder if chosen, accept EULAs, and start install.
+        // Silent headless install via `SteamClient.Installs` + `InstallFolder`:
+        // Temporarily suppress Steam's UI disk/compat popup (`BShowDiskSettingsForInstall` -> false)
+        // so Steam NEVER opens its own Install dialog window after our native Rust drive picker!
         let js = format!(
             r#"(async () => {{
+                let manager = null;
+                let origDisk = null;
+                let origDeck = null;
+                let origStart = null;
+                let regHandle = null;
                 try {{
                     const targetPath = {target_js};
                     let chosenIdx = null;
@@ -2546,13 +2606,15 @@ pub fn dispatch_real_download_sync(appid: u32, is_install: bool, target_library:
                         if (found && typeof found.nFolderIndex === 'number') {{
                             chosenIdx = found.nFolderIndex;
                             if (typeof SteamClient.InstallFolder.SetDefaultInstallFolder === 'function') {{
-                                try {{ SteamClient.InstallFolder.SetDefaultInstallFolder(chosenIdx); }} catch(e) {{}}
+                                try {{ await SteamClient.InstallFolder.SetDefaultInstallFolder(chosenIdx); }} catch(e) {{}}
+                                await new Promise(r => setTimeout(r, 150));
                             }}
                         }}
                     }}
+
+                    // Locate Steam's InstallManager controller and suppress its Install popup modal
                     let req;
                     window.webpackChunksteamui.push([[Symbol()], {{}}, (r) => {{ req = r; }}]);
-                    let manager = null;
                     for (const id of Object.keys(req.c || {{}})) {{
                         const exp = req.c[id] && req.c[id].exports;
                         if (!exp || typeof exp !== 'object') continue;
@@ -2566,48 +2628,97 @@ pub fn dispatch_real_download_sync(appid: u32, is_install: bool, target_library:
                         if (manager) break;
                     }}
                     if (manager) {{
-                        manager.InstallApp({appid}, '0');
-                        for (let i = 0; i < 35; i++) {{
-                            await new Promise(r => setTimeout(r, 120));
-                            const im = manager.GetInstallManager && manager.GetInstallManager();
-                            if (im && im.rgApps && im.rgApps.length > 0) break;
+                        if (typeof manager.BShowDiskSettingsForInstall === 'function') {{
+                            origDisk = manager.BShowDiskSettingsForInstall;
+                            manager.BShowDiskSettingsForInstall = () => false;
                         }}
-                        if (chosenIdx !== null) {{
-                            try {{
-                                if (typeof manager.SetInstallFolder === 'function') {{
-                                    manager.SetInstallFolder(chosenIdx);
-                                }} else if (typeof manager.SelectInstallFolder === 'function') {{
-                                    manager.SelectInstallFolder(chosenIdx);
-                                }}
-                            }} catch(e) {{}}
+                        if (typeof manager.BShowDeckCompatForInstall === 'function') {{
+                            origDeck = manager.BShowDeckCompatForInstall;
+                            manager.BShowDeckCompatForInstall = () => false;
                         }}
-                        try {{
-                            const eula = await SteamClient.Apps.LoadEula({appid});
-                            if (Array.isArray(eula)) {{
-                                for (const item of eula) {{
-                                    if (item && item.id) SteamClient.Apps.MarkEulaAccepted({appid}, item.id, item.version || 1);
+                        if (typeof manager.StartRequestedInstall === 'function') {{
+                            origStart = manager.StartRequestedInstall;
+                            manager.StartRequestedInstall = async function() {{
+                                if (chosenIdx !== null && SteamClient.Installs && typeof SteamClient.Installs.SetInstallFolder === 'function') {{
+                                    try {{ await SteamClient.Installs.SetInstallFolder(chosenIdx); }} catch(e) {{}}
                                 }}
+                                return origStart.apply(this, arguments);
+                            }};
+                        }}
+                    }}
+
+                    // Pre-accept any EULAs so the install wizard never pauses on a EULA dialog
+                    try {{
+                        const eula = await SteamClient.Apps.LoadEula({appid});
+                        if (Array.isArray(eula)) {{
+                            for (const item of eula) {{
+                                if (item && item.id) SteamClient.Apps.MarkEulaAccepted({appid}, item.id, item.version || 1);
                             }}
-                        }} catch(e) {{}}
-                        await manager.StartRequestedInstall();
+                        }}
+                    }} catch(e) {{}}
+
+                    // Hook ShowInstallWizard to bind the chosen folder index & continue silently in one shot
+                    let finished = false;
+                    const donePromise = new Promise(resolve => {{
+                        if (SteamClient && SteamClient.Installs && typeof SteamClient.Installs.RegisterForShowInstallWizard === 'function') {{
+                            regHandle = SteamClient.Installs.RegisterForShowInstallWizard(async (wiz) => {{
+                                if (finished) return;
+                                try {{
+                                    if (wiz && wiz.eInstallState === 2) {{
+                                        if (chosenIdx !== null && typeof SteamClient.Installs.SetInstallFolder === 'function') {{
+                                            await SteamClient.Installs.SetInstallFolder(chosenIdx);
+                                        }}
+                                        await SteamClient.Installs.ContinueInstall();
+                                        finished = true;
+                                        resolve('ok-silent');
+                                    }} else if (wiz && wiz.eInstallState === 3) {{
+                                        await SteamClient.Installs.ContinueInstall();
+                                    }} else if (wiz && wiz.eInstallState === 0) {{
+                                        finished = true;
+                                        resolve('ok-auto');
+                                    }}
+                                }} catch(e) {{
+                                    finished = true;
+                                    resolve('err-wiz:' + e);
+                                }}
+                            }});
+                        }}
+                        setTimeout(() => {{
+                            if (!finished) {{
+                                finished = true;
+                                resolve('timeout');
+                            }}
+                        }}, 5000);
+                    }});
+
+                    if (SteamClient && SteamClient.Installs && typeof SteamClient.Installs.OpenInstallWizard === 'function') {{
+                        SteamClient.Installs.OpenInstallWizard([{appid}], '0');
+                    }} else if (manager) {{
+                        manager.InstallApp({appid}, '0');
+                    }}
+
+                    const status = await donePromise;
+                    if (manager && typeof manager.ResetInstallState === 'function') {{
+                        manager.ResetInstallState();
                     }}
                     SteamClient.Downloads.EnableAllDownloads(true);
                     SteamClient.Downloads.ResumeAppUpdate({appid}, '0');
-                    return manager ? 'ok-mgr' : 'no-mgr';
+                    return status;
                 }} catch(e) {{
                     return 'err:' + e;
+                }} finally {{
+                    if (regHandle && typeof regHandle.unregister === 'function') {{
+                        try {{ regHandle.unregister(); }} catch(e) {{}}
+                    }}
+                    if (manager) {{
+                        if (origDisk) manager.BShowDiskSettingsForInstall = origDisk;
+                        if (origDeck) manager.BShowDeckCompatForInstall = origDeck;
+                        if (origStart) manager.StartRequestedInstall = origStart;
+                    }}
                 }}
             }})()"#
         );
-        let res = cdp_eval_shared(&js).unwrap_or_default();
-        if !res.contains("ok-mgr") {
-            let _ = Command::new("/usr/bin/steam")
-                .args(["-silent", &format!("steam://install/{appid}")])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
+        let _ = cdp_eval_shared(&js);
     } else {
         // Retry up to 4 times so cold-start CM logon lag can never swallow the update command
         let js = format!(

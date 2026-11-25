@@ -319,6 +319,19 @@ mod tests {
     }
 
     #[test]
+    fn goldberg_save_root_formats_linux_and_wine_paths() {
+        let p = std::path::Path::new("/home/john/.local/share/Steam/userdata/384899101");
+        assert_eq!(
+            steam::format_goldberg_save_root(p, true),
+            "/home/john/.local/share/Steam/userdata/384899101"
+        );
+        assert_eq!(
+            steam::format_goldberg_save_root(p, false),
+            r"Z:\home\john\.local\share\Steam\userdata\384899101"
+        );
+    }
+
+    #[test]
     #[ignore]
     fn live_cold_start_update_dispatch() {
         let appid = std::env::var("TEST_APPID")
