@@ -5,12 +5,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub struct GameArt {
-    pub banner: Pixels,
-    pub logo: Option<Pixels>,
-    pub palette: GamePalette,
-}
-
 static AURORA_PIXELS: OnceLock<Pixels> = OnceLock::new();
 
 pub fn get_aurora_surface() -> &'static Pixels {
@@ -21,7 +15,7 @@ pub fn get_aurora_surface() -> &'static Pixels {
 /// blending the game's 3 Matugen hues (`primary`, `secondary`, `tertiary`) with organic sine-wave ribbons.
 pub fn update_aurora_surface(colors: &[[f32; 3]; 3], base_deep: [f32; 3], phase: f32) {
     let surf = get_aurora_surface();
-    let (w, h) = (256u32, 160u32);
+    let (w, h) = (128u32, 80u32);
     let mut data = vec![0u8; (w * h * 4) as usize];
 
     let c0 = colors[0];
@@ -80,11 +74,9 @@ pub fn update_aurora_surface(colors: &[[f32; 3]; 3], base_deep: [f32; 3], phase:
     surf.set(w, h, data);
 }
 
-/// Fast zero-disk placeholder art used at startup for uninstalled owned games so loading
-/// 200+ titles stays instant (<150 ms). Real artwork decodes on selection.
-pub fn make_placeholder_art(fallback_colors: [[u8; 3]; 3], seed: u32) -> GameArt {
-    let banner = generate_banner(fallback_colors, seed);
-    let palette = GamePalette::from_matugen_triad(
+/// Zero-bitmap fallback palette used for inactive games in the library list (0 bytes of RGBA RAM).
+pub fn make_fallback_palette(fallback_colors: [[u8; 3]; 3]) -> GamePalette {
+    GamePalette::from_matugen_triad(
         fallback_colors[2],
         fallback_colors[1],
         [
@@ -93,44 +85,25 @@ pub fn make_placeholder_art(fallback_colors: [[u8; 3]; 3], seed: u32) -> GameArt
             fallback_colors[2][2].saturating_add(35),
         ],
         fallback_colors[0],
-    );
-    GameArt {
-        banner,
-        logo: None,
-        palette,
-    }
+    )
 }
 
-/// Load official high-resolution Steam hero artwork and transparent `logo.png`
-/// from local Steam `librarycache` or `~/.cache/steam-rust/art/<appid>/`,
-/// extracting a 3-color Matugen triad palette (`primary`, `secondary`, `tertiary`).
-pub fn load_game_art(appid: u32, fallback_colors: [[u8; 3]; 3], seed: u32) -> GameArt {
+/// Decode official/SteamGridDB hero & logo artwork from disk into a single active `GameArt`
+/// (reusing `banner_slot` in-place so only ONE hero texture exists in RAM/VRAM at a time).
+pub fn load_game_art_into(
+    banner_slot: &Pixels,
+    appid: u32,
+    fallback_colors: [[u8; 3]; 3],
+    seed: u32,
+) -> (Option<Pixels>, GamePalette) {
     let logo = try_load_steam_logo(appid);
 
-    if let Some((banner, extracted_palette)) = try_load_steam_hero(appid, fallback_colors) {
-        return GameArt {
-            banner,
-            logo,
-            palette: extracted_palette,
-        };
+    if let Some(extracted_palette) = try_load_steam_hero_into(banner_slot, appid, fallback_colors) {
+        return (logo, extracted_palette);
     }
 
-    let banner = generate_banner(fallback_colors, seed);
-    let palette = GamePalette::from_matugen_triad(
-        fallback_colors[2],
-        fallback_colors[1],
-        [
-            fallback_colors[2][0].saturating_add(30),
-            fallback_colors[1][1].saturating_add(45),
-            fallback_colors[2][2].saturating_add(35),
-        ],
-        fallback_colors[0],
-    );
-    GameArt {
-        banner,
-        logo,
-        palette,
-    }
+    generate_banner_into(banner_slot, fallback_colors, seed);
+    (logo, make_fallback_palette(fallback_colors))
 }
 
 pub fn find_in_librarycache(appid: u32, filenames: &[&str]) -> Option<PathBuf> {
@@ -167,7 +140,11 @@ pub fn find_in_librarycache(appid: u32, filenames: &[&str]) -> Option<PathBuf> {
     None
 }
 
-fn try_load_steam_hero(appid: u32, fallback_colors: [[u8; 3]; 3]) -> Option<(Pixels, GamePalette)> {
+fn try_load_steam_hero_into(
+    target: &Pixels,
+    appid: u32,
+    fallback_colors: [[u8; 3]; 3],
+) -> Option<GamePalette> {
     let path = find_in_librarycache(
         appid,
         &[
@@ -184,16 +161,15 @@ fn try_load_steam_hero(appid: u32, fallback_colors: [[u8; 3]; 3]) -> Option<(Pix
     let palette = extract_matugen_palette(&img, fallback_colors);
 
     let (w, _h) = img.dimensions();
-    let rgba = if w > 1920 {
-        img.resize(1920, 620, image::imageops::FilterType::Lanczos3)
+    let rgba = if w > 1280 {
+        img.resize(1280, 414, image::imageops::FilterType::Triangle)
             .to_rgba8()
     } else {
         img.to_rgba8()
     };
 
-    let p = Pixels::new();
-    p.set(rgba.width(), rgba.height(), rgba.into_raw());
-    Some((p, palette))
+    target.set(rgba.width(), rgba.height(), rgba.into_raw());
+    Some(palette)
 }
 
 fn try_load_steam_logo(appid: u32) -> Option<Pixels> {
@@ -476,8 +452,8 @@ pub fn generate_achievement_emblem(id: u32, rarity_pct: f32, unlocked: bool) -> 
     p
 }
 
-pub fn generate_banner(palette: [[u8; 3]; 3], seed: u32) -> Pixels {
-    let (w, h) = (960u32, 360u32);
+pub fn generate_banner_into(target: &Pixels, palette: [[u8; 3]; 3], seed: u32) {
+    let (w, h) = (480u32, 180u32);
     let [deep, mid, accent] = palette;
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
 
@@ -527,9 +503,7 @@ pub fn generate_banner(palette: [[u8; 3]; 3], seed: u32) -> Pixels {
         }
     }
 
-    let p = Pixels::new();
-    p.set(w, h, rgba);
-    p
+    target.set(w, h, rgba);
 }
 
 #[inline]

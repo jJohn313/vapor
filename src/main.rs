@@ -18,9 +18,9 @@ fn on_poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     let changed = s.tick(t);
 
     let interval_ms = if !s.download_queue.is_empty() || s.active_session.is_some() {
-        32
+        40
     } else {
-        55
+        85
     };
     tx.wake_after(Duration::from_millis(interval_ms));
     changed
@@ -141,15 +141,10 @@ fn main() {
             }
             for a in &mut s.games[idx].achievements {
                 if let Some(icon) = art::load_cached_achievement_icon(appid, &a.internal_name, a.unlocked) {
-                    a.emblem = icon;
+                    a.emblem = Some(icon);
                 }
             }
-            let refreshed = art::load_game_art(appid, [[22, 13, 15], [88, 30, 34], [244, 143, 86]], 1);
-            s.games[idx].banner = refreshed.banner;
-            if refreshed.logo.is_some() {
-                s.games[idx].logo = refreshed.logo;
-            }
-            s.games[idx].palette = refreshed.palette;
+            s.load_active_art(idx);
             s.aurora_colors = s.games[idx].palette.aurora_rgb;
             let gp = s.games[idx].palette;
             art::update_aurora_surface(

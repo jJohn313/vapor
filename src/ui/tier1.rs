@@ -363,7 +363,7 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
         }
     };
 
-    let title_block = if let Some(logo) = &game.logo {
+    let title_block = if let Some(logo) = &s.active_logo {
         col()
             .gap(8.0)
             .child(el().w(310.0).h(112.0).pixels_fit(logo, SurfaceFit::Fit))
@@ -391,7 +391,7 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
         .child(
             el().w_full()
                 .h_full()
-                .pixels_fit(&game.banner, SurfaceFit::Fill),
+                .pixels_fit(&s.active_banner, SurfaceFit::Fill),
         )
         .child(
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

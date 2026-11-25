@@ -24,7 +24,7 @@ pub fn view(s: &AppState) -> El {
         .child(
             el().w_full()
                 .h_full()
-                .pixels_fit(&game.banner, SurfaceFit::Fill)
+                .pixels_fit(&s.active_banner, SurfaceFit::Fill)
                 .blur(3.5)
                 .opacity(0.68),
         );
@@ -160,7 +160,7 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
     let is_ac_offline = matches!(game.engine_mode, EngineMode::AntiCheatOptionalOffline { .. });
     let queue_pos = s.queue_position(game.appid);
 
-    let title_el = if let Some(logo) = &game.logo {
+    let title_el = if let Some(logo) = &s.active_logo {
         el().w(330.0)
             .h(114.0)
             .pixels_fit(logo, SurfaceFit::Fit)
@@ -1430,7 +1430,7 @@ fn mod_full_page_sheet(s: &AppState, gp: GamePalette) -> El {
                 .child(
                     el().w_full()
                         .h_full()
-                        .pixels_fit(&game.banner, SurfaceFit::Fill),
+                        .pixels_fit(&s.active_banner, SurfaceFit::Fill),
                 )
                 .child(
                     el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -1887,12 +1887,20 @@ fn achievements_tab(s: &AppState, gp: GamePalette) -> El {
 
 fn achievement_card_compact(a: &Achievement, gp: GamePalette) -> El {
     let tier = a.rarity_tier();
+    let emblem_inner = if let Some(emblem) = &a.emblem {
+        el().w_full().h_full().pixels_fit(emblem, SurfaceFit::Fill)
+    } else {
+        el().w_full()
+            .h_full()
+            .center()
+            .child(svg(&icons::TROPHY, 16.0, rarity_accent_color(tier, gp)))
+    };
     let emblem_box = el()
         .size(34.0, 34.0)
         .radius(7.0)
         .clip_rounded(7.0)
         .border(1.0, rarity_accent_color(tier, gp).alpha(0.55))
-        .child(el().w_full().h_full().pixels_fit(&a.emblem, SurfaceFit::Fill));
+        .child(emblem_inner);
 
     row()
         .w_full()
@@ -1939,6 +1947,17 @@ fn achievement_card_full(a: &Achievement, gp: GamePalette) -> El {
     let tier = a.rarity_tier();
     let accent = rarity_accent_color(tier, gp);
 
+    let emblem_inner = if let Some(emblem) = &a.emblem {
+        el().w_full()
+            .h_full()
+            .pixels_fit(emblem, SurfaceFit::Fill)
+            .opacity(if a.unlocked { 1.0 } else { 0.48 })
+    } else {
+        el().w_full()
+            .h_full()
+            .center()
+            .child(svg(&icons::TROPHY, 20.0, accent))
+    };
     let emblem_box = el()
         .size(48.0, 48.0)
         .radius(10.0)
@@ -1951,12 +1970,7 @@ fn achievement_card_full(a: &Achievement, gp: GamePalette) -> El {
                 palette::HAIRLINE
             },
         )
-        .child(
-            el().w_full()
-                .h_full()
-                .pixels_fit(&a.emblem, SurfaceFit::Fill)
-                .opacity(if a.unlocked { 1.0 } else { 0.48 }),
-        );
+        .child(emblem_inner);
 
     let mut right_meta = col().gap(4.0);
     if let Some(badge) = tier.badge_text() {

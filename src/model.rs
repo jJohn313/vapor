@@ -1,6 +1,6 @@
 use crate::art::{
-    find_in_librarycache, generate_achievement_emblem, load_cached_achievement_icon, load_game_art,
-    make_placeholder_art, update_aurora_surface,
+    find_in_librarycache, generate_achievement_emblem, load_cached_achievement_icon,
+    load_game_art_into, make_fallback_palette, update_aurora_surface,
 };
 use crate::steam::{
     CachedStoreMeta, CloudStateRaw, CloudSyncReport, LaunchContext, LiveDownloadTelemetry,
@@ -129,7 +129,7 @@ pub struct Achievement {
     pub desc: String,
     pub unlocked: bool,
     pub rarity_pct: f32,
-    pub emblem: Pixels,
+    pub emblem: Option<Pixels>,
 }
 
 impl Achievement {
@@ -183,10 +183,7 @@ pub struct GameEntry {
     pub workshop_supported: bool,
     pub mods: Vec<WorkshopMod>,
     pub local_mods: Vec<LocalModEntry>,
-    pub banner: Pixels,
-    pub logo: Option<Pixels>,
     pub palette: GamePalette,
-    pub art_loaded: bool,
 }
 
 impl GameEntry {
@@ -291,6 +288,9 @@ pub struct AppState {
     pub sgdb_api_key_input: TextEdit,
     pub uninstall_prompt: Option<UninstallPrompt>,
     pub games: Vec<GameEntry>,
+    // Single active texture slot (zero RGBA bitmaps retained on inactive GameEntry items!)
+    pub active_banner: Pixels,
+    pub active_logo: Option<Pixels>,
     pub overrides: HashMap<u32, UserGameOverride>,
     pub available_runtimes: Vec<String>,
     pub selected_idx: usize,
@@ -351,16 +351,15 @@ impl AppState {
             real_games
         };
 
-        // Ensure first selected game has its real local art decoded immediately
-        if let Some(first) = games.first_mut() {
-            if !first.art_loaded {
-                let art = load_game_art(first.appid, default_seed_colors(1), 1);
-                first.banner = art.banner;
-                first.logo = art.logo;
-                first.palette = art.palette;
-                first.art_loaded = true;
-            }
-        }
+        // Decode ONLY the single currently selected game's artwork into the reused active slot
+        let active_banner = Pixels::new();
+        let active_logo = if let Some(first) = games.first_mut() {
+            let (logo, pal) = load_game_art_into(&active_banner, first.appid, default_seed_colors(1), 1);
+            first.palette = pal;
+            logo
+        } else {
+            None
+        };
 
         let init_pal = games[0].palette;
         let init_aurora = init_pal.aurora_rgb;
@@ -397,6 +396,8 @@ impl AppState {
             sgdb_api_key_input: TextEdit::new(""),
             uninstall_prompt: None,
             games,
+            active_banner,
+            active_logo,
             overrides,
             available_runtimes,
             selected_idx: 0,
@@ -460,19 +461,49 @@ impl AppState {
             .collect()
     }
 
+    /// Release achievement `Pixels` bitmaps for a game when leaving it so inactive games hold 0 RGBA bytes.
+    fn clear_achievement_emblems(&mut self, idx: usize) {
+        if let Some(g) = self.games.get_mut(idx) {
+            for a in &mut g.achievements {
+                a.emblem = None;
+            }
+        }
+    }
+
+    /// Decode ONLY the currently selected game's hero & logo into the single reused active slot.
+    pub fn load_active_art(&mut self, idx: usize) {
+        if let Some(g) = self.games.get_mut(idx) {
+            let appid = g.appid;
+            let seed = (idx as u32) + 1;
+            let (logo, pal) = load_game_art_into(&self.active_banner, appid, default_seed_colors(seed), seed);
+            self.active_logo = logo;
+            g.palette = pal;
+        }
+    }
+
+    /// Hydrate achievement emblems ONLY for the currently active Detail game (cleared on game switch).
+    pub fn ensure_active_achievement_emblems(&mut self, idx: usize) {
+        if let Some(g) = self.games.get_mut(idx) {
+            let appid = g.appid;
+            for a in &mut g.achievements {
+                if a.emblem.is_none() {
+                    a.emblem = Some(
+                        load_cached_achievement_icon(appid, &a.internal_name, a.unlocked)
+                            .unwrap_or_else(|| generate_achievement_emblem(a.id, a.rarity_pct, a.unlocked)),
+                    );
+                }
+            }
+        }
+    }
+
     pub fn select_game(&mut self, idx: usize) {
         if idx < self.games.len() {
-            self.selected_idx = idx;
-            // Lazy-decode local Steam librarycache / CDN artwork on first selection
-            if !self.games[idx].art_loaded {
-                let appid = self.games[idx].appid;
-                let seed = (idx as u32) + 1;
-                let art = load_game_art(appid, default_seed_colors(seed), seed);
-                self.games[idx].banner = art.banner;
-                self.games[idx].logo = art.logo;
-                self.games[idx].palette = art.palette;
-                self.games[idx].art_loaded = true;
+            let prev = self.selected_idx;
+            if prev != idx {
+                self.clear_achievement_emblems(prev);
             }
+            self.selected_idx = idx;
+            self.load_active_art(idx);
             self.editing_launch_opts = false;
             self.editing_mods_dir = false;
             self.proton_picker_open = false;
@@ -535,11 +566,13 @@ impl AppState {
 
     pub fn open_tier2(&mut self, idx: usize) {
         self.select_game(idx);
+        self.ensure_active_achievement_emblems(idx);
         self.detail_tab = DetailTab::Overview;
         self.tier = ViewTier::Tier2;
     }
 
     pub fn back_to_tier1(&mut self) {
+        self.clear_achievement_emblems(self.selected_idx);
         self.tier = ViewTier::Tier1;
         self.editing_launch_opts = false;
         self.editing_mods_dir = false;
@@ -1161,6 +1194,8 @@ impl AppState {
                             .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
                     });
                 }
+                let is_selected = upd.appid == selected_appid;
+                let hydrate_emblems = is_selected && self.tier == ViewTier::Tier2;
                 if !upd.meta.api_achievements.is_empty() {
                     if g.achievements.is_empty() {
                         g.achievements = upd
@@ -1170,14 +1205,20 @@ impl AppState {
                             .enumerate()
                             .map(|(i, r)| {
                                 let id = (i + 1) as u32;
-                                let emblem = load_cached_achievement_icon(
-                                    upd.appid,
-                                    &r.internal_name,
-                                    r.unlocked,
-                                )
-                                .unwrap_or_else(|| {
-                                    generate_achievement_emblem(id, r.rarity_pct, r.unlocked)
-                                });
+                                let emblem = if hydrate_emblems {
+                                    Some(
+                                        load_cached_achievement_icon(
+                                            upd.appid,
+                                            &r.internal_name,
+                                            r.unlocked,
+                                        )
+                                        .unwrap_or_else(|| {
+                                            generate_achievement_emblem(id, r.rarity_pct, r.unlocked)
+                                        }),
+                                    )
+                                } else {
+                                    None
+                                };
                                 Achievement {
                                     id,
                                     internal_name: r.internal_name,
@@ -1199,12 +1240,14 @@ impl AppState {
                                 if r.unlocked {
                                     a.unlocked = true;
                                 }
-                                if let Some(icon) = load_cached_achievement_icon(
-                                    upd.appid,
-                                    &a.internal_name,
-                                    a.unlocked,
-                                ) {
-                                    a.emblem = icon;
+                                if hydrate_emblems {
+                                    if let Some(icon) = load_cached_achievement_icon(
+                                        upd.appid,
+                                        &a.internal_name,
+                                        a.unlocked,
+                                    ) {
+                                        a.emblem = Some(icon);
+                                    }
                                 }
                             }
                         }
@@ -1218,28 +1261,34 @@ impl AppState {
                             .find(|a| a.internal_name.eq_ignore_ascii_case(name))
                         {
                             a.rarity_pct = *pct;
-                            a.emblem = load_cached_achievement_icon(
-                                upd.appid,
-                                &a.internal_name,
-                                a.unlocked,
-                            )
-                            .unwrap_or_else(|| {
-                                generate_achievement_emblem(a.id, a.rarity_pct, a.unlocked)
-                            });
+                            if hydrate_emblems {
+                                a.emblem = Some(
+                                    load_cached_achievement_icon(
+                                        upd.appid,
+                                        &a.internal_name,
+                                        a.unlocked,
+                                    )
+                                    .unwrap_or_else(|| {
+                                        generate_achievement_emblem(a.id, a.rarity_pct, a.unlocked)
+                                    }),
+                                );
+                            }
                         }
                     }
                     g.achievements
                         .sort_by(|a, b| a.rarity_pct.partial_cmp(&b.rarity_pct).unwrap());
                 }
-                let refreshed =
-                    load_game_art(upd.appid, default_seed_colors(upd.appid), upd.appid % 17);
-                g.banner = refreshed.banner;
-                if refreshed.logo.is_some() {
-                    g.logo = refreshed.logo;
-                }
-                g.palette = refreshed.palette;
-                g.art_loaded = true;
-                if upd.appid == selected_appid {
+                if is_selected {
+                    let (logo, pal) = load_game_art_into(
+                        &self.active_banner,
+                        upd.appid,
+                        default_seed_colors(upd.appid),
+                        upd.appid % 17,
+                    );
+                    if logo.is_some() {
+                        self.active_logo = logo;
+                    }
+                    g.palette = pal;
                     new_target_aurora = Some(g.palette.aurora_rgb);
                 }
                 changed = true;
@@ -1376,7 +1425,7 @@ impl AppState {
                 }
             }
         }
-        let drift_due = (t - self.last_aurora_t) >= 0.055;
+        let drift_due = (t - self.last_aurora_t) >= 0.085;
         if colors_moving || self.aurora_dirty || drift_due {
             self.last_aurora_t = t;
             self.aurora_phase = (t as f32) * 0.72;
@@ -1581,8 +1630,6 @@ fn build_real_library(
             .enumerate()
             .map(|(i, r)| {
                 let id = (i + 1) as u32;
-                let emblem = load_cached_achievement_icon(appid, &r.internal_name, r.unlocked)
-                    .unwrap_or_else(|| generate_achievement_emblem(id, r.rarity_pct, r.unlocked));
                 Achievement {
                     id,
                     internal_name: r.internal_name,
@@ -1590,7 +1637,7 @@ fn build_real_library(
                     desc: r.desc,
                     unlocked: r.unlocked,
                     rarity_pct: r.rarity_pct,
-                    emblem,
+                    emblem: None,
                 }
             })
             .collect();
@@ -1615,13 +1662,7 @@ fn build_real_library(
         let workshop_mods = scan_subscribed_workshop_items(appid, &workshop_dir);
 
         let seed = (idx as u32) + 1;
-        let fallback_pal = default_seed_colors(seed);
-        // Eagerly decode art for the first game; lazy-decode others on selection for instant boot
-        let (art, art_loaded) = if idx == 0 {
-            (load_game_art(appid, fallback_pal, seed), true)
-        } else {
-            (make_placeholder_art(fallback_pal, seed), false)
-        };
+        let palette = make_fallback_palette(default_seed_colors(seed));
 
         entries.push(GameEntry {
             appid,
@@ -1651,14 +1692,11 @@ fn build_real_library(
             workshop_supported,
             mods: workshop_mods,
             local_mods,
-            banner: art.banner,
-            logo: art.logo,
-            palette: art.palette,
-            art_loaded,
+            palette,
         });
     }
 
-    // 2. Uninstalled owned Steam games (dimmed in ALL, hidden in INSTALLED, lazy-loaded art)
+    // 2. Uninstalled owned Steam games (0 bytes of RGBA bitmaps — art decoded on selection)
     for (u_idx, owned) in owned_catalog.into_iter().enumerate() {
         if installed_ids.contains(&owned.appid) {
             continue;
@@ -1684,7 +1722,7 @@ fn build_real_library(
             .unwrap_or_default();
 
         let seed = (entries.len() + u_idx + 1) as u32;
-        let art = make_placeholder_art(default_seed_colors(seed), seed);
+        let palette = make_fallback_palette(default_seed_colors(seed));
 
         entries.push(GameEntry {
             appid,
@@ -1714,10 +1752,7 @@ fn build_real_library(
             workshop_supported: cached.has_workshop.unwrap_or(false),
             mods: Vec::new(),
             local_mods: Vec::new(),
-            banner: art.banner,
-            logo: None,
-            palette: art.palette,
-            art_loaded: false,
+            palette,
         });
     }
 
@@ -1865,13 +1900,13 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             desc: desc.into(),
             unlocked,
             rarity_pct,
-            emblem: generate_achievement_emblem(id, rarity_pct, unlocked),
+            emblem: None,
         }
     };
 
-    let art1 = load_game_art(814380, [[22, 13, 15], [88, 30, 34], [244, 143, 86]], 1);
-    let art2 = load_game_art(1245620, [[16, 20, 16], [56, 66, 46], [238, 198, 92]], 2);
-    let art3 = load_game_art(105600, [[11, 24, 28], [25, 86, 76], [88, 224, 152]], 3);
+    let pal1 = make_fallback_palette([[22, 13, 15], [88, 30, 34], [244, 143, 86]]);
+    let pal2 = make_fallback_palette([[16, 20, 16], [56, 66, 46], [238, 198, 92]]);
+    let pal3 = make_fallback_palette([[11, 24, 28], [25, 86, 76], [88, 224, 152]]);
 
     vec![
         GameEntry {
@@ -1922,10 +1957,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
                     path: PathBuf::from("~/Games/Sekiro/mods/.disabled/Resurrection_Overhaul"),
                 },
             ],
-            banner: art1.banner,
-            logo: art1.logo,
-            palette: art1.palette,
-            art_loaded: true,
+            palette: pal1,
         },
         GameEntry {
             appid: 1245620,
@@ -1956,10 +1988,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             workshop_supported: false,
             mods: Vec::new(),
             local_mods: Vec::new(),
-            banner: art2.banner,
-            logo: art2.logo,
-            palette: art2.palette,
-            art_loaded: true,
+            palette: pal2,
         },
         GameEntry {
             appid: 105600,
@@ -2006,10 +2035,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
                 },
             ],
             local_mods: Vec::new(),
-            banner: art3.banner,
-            logo: art3.logo,
-            palette: art3.palette,
-            art_loaded: true,
+            palette: pal3,
         },
     ]
 }
