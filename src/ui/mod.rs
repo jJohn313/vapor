@@ -716,12 +716,12 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
             .gap(10.0)
             .center()
             .child(
-                text("Scanning live community launch options & engine quirks…")
+                text("Scanning live community quirks, local mod DLLs & engine metadata…")
                     .font(typo::ROW_TITLE_ACTIVE)
                     .color(palette::TEXT),
             )
             .child(
-                text("Checking Open-Wine-Components/umu-protonfixes + PCGamingWiki API")
+                text("Local Install Scan · umu-protonfixes · PCGamingWiki · ProtonDB")
                     .font(typo::MONO_SM)
                     .color(palette::TEXT_MUTED),
             ),
@@ -994,22 +994,39 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                             )
                             .child(
                                 row()
-                                    .px(7.0)
-                                    .py(2.0)
-                                    .radius(4.0)
-                                    .fill(if active {
-                                        palette::PLAYABLE_GREEN_BG
-                                    } else {
-                                        rgba(255, 255, 255, 14)
-                                    })
+                                    .gap(6.0)
+                                    .center_y()
                                     .child(
-                                        text(if active { "ENABLED" } else { "OFF" })
-                                            .font(typo::BADGE)
-                                            .color(if active {
-                                                palette::PLAYABLE_GREEN
+                                        row()
+                                            .px(6.0)
+                                            .py(2.0)
+                                            .radius(4.0)
+                                            .fill(rgba(255, 255, 255, 12))
+                                            .child(
+                                                text(u.source.clone())
+                                                    .font(typo::BADGE)
+                                                    .color(palette::TEXT_MUTED),
+                                            ),
+                                    )
+                                    .child(
+                                        row()
+                                            .px(7.0)
+                                            .py(2.0)
+                                            .radius(4.0)
+                                            .fill(if active {
+                                                palette::PLAYABLE_GREEN_BG
                                             } else {
-                                                palette::TEXT_MUTED
-                                            }),
+                                                rgba(255, 255, 255, 14)
+                                            })
+                                            .child(
+                                                text(if active { "ENABLED" } else { "OFF" })
+                                                    .font(typo::BADGE)
+                                                    .color(if active {
+                                                        palette::PLAYABLE_GREEN
+                                                    } else {
+                                                        palette::TEXT_MUTED
+                                                    }),
+                                            ),
                                     ),
                             ),
                     )
@@ -1127,9 +1144,45 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                 ),
         )
         .child(
-            text(format!("Detected rig: {}", s.sys_launch_profile.summary_line()))
-                .font(typo::MONO_SM)
-                .color(palette::TEXT_MUTED),
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    text(format!("Detected rig: {}", s.sys_launch_profile.summary_line()))
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT_MUTED)
+                        .truncate(),
+                )
+                .child({
+                    let mut tags = row().gap(6.0).center_y();
+                    if let Some(ref tier) = wiz.protondb_tier {
+                        tags = tags.child(
+                            row()
+                                .px(7.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(palette::PLAYABLE_GREEN_BG)
+                                .child(
+                                    text(format!("ProtonDB: {tier}"))
+                                        .font(typo::BADGE)
+                                        .color(palette::PLAYABLE_GREEN),
+                                ),
+                        );
+                    }
+                    if let Some(ref eng) = wiz.detected_engine {
+                        tags = tags.child(
+                            row()
+                                .px(7.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(gp.accent_soft)
+                                .child(text(eng.clone()).font(typo::BADGE).color(gp.primary)),
+                        );
+                    }
+                    tags
+                }),
         )
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
         .child(body)

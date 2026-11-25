@@ -6,8 +6,9 @@ use crate::art::{
     write_fast_hero_cache,
 };
 use crate::launch_opts::{
-    LaunchSuggestion, LaunchToggle, SystemLaunchProfile, TokenKind, compose_launch_string,
-    fetch_dynamic_launch_quirks, merge_toggles_preserving_disabled, parse_launch_tokens,
+    GameLaunchIntel, LaunchSuggestion, LaunchToggle, SystemLaunchProfile, TokenKind,
+    compose_launch_string, fetch_dynamic_launch_intel, merge_toggles_preserving_disabled,
+    parse_launch_tokens,
 };
 use crate::steam::{
     CachedStoreMeta, CloudStateRaw, CloudSyncReport, InstallDriveOption, LaunchContext,
@@ -298,6 +299,8 @@ pub struct LaunchWizardState {
     pub appid: u32,
     pub title: String,
     pub phase: WizardPhase,
+    pub protondb_tier: Option<String>,
+    pub detected_engine: Option<String>,
     pub quirks: Vec<LaunchSuggestion>,
     pub step_idx: usize,
     pub step_input: TextEdit,
@@ -421,8 +424,8 @@ pub struct AppState {
     pub dl_rx: Receiver<LiveDownloadTelemetry>,
     pub login_done_tx: Sender<()>,
     pub login_done_rx: Receiver<()>,
-    pub quirks_tx: Sender<(u32, Vec<LaunchSuggestion>)>,
-    pub quirks_rx: Receiver<(u32, Vec<LaunchSuggestion>)>,
+    pub quirks_tx: Sender<(u32, GameLaunchIntel)>,
+    pub quirks_rx: Receiver<(u32, GameLaunchIntel)>,
     pub fetched_appids: HashSet<u32>,
 }
 
@@ -1474,11 +1477,20 @@ impl AppState {
             })
             .unwrap_or_default();
 
+        let install_dir = if game.is_installed() {
+            let p = expand_tilde(&game.game_path);
+            if p.is_dir() { Some(p) } else { None }
+        } else {
+            None
+        };
+
         self.launch_wizard = Some(LaunchWizardState {
             idx,
             appid,
-            title,
+            title: title.clone(),
             phase: WizardPhase::Loading,
+            protondb_tier: None,
+            detected_engine: None,
             quirks: Vec::new(),
             step_idx: 0,
             step_input: TextEdit::new(""),
@@ -1490,11 +1502,10 @@ impl AppState {
         let sys = self.sys_launch_profile.clone();
         let tx = self.quirks_tx.clone();
         let waker = self.waker.clone();
-        let game_title = self.games[idx].title.clone();
         if !cfg!(test) {
             std::thread::spawn(move || {
-                let quirks = fetch_dynamic_launch_quirks(appid, &game_title, &sys);
-                let _ = tx.send((appid, quirks));
+                let intel = fetch_dynamic_launch_intel(appid, &title, install_dir.as_deref(), &sys);
+                let _ = tx.send((appid, intel));
                 if let Some(w) = waker {
                     w();
                 }
@@ -1502,10 +1513,12 @@ impl AppState {
         }
     }
 
-    /// Synchronously hydrate walkthrough suggestions (used for headless `--snap` verification).
-    pub fn hydrate_launch_wizard_sync(&mut self, quirks: Vec<LaunchSuggestion>) {
+    /// Synchronously hydrate walkthrough suggestions (used for headless `--snap` verification & async recv).
+    pub fn hydrate_launch_wizard_sync(&mut self, intel: GameLaunchIntel) {
         if let Some(wiz) = &mut self.launch_wizard {
-            wiz.quirks = quirks;
+            wiz.protondb_tier = intel.protondb_tier;
+            wiz.detected_engine = intel.detected_engine;
+            wiz.quirks = intel.suggestions;
             wiz.step_idx = 0;
             if let Some(first) = wiz.quirks.first() {
                 let initial = wiz

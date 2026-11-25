@@ -257,17 +257,19 @@ fn main() {
             let idx = s
                 .games
                 .iter()
-                .position(|g| g.appid == 730)
+                .position(|g| g.appid == 814380 || g.appid == 892970)
                 .unwrap_or(0);
             s.open_tier2(idx);
             s.load_active_art(idx);
             s.open_launch_wizard();
-            let quirks = launch_opts::fetch_dynamic_launch_quirks(
+            let dir = std::path::PathBuf::from(&s.games[idx].game_path);
+            let intel = launch_opts::fetch_dynamic_launch_intel(
                 s.games[idx].appid,
                 &s.games[idx].title,
+                if dir.is_dir() { Some(dir.as_path()) } else { None },
                 &s.sys_launch_profile,
             );
-            s.hydrate_launch_wizard_sync(quirks);
+            s.hydrate_launch_wizard_sync(intel);
         }),
     ];
 
@@ -367,12 +369,14 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_protonfixes_and_pcgw_parsers_extract_quirks() {
-        let py = "# Fix broken videos on Linux\nutil.set_environment('PROTON_ENABLE_NVAPI', '1')\n# Skip launcher\nutil.append_argument('-skipintro')\n";
+    fn dynamic_protonfixes_pcgw_and_vulkan_layer_parsers() {
+        let py = "\"\"\"Fix videos & mod DLL\"\"\"\nutil.set_environment('PROTON_ENABLE_NVAPI', '1')\nutil.append_argument('-skipintro')\nutil.winedll_override('dinput8', util.OverrideOrder.NATIVE_BUILTIN)\nutil.set_dxvk_option('dxgi.maxFrameRate', '60')\n";
         let pf = launch_opts::parse_umu_protonfixes_py(py);
-        assert_eq!(pf.len(), 2);
+        assert_eq!(pf.len(), 4);
         assert_eq!(pf[0].id, "env:PROTON_ENABLE_NVAPI");
         assert_eq!(pf[1].default_token, "-skipintro");
+        assert!(pf.iter().any(|s| s.id == "env:WINEDLLOVERRIDES"));
+        assert!(pf.iter().any(|s| s.id == "env:DXVK_CONFIG"));
 
         let sys = launch_opts::SystemLaunchProfile {
             monitor_w: 3440,
@@ -384,12 +388,22 @@ mod tests {
             has_gamescope: true,
             has_gamemode: true,
             has_mangohud: true,
+            has_obs_vkcapture: false,
+            has_prime_run: false,
+            has_strangle: false,
+            vulkan_layers: launch_opts::discover_vulkan_layers(),
         };
-        let wiki = "* {{code|-novid}} skips intro logos on startup.\n* {{code|-w <width>}} sets horizontal resolution.\n";
-        let pcgw = launch_opts::parse_pcgw_command_args(wiki, &sys);
-        assert_eq!(pcgw.len(), 2);
-        assert_eq!(pcgw[0].default_token, "-novid");
-        assert_eq!(pcgw[1].default_token, "-w 3440");
+        let wiki = "|engine = Unreal Engine 5\n|hdr = true\n===Launch===\n* {{code|--skip-launcher}} skips launcher.\n* <code>SDL_VIDEODRIVER=wayland %command%</code> uses native Wayland.\n";
+        let (pcgw, eng) = launch_opts::parse_pcgw_wikitext_full(wiki, &sys);
+        assert_eq!(eng.as_deref(), Some("Unreal Engine 5"));
+        assert!(pcgw.iter().any(|s| s.default_token == "--skip-launcher"));
+        assert!(pcgw.iter().any(|s| s.id == "env:SDL_VIDEODRIVER"));
+        assert!(pcgw.iter().any(|s| s.id == "env:DXVK_HDR"));
+
+        let layer_json = r#"{"layer":{"name":"VK_LAYER_VKBASALT_post_processing","description":"a post processing layer","enable_environment":{"ENABLE_VKBASALT":"1"}}}"#;
+        let parsed = launch_opts::parse_vulkan_layer_manifest(layer_json).expect("layer");
+        assert_eq!(parsed.env_key, "ENABLE_VKBASALT");
+        assert_eq!(parsed.env_val, "1");
     }
 
     #[test]
