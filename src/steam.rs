@@ -1898,7 +1898,7 @@ pub fn cdp_eval_shared(js_expr: &str) -> Option<String> {
     let escaped = js_expr
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
-        .replace('\n', " ")
+        .replace('\n', "\\n")
         .replace('\r', "");
     let payload = format!(
         r#"{{"id":1,"method":"Runtime.evaluate","params":{{"expression":"{escaped}","awaitPromise":true,"returnByValue":true}}}}"#
@@ -2581,8 +2581,8 @@ pub fn dispatch_real_download_sync(appid: u32, is_install: bool, target_library:
             .unwrap_or_else(|| "null".into());
 
         // Silent headless install via `SteamClient.Installs` + `InstallFolder`:
-        // Temporarily suppress Steam's UI disk/compat popup (`BShowDiskSettingsForInstall` -> false)
-        // so Steam NEVER opens its own Install dialog window after our native Rust drive picker!
+        // Suppresses Steam's UI disk/compat popup (`BShowDiskSettingsForInstall` -> false)
+        // and drives exact Valve `k_EInstallMgrState` states (7=ShowConfig, 8=ShowEULAs, 9=CreateApps, 0=None).
         let js = format!(
             r#"(async () => {{
                 let manager = null;
@@ -2612,7 +2612,6 @@ pub fn dispatch_real_download_sync(appid: u32, is_install: bool, target_library:
                         }}
                     }}
 
-                    // Locate Steam's InstallManager controller and suppress its Install popup modal
                     let req;
                     window.webpackChunksteamui.push([[Symbol()], {{}}, (r) => {{ req = r; }}]);
                     for (const id of Object.keys(req.c || {{}})) {{
@@ -2627,6 +2626,8 @@ pub fn dispatch_real_download_sync(appid: u32, is_install: bool, target_library:
                         }}
                         if (manager) break;
                     }}
+
+                    let started = false;
                     if (manager) {{
                         if (typeof manager.BShowDiskSettingsForInstall === 'function') {{
                             origDisk = manager.BShowDiskSettingsForInstall;
@@ -2642,12 +2643,12 @@ pub fn dispatch_real_download_sync(appid: u32, is_install: bool, target_library:
                                 if (chosenIdx !== null && SteamClient.Installs && typeof SteamClient.Installs.SetInstallFolder === 'function') {{
                                     try {{ await SteamClient.Installs.SetInstallFolder(chosenIdx); }} catch(e) {{}}
                                 }}
+                                started = true;
                                 return origStart.apply(this, arguments);
                             }};
                         }}
                     }}
 
-                    // Pre-accept any EULAs so the install wizard never pauses on a EULA dialog
                     try {{
                         const eula = await SteamClient.Apps.LoadEula({appid});
                         if (Array.isArray(eula)) {{
@@ -2657,25 +2658,35 @@ pub fn dispatch_real_download_sync(appid: u32, is_install: bool, target_library:
                         }}
                     }} catch(e) {{}}
 
-                    // Hook ShowInstallWizard to bind the chosen folder index & continue silently in one shot
                     let finished = false;
                     const donePromise = new Promise(resolve => {{
                         if (SteamClient && SteamClient.Installs && typeof SteamClient.Installs.RegisterForShowInstallWizard === 'function') {{
                             regHandle = SteamClient.Installs.RegisterForShowInstallWizard(async (wiz) => {{
-                                if (finished) return;
+                                if (finished || !wiz) return;
                                 try {{
-                                    if (wiz && wiz.eInstallState === 2) {{
-                                        if (chosenIdx !== null && typeof SteamClient.Installs.SetInstallFolder === 'function') {{
-                                            await SteamClient.Installs.SetInstallFolder(chosenIdx);
+                                    const st = wiz.eInstallState;
+                                    if (st === 7) {{
+                                        if (!manager) {{
+                                            if (chosenIdx !== null && typeof SteamClient.Installs.SetInstallFolder === 'function') {{
+                                                await SteamClient.Installs.SetInstallFolder(chosenIdx);
+                                            }}
+                                            await SteamClient.Installs.ContinueInstall();
+                                            started = true;
                                         }}
+                                    }} else if (st === 8) {{
+                                        try {{
+                                            const eula = await SteamClient.Apps.LoadEula(wiz.currentAppID || {appid});
+                                            if (Array.isArray(eula)) {{
+                                                for (const item of eula) {{
+                                                    if (item && item.id) SteamClient.Apps.MarkEulaAccepted(wiz.currentAppID || {appid}, item.id, item.version || 1);
+                                                }}
+                                            }}
+                                        }} catch(e) {{}}
                                         await SteamClient.Installs.ContinueInstall();
+                                        started = true;
+                                    }} else if (st === 9 || (st === 0 && started)) {{
                                         finished = true;
-                                        resolve('ok-silent');
-                                    }} else if (wiz && wiz.eInstallState === 3) {{
-                                        await SteamClient.Installs.ContinueInstall();
-                                    }} else if (wiz && wiz.eInstallState === 0) {{
-                                        finished = true;
-                                        resolve('ok-auto');
+                                        resolve('ok-silent:' + st);
                                     }}
                                 }} catch(e) {{
                                     finished = true;
@@ -2686,15 +2697,15 @@ pub fn dispatch_real_download_sync(appid: u32, is_install: bool, target_library:
                         setTimeout(() => {{
                             if (!finished) {{
                                 finished = true;
-                                resolve('timeout');
+                                resolve(started ? 'ok-started' : 'timeout');
                             }}
-                        }}, 5000);
+                        }}, 6000);
                     }});
 
-                    if (SteamClient && SteamClient.Installs && typeof SteamClient.Installs.OpenInstallWizard === 'function') {{
-                        SteamClient.Installs.OpenInstallWizard([{appid}], '0');
-                    }} else if (manager) {{
+                    if (manager) {{
                         manager.InstallApp({appid}, '0');
+                    }} else if (SteamClient && SteamClient.Installs && typeof SteamClient.Installs.OpenInstallWizard === 'function') {{
+                        SteamClient.Installs.OpenInstallWizard([{appid}], '0');
                     }}
 
                     const status = await donePromise;

@@ -14,6 +14,11 @@ A lightweight, native Rust/GPU alternative to the Chromium Steam client (~125 MB
 ---
 
 ## Future Library Updates
+- [ ] **Dynamic Launch Options Walkthrough & Auto-Parsed 1-Click Toggles**:
+  - Automatically discovers system hardware/environment telemetry (monitor resolution/Hz, HDR, GPU vendor, installed wrappers like `gamescope`, `gamemoderun`, `mangohud`) plus live per-game community quirks & common flags (`Open-Wine-Components/umu-protonfixes` `gamefixes-steam/<appid>.py` + PCGamingWiki Cargo API — zero hardcoded per-game rules).
+  - Step-by-step interactive walkthrough guiding the user through each discovered quirk/option with a plain-English description and editable values (e.g. custom stretched/native resolutions for CS2, DX version, skip-intro, DLL overrides).
+  - End-of-walkthrough optional utility toggles (`MangoHud`, `GameMode`, `Gamescope`, `HDR`, `NVAPI/DLSS`, `Native Wayland`) for anything not yet enabled.
+  - **Tier 2 1-Click Toggles + Bidirectional Manual Sync**: Every option renders as an instant 1-click toggle chip in Tier 2, while preserving full manual text input — any flag or env var typed manually is automatically parsed into its own toggle chip.
 - [ ] **Verify Integrity of Game Files**: Trigger Steam file verification (`SteamClient.Apps.VerifyApp`) from Tier 2 Overview with live progress in the top bar.
 - [ ] **Move Install Folder**: Relocate an installed game between Steam libraries (`SteamClient.InstallFolder.MoveInstallFolderForApp`) using the Drive Picker UI with live transfer progress.
 - [ ] **Cloud Conflict Diff Resolver**: Side-by-side timestamp/size comparison when local saves are newer than `remotecache.vdf`, with one-click upload via headless Steam.
