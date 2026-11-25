@@ -277,4 +277,31 @@ mod tests {
         assert_eq!(model::RarityTier::from_pct(28.4), model::RarityTier::RareUnder50);
         assert_eq!(model::RarityTier::from_pct(61.2), model::RarityTier::Common);
     }
+
+    #[test]
+    #[ignore]
+    fn live_cold_start_update_dispatch() {
+        let appid = std::env::var("TEST_APPID")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(105600);
+        let before = steam::poll_manifest_download_progress(appid);
+        println!("BEFORE appid={appid}: {:?}", before);
+        steam::dispatch_real_download_sync(appid, false);
+        for i in 0..15 {
+            let mp = steam::poll_manifest_download_progress(appid);
+            println!("POLL {i}: {:?}", mp);
+            if mp.state_flags == 4 && mp.bytes_downloaded >= mp.bytes_to_download {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        let after = steam::poll_manifest_download_progress(appid);
+        steam::shutdown_steam_reclaim_vram();
+        assert!(
+            after.state_flags == 4 || after.bytes_downloaded > before.bytes_downloaded,
+            "expected real Steam update progress/completion, got {:?}",
+            after
+        );
+    }
 }

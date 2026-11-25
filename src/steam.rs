@@ -1673,7 +1673,6 @@ pub fn cdp_eval_shared(js_expr: &str) -> Option<String> {
     use std::time::Duration;
 
     let targets_json = curl_get("http://127.0.0.1:8080/json")?;
-    // Prefer SharedJSContext; fall back to Steam main target
     let ws_url = find_cdp_ws_url(&targets_json, "SharedJSContext")
         .or_else(|| find_cdp_ws_url(&targets_json, "\"Steam\""))?;
     let path = ws_url.split("8080").nth(1)?;
@@ -1683,7 +1682,7 @@ pub fn cdp_eval_shared(js_expr: &str) -> Option<String> {
         Duration::from_secs(3),
     )
     .ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
 
     let handshake = format!(
@@ -1702,6 +1701,9 @@ pub fn cdp_eval_shared(js_expr: &str) -> Option<String> {
         if hdr_buf.ends_with(b"\r\n\r\n") {
             break;
         }
+    }
+    if !hdr_buf.starts_with(b"HTTP/1.1 101") {
+        return None;
     }
 
     let escaped = js_expr
@@ -1731,22 +1733,51 @@ pub fn cdp_eval_shared(js_expr: &str) -> Option<String> {
     }
     stream.write_all(&frame).ok()?;
 
-    // Read response frame
-    let mut resp = [0u8; 4096];
-    let n = stream.read(&mut resp).ok()?;
-    if n < 2 {
-        return None;
+    // Read WebSocket frames until we get the response matching `"id":1`
+    for _ in 0..8 {
+        let mut h2 = [0u8; 2];
+        if stream.read_exact(&mut h2).is_err() {
+            return None;
+        }
+        let opcode = h2[0] & 0x0f;
+        let masked = (h2[1] & 0x80) != 0;
+        let len_code = (h2[1] & 0x7f) as usize;
+        let plen = if len_code < 126 {
+            len_code
+        } else if len_code == 126 {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).ok()?;
+            u16::from_be_bytes(ext) as usize
+        } else {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).ok()?;
+            u64::from_be_bytes(ext) as usize
+        };
+        let mut mask_key = [0u8; 4];
+        if masked {
+            stream.read_exact(&mut mask_key).ok()?;
+        }
+        if plen > 262_144 {
+            return None;
+        }
+        let mut body = vec![0u8; plen];
+        stream.read_exact(&mut body).ok()?;
+        if masked {
+            for (i, b) in body.iter_mut().enumerate() {
+                *b ^= mask_key[i % 4];
+            }
+        }
+        if opcode == 0x8 {
+            return None; // Close frame
+        }
+        if opcode == 0x1 {
+            let txt = String::from_utf8_lossy(&body).into_owned();
+            if txt.contains("\"id\":1") {
+                return Some(txt);
+            }
+        }
     }
-    let len_byte = (resp[1] & 0x7f) as usize;
-    let (off, plen) = if len_byte < 126 {
-        (2, len_byte)
-    } else if len_byte == 126 && n >= 4 {
-        (4, u16::from_be_bytes([resp[2], resp[3]]) as usize)
-    } else {
-        return None;
-    };
-    let end = (off + plen).min(n);
-    Some(String::from_utf8_lossy(&resp[off..end]).into_owned())
+    None
 }
 
 fn find_cdp_ws_url(json: &str, title_needle: &str) -> Option<String> {
@@ -1768,7 +1799,8 @@ fn find_cdp_ws_url(json: &str, title_needle: &str) -> Option<String> {
 }
 
 /// Start Steam natively in minimal headless mode (zero GUI, GPU-disabled CEF, capped JS heap)
-/// and block up to 16s until Steam's local IPC / debug port is ready. 100% standalone (no steam-tui).
+/// and block up to 30s until BOTH `SharedJSContext` AND Steam's logged-in `appStore` +
+/// `SteamClient.Downloads` are fully initialized. 100% standalone (no steam-tui).
 pub fn ensure_headless_steam_ready(offline: bool) {
     let already_up = Command::new("pgrep")
         .args(["-x", "steam"])
@@ -1809,14 +1841,22 @@ pub fn ensure_headless_steam_ready(offline: bool) {
         let _ = cmd.spawn();
     }
 
-    // Wait up to 20s for Steam's SharedJSContext CDP target to come online
-    for _ in 0..40 {
+    // Wait up to 30s for SharedJSContext + logged-in SteamClient.Downloads + appStore initialization
+    for _ in 0..45 {
         if let Some(j) = curl_get("http://127.0.0.1:8080/json") {
             if j.contains("SharedJSContext") {
-                return;
+                if let Some(res) = cdp_eval_shared(
+                    "Boolean(typeof SteamClient !== 'undefined' && SteamClient.Downloads && typeof appStore !== 'undefined' && appStore.allApps && appStore.allApps.length > 0)",
+                ) {
+                    if res.contains("\"value\":true") {
+                        // Brief settle for CM logon & download scheduler handshake
+                        std::thread::sleep(std::time::Duration::from_millis(800));
+                        return;
+                    }
+                }
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(std::time::Duration::from_millis(650));
     }
 }
 
@@ -2276,31 +2316,92 @@ pub fn stop_active_session_and_reclaim(
 }
 
 /// Trigger a real standalone headless Steam download or update for `appid` (no steam-tui needed).
-/// Starts minimal headless Steam with CDP, then invokes Valve's `SteamClient.Downloads` API directly
-/// (`EnableAllDownloads`, `QueueAppUpdate`, `SetQueueIndex`, `ResumeAppUpdate`) so scheduled updates
-/// like `StateFlags == 6` start downloading immediately without opening a Steam window.
+/// - Waits for Steam's `SharedJSContext` + logged-in `appStore` + `SteamClient.Downloads`.
+/// - For new installs (`is_install == true`): dynamically discovers Steam's webpack InstallManager
+///   (immune to webpack module ID changes!), invokes `InstallApp`, auto-accepts EULAs, and calls
+///   `StartRequestedInstall()` + `ResumeAppUpdate(appid, '0')`.
+/// - For updates (`is_install == false`): calls `EnableAllDownloads(true)`, `QueueAppUpdate`, and
+///   `ResumeAppUpdate(appid, '0')`, retrying up to 4 times until Steam's manifest enters active download/complete.
 pub fn dispatch_real_download(appid: u32, is_install: bool) {
     std::thread::spawn(move || {
-        ensure_headless_steam_ready(false);
+        dispatch_real_download_sync(appid, is_install);
+    });
+}
 
-        if is_install {
-            let js = format!(
-                "(async () => {{ try {{ SteamClient.Downloads.EnableAllDownloads(true); SteamClient.Downloads.QueueAppUpdate({appid}, '0'); SteamClient.Downloads.ResumeAppUpdate({appid}, '0'); return 'ok'; }} catch(e) {{ return 'err'; }} }})()"
-            );
-            let _ = cdp_eval_shared(&js);
+pub fn dispatch_real_download_sync(appid: u32, is_install: bool) {
+    ensure_headless_steam_ready(false);
+
+    if is_install {
+        // Dynamically locate Steam's InstallManager in webpackChunksteamui (no hardcoded module ID!)
+        let js = format!(
+            r#"(async () => {{
+                try {{
+                    let req;
+                    window.webpackChunksteamui.push([[Symbol()], {{}}, (r) => {{ req = r; }}]);
+                    let manager = null;
+                    for (const id of Object.keys(req.c || {{}})) {{
+                        const exp = req.c[id] && req.c[id].exports;
+                        if (!exp || typeof exp !== 'object') continue;
+                        for (const k of Object.keys(exp)) {{
+                            const v = exp[k];
+                            if (v && typeof v === 'object' && typeof v.InstallApp === 'function' && typeof v.StartRequestedInstall === 'function') {{
+                                manager = v;
+                                break;
+                            }}
+                        }}
+                        if (manager) break;
+                    }}
+                    if (manager) {{
+                        manager.InstallApp({appid}, '0');
+                        for (let i = 0; i < 35; i++) {{
+                            await new Promise(r => setTimeout(r, 120));
+                            const im = manager.GetInstallManager && manager.GetInstallManager();
+                            if (im && im.rgApps && im.rgApps.length > 0) break;
+                        }}
+                        try {{
+                            const eula = await SteamClient.Apps.LoadEula({appid});
+                            if (Array.isArray(eula)) {{
+                                for (const item of eula) {{
+                                    if (item && item.id) SteamClient.Apps.MarkEulaAccepted({appid}, item.id, item.version || 1);
+                                }}
+                            }}
+                        }} catch(e) {{}}
+                        await manager.StartRequestedInstall();
+                    }}
+                    SteamClient.Downloads.EnableAllDownloads(true);
+                    SteamClient.Downloads.ResumeAppUpdate({appid}, '0');
+                    return manager ? 'ok-mgr' : 'no-mgr';
+                }} catch(e) {{
+                    return 'err:' + e;
+                }}
+            }})()"#
+        );
+        let res = cdp_eval_shared(&js).unwrap_or_default();
+        if !res.contains("ok-mgr") {
             let _ = Command::new("/usr/bin/steam")
                 .args(["-silent", &format!("steam://install/{appid}")])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn();
-        } else {
-            // Un-schedule and immediately start the queued update via SteamClient.Downloads (clientid '0' = This machine)
-            let js = format!(
-                "(async () => {{ try {{ SteamClient.Downloads.EnableAllDownloads(true); SteamClient.Downloads.QueueAppUpdate({appid}, '0'); SteamClient.Downloads.ResumeAppUpdate({appid}, '0'); return 'ok'; }} catch(e) {{ return 'err:' + e; }} }})()"
-            );
-            let res = cdp_eval_shared(&js);
-            if res.is_none() {
+        }
+    } else {
+        // Retry up to 4 times so cold-start CM logon lag can never swallow the update command
+        let js = format!(
+            "(async () => {{ try {{ SteamClient.Downloads.EnableAllDownloads(true); SteamClient.Downloads.QueueAppUpdate({appid}, '0'); SteamClient.Downloads.ResumeAppUpdate({appid}, '0'); return 'ok'; }} catch(e) {{ return 'err:' + e; }} }})()"
+        );
+        for attempt in 0..4 {
+            let _ = cdp_eval_shared(&js);
+            std::thread::sleep(std::time::Duration::from_millis(2000));
+            let mp = poll_manifest_download_progress(appid);
+            // Active download/staging (StateFlags bit 1024/512/256) or finished (StateFlags == 4)
+            if (mp.state_flags == 4 && mp.installed_on_disk)
+                || (mp.state_flags & 1024) != 0
+                || mp.bytes_downloaded > 0
+            {
+                break;
+            }
+            if attempt == 3 {
                 let _ = Command::new("/usr/bin/steam")
                     .args(["-silent", &format!("steam://install/{appid}")])
                     .stdin(Stdio::null())
@@ -2309,7 +2410,7 @@ pub fn dispatch_real_download(appid: u32, is_install: bool) {
                     .spawn();
             }
         }
-    });
+    }
 }
 
 /// Poll real Steam download/update progress directly from `appmanifest_<appid>.acf`.
