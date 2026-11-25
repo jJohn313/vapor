@@ -27,10 +27,22 @@ pub fn top_strip(s: &AppState) -> Option<El> {
             ("UPDATING", gp.primary, gp.accent_soft)
         };
 
-        let pct_label = format!("{:>4.1}%", pct * 100.0);
+        let pct_label = if job.total_mb > 0.0 {
+            format!("{:>4.1}%", pct * 100.0)
+        } else {
+            "…".to_string()
+        };
         let speed_label = if paused {
             format!(
                 "{:.0} / {:.0} MB  ·  Paused",
+                job.downloaded_mb.min(job.total_mb),
+                job.total_mb
+            )
+        } else if job.total_mb <= 0.0 {
+            "Contacting Steam manifest…".to_string()
+        } else if job.speed_mb_s <= 0.05 {
+            format!(
+                "{:.0} / {:.0} MB  ·  Allocating…",
                 job.downloaded_mb.min(job.total_mb),
                 job.total_mb
             )
@@ -170,14 +182,21 @@ pub fn top_strip(s: &AppState) -> Option<El> {
             .child(text("ACTIVE").font(typo::BADGE).color(palette::PLAYABLE_GREEN))
             .child(text(sess.title.clone()).font(typo::ROW_TITLE_ACTIVE).color(palette::TEXT))
             .child(
-                text(format!(
-                    "{}  ·  PID {}  ·  {:.1} GB VRAM  ·  {:02}:{:02}",
-                    sess.engine_label,
-                    sess.pid,
-                    sess.vram_mb as f32 / 1024.0,
-                    mins,
-                    rem
-                ))
+                text(if sess.vram_mb > 0 {
+                    format!(
+                        "{}  ·  PID {}  ·  {:.1} GB VRAM  ·  {:02}:{:02}",
+                        sess.engine_label,
+                        sess.pid,
+                        sess.vram_mb as f32 / 1024.0,
+                        mins,
+                        rem
+                    )
+                } else {
+                    format!(
+                        "{}  ·  PID {}  ·  {:02}:{:02}",
+                        sess.engine_label, sess.pid, mins, rem
+                    )
+                })
                 .font(typo::MONO_SM)
                 .color(palette::TEXT_SECONDARY),
             )

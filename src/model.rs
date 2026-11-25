@@ -1,15 +1,19 @@
 use crate::art::{
-    find_in_librarycache, generate_achievement_emblem, load_game_art, make_placeholder_art,
-    update_aurora_surface,
+    find_in_librarycache, generate_achievement_emblem, load_cached_achievement_icon, load_game_art,
+    make_placeholder_art, update_aurora_surface,
 };
 use crate::steam::{
-    CachedStoreMeta, LocalModEntry, SteamAccount, UserGameOverride, delete_local_mod_on_disk,
-    discover_proton_runtimes, dispatch_real_game_launch, fetch_live_steam_telemetry,
+    CachedStoreMeta, CloudStateRaw, CloudSyncReport, LocalModEntry, SteamAccount, UserGameOverride,
+    delete_local_mod_on_disk, discover_proton_runtimes, dispatch_real_download,
+    dispatch_real_game_launch, dispatch_real_uninstall, fetch_live_steam_telemetry,
     format_relative_timestamp, home_dir, inspect_install_binary_and_ac,
+    inspect_steam_cloud_and_saves, install_workshop_mod_real, is_game_or_launcher_alive,
     launch_official_steam_login, load_cached_workshop_details, load_local_achievements,
     load_local_app_configs, load_owned_games_catalog, load_steam_accounts, load_user_overrides,
-    open_path_or_url, save_user_overrides, scan_installed_manifests, scan_local_mods,
-    toggle_local_mod_on_disk,
+    open_path_or_url, pause_or_stop_download_on_steam, poll_manifest_download_progress,
+    query_gpu_vram_mb, save_user_overrides, scan_installed_manifests, scan_local_mods,
+    shutdown_steam_reclaim_vram, stop_active_session_and_reclaim, toggle_local_mod_on_disk,
+    toggle_workshop_mod_on_disk, uninstall_workshop_mod_on_disk,
 };
 use crate::theme::GamePalette;
 use rune::{Pixels, TextEdit, Waker};
@@ -52,21 +56,35 @@ pub enum InstallState {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum EngineMode {
+    /// Clean 0 MB Goldberg Shim — no DRM or anti-cheat blockers.
     ShimZeroMb,
-    OfficialHeadless { reason: &'static str },
+    /// Online-only Anti-Cheat (EAC / BattlEye / VAC): safe to play single-player offline via
+    /// 0 MB Shim (anti-cheat & online servers never load), or via Official Steam for multiplayer.
+    AntiCheatOptionalOffline { reason: &'static str },
+    /// Hard binary DRM (Valve SteamStub `.bind` section): crashes without Valve's Steam binary.
+    SteamStubRequired { reason: &'static str },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code)]
+impl EngineMode {
+    pub fn supports_shim(&self) -> bool {
+        !matches!(self, Self::SteamStubRequired { .. })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum CloudStatus {
     Synced,
     LocalOnly,
-    Failed { reason: &'static str },
+    Failed { reason: String },
 }
 
 impl CloudStatus {
-    pub fn is_failed(self) -> bool {
-        matches!(self, Self::Failed { .. })
+    pub fn from_raw(raw: &CloudStateRaw) -> Self {
+        match raw {
+            CloudStateRaw::Synced => Self::Synced,
+            CloudStateRaw::LocalOnly => Self::LocalOnly,
+            CloudStateRaw::Failed(r) => Self::Failed { reason: r.clone() },
+        }
     }
 }
 
@@ -148,9 +166,11 @@ pub struct GameEntry {
     pub last_played: String,
     pub hours_played: f32,
     pub cloud_status: CloudStatus,
+    pub cloud_detail: String,
     pub runtime: String,
     pub engine_mode: EngineMode,
     pub launch_options: String,
+    pub install_dir_name: String,
     pub game_path: String,
     pub saves_path: String,
     pub mods_dir: String,
@@ -189,6 +209,10 @@ pub struct DownloadJob {
     pub total_mb: f32,
     pub speed_mb_s: f32,
     pub is_install: bool,
+    pub dispatched: bool,
+    pub prev_bytes: u64,
+    pub prev_poll_t: f64,
+    pub saw_active_bytes: bool,
 }
 
 impl DownloadJob {
@@ -211,11 +235,32 @@ impl DownloadJob {
 
 #[derive(Clone, Debug)]
 pub struct ActiveSession {
+    pub appid: u32,
     pub title: String,
+    pub install_dir_name: String,
     pub engine_label: &'static str,
     pub pid: u32,
     pub elapsed_secs: f64,
     pub vram_mb: u32,
+    pub grace_until_t: f64,
+    pub last_probe_t: f64,
+    pub probe_in_flight: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionProbeResult {
+    pub pid: u32,
+    pub alive: bool,
+    pub vram_mb: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct UninstallPrompt {
+    pub idx: usize,
+    pub appid: u32,
+    pub title: String,
+    pub storage_gb: f32,
+    pub report: CloudSyncReport,
 }
 
 pub struct TelemetryUpdate {
@@ -227,6 +272,7 @@ pub struct AppState {
     pub accounts: Vec<SteamAccount>,
     pub active_account_idx: usize,
     pub account_modal_open: bool,
+    pub uninstall_prompt: Option<UninstallPrompt>,
     pub games: Vec<GameEntry>,
     pub overrides: HashMap<u32, UserGameOverride>,
     pub available_runtimes: Vec<String>,
@@ -255,10 +301,14 @@ pub struct AppState {
     pub aurora_colors: [[f32; 3]; 3],
     pub aurora_target_colors: [[f32; 3]; 3],
     pub aurora_dirty: bool,
-    // Async live Steam Web API channel
+    // Async live Steam Web API, session monitor & login completion channels
     pub waker: Option<Waker>,
     pub api_tx: Sender<TelemetryUpdate>,
     pub api_rx: Receiver<TelemetryUpdate>,
+    pub session_tx: Sender<SessionProbeResult>,
+    pub session_rx: Receiver<SessionProbeResult>,
+    pub login_done_tx: Sender<()>,
+    pub login_done_rx: Receiver<()>,
     pub fetched_appids: HashSet<u32>,
 }
 
@@ -311,11 +361,14 @@ impl AppState {
             .or_else(|| games[0].local_mods.first().map(|m| m.id));
 
         let (api_tx, api_rx) = channel();
+        let (session_tx, session_rx) = channel();
+        let (login_done_tx, login_done_rx) = channel();
 
         let mut s = Self {
             accounts,
             active_account_idx: 0,
             account_modal_open: false,
+            uninstall_prompt: None,
             games,
             overrides,
             available_runtimes,
@@ -346,6 +399,10 @@ impl AppState {
             waker: None,
             api_tx,
             api_rx,
+            session_tx,
+            session_rx,
+            login_done_tx,
+            login_done_rx,
             fetched_appids: HashSet::new(),
         };
         s.request_live_telemetry_for_selected();
@@ -408,11 +465,16 @@ impl AppState {
         if cfg!(test) {
             return;
         }
-        let (appid, workshop_ids) = {
+        let (appid, title, workshop_ids) = {
             let game = self.selected_game();
             (
                 game.appid,
-                game.mods.iter().map(|m| m.id).collect::<Vec<u64>>(),
+                game.title.clone(),
+                game.mods
+                    .iter()
+                    .filter(|m| m.installed)
+                    .map(|m| m.id)
+                    .collect::<Vec<u64>>(),
             )
         };
         if !self.fetched_appids.insert(appid) {
@@ -420,13 +482,21 @@ impl AppState {
         }
         let need_art = find_in_librarycache(
             appid,
-            &["library_hero_2x.jpg", "library_hero.jpg", "header.jpg"],
+            &[
+                "sgdb_hero.png",
+                "sgdb_hero.jpg",
+                "sgdb_hero.webp",
+                "library_hero_2x.jpg",
+                "library_hero.jpg",
+                "header.jpg",
+            ],
         )
         .is_none();
+        let steamid64 = self.active_account().map(|a| a.steamid64);
         let tx = self.api_tx.clone();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
-            let meta = fetch_live_steam_telemetry(appid, need_art, &workshop_ids);
+            let meta = fetch_live_steam_telemetry(appid, &title, steamid64, need_art, &workshop_ids);
             let _ = tx.send(TelemetryUpdate { appid, meta });
             if let Some(w) = waker {
                 w();
@@ -460,24 +530,35 @@ impl AppState {
             return;
         }
         let (total_mb, is_install) = match game.install_state {
-            InstallState::UpdateRequired { update_mb } => (update_mb as f32, false),
+            InstallState::UpdateRequired { update_mb } => (update_mb.max(1) as f32, false),
             InstallState::Uninstalled { install_mb } => (install_mb as f32, true),
             InstallState::Playable => return,
         };
-        let speed = 64.0 + ((game.appid % 29) as f32);
         let title = game.title.clone();
         let appid = game.appid;
+        let is_front = self.download_queue.is_empty();
         self.download_queue.push_back(DownloadJob {
             appid,
             title: title.clone(),
             downloaded_mb: 0.0,
             total_mb,
-            speed_mb_s: speed,
+            speed_mb_s: 0.0,
             is_install,
+            dispatched: is_front && !self.downloads_paused,
+            prev_bytes: 0,
+            prev_poll_t: self.last_poll_t,
+            saw_active_bytes: false,
         });
+        if is_front && !self.downloads_paused && !cfg!(test) {
+            dispatch_real_download(appid, is_install);
+        }
         let pos = self.download_queue.len() - 1;
         if pos == 0 {
-            self.toast(format!("Downloading {title}"));
+            self.toast(format!(
+                "{} {} via headless Steam",
+                if is_install { "Installing" } else { "Updating" },
+                title
+            ));
         } else {
             self.toast(format!("Queued {title} (#{pos} in queue)"));
         }
@@ -485,6 +566,16 @@ impl AppState {
 
     pub fn toggle_pause_downloads(&mut self) {
         self.downloads_paused = !self.downloads_paused;
+        if let Some(front) = self.download_queue.front_mut() {
+            if !cfg!(test) {
+                if self.downloads_paused {
+                    pause_or_stop_download_on_steam(front.appid, false);
+                } else {
+                    front.dispatched = true;
+                    dispatch_real_download(front.appid, front.is_install);
+                }
+            }
+        }
         let msg = if self.downloads_paused {
             "Downloads paused"
         } else {
@@ -495,28 +586,68 @@ impl AppState {
 
     pub fn cancel_current_download(&mut self) {
         if let Some(job) = self.download_queue.pop_front() {
-            if self.download_queue.is_empty() {
+            let empty_now = self.download_queue.is_empty();
+            if empty_now {
                 self.downloads_paused = false;
+            }
+            if !cfg!(test) {
+                pause_or_stop_download_on_steam(job.appid, empty_now);
+                if let Some(next) = self.download_queue.front_mut() {
+                    if !self.downloads_paused && !next.dispatched {
+                        next.dispatched = true;
+                        dispatch_real_download(next.appid, next.is_install);
+                    }
+                }
             }
             self.toast(format!("Cancelled download: {}", job.title));
         }
     }
 
+    /// Step 1 of Safe Uninstall: inspect real Steam Cloud sync state & whether uninstallation
+    /// will delete local saves, then open the backup-check confirmation modal.
     pub fn uninstall_game(&mut self, idx: usize) {
-        let Some(game) = self.games.get_mut(idx) else {
+        let Some(game) = self.games.get(idx) else {
             return;
         };
         if !game.is_installed() {
             return;
         }
-        let freed_gb = game.storage_gb.max(1.0);
-        let install_mb = (freed_gb * 1024.0) as u32;
-        let appid = game.appid;
-        let title = game.title.clone();
-        game.install_state = InstallState::Uninstalled { install_mb };
-        game.storage_gb = 0.0;
-        self.download_queue.retain(|j| j.appid != appid);
-        self.toast(format!("Uninstalled {title} — freed {freed_gb:.1} GB"));
+        let uid = self.active_account().map(|a| a.account_id32);
+        let report = inspect_steam_cloud_and_saves(
+            game.appid,
+            uid,
+            &expand_tilde(&game.game_path),
+            &game.saves_path,
+            game.is_native_linux,
+        );
+        self.uninstall_prompt = Some(UninstallPrompt {
+            idx,
+            appid: game.appid,
+            title: game.title.clone(),
+            storage_gb: game.storage_gb,
+            report,
+        });
+    }
+
+    /// Step 2 of Safe Uninstall: user reviewed save sync/backup status and clicked Continue.
+    pub fn confirm_uninstall_game(&mut self) {
+        let Some(prompt) = self.uninstall_prompt.take() else {
+            return;
+        };
+        if !cfg!(test) {
+            dispatch_real_uninstall(prompt.appid);
+        }
+        if let Some(game) = self.games.get_mut(prompt.idx) {
+            let freed_gb = game.storage_gb.max(0.1);
+            let install_mb = (freed_gb * 1024.0) as u32;
+            game.install_state = InstallState::Uninstalled { install_mb };
+            game.storage_gb = 0.0;
+        }
+        self.download_queue.retain(|j| j.appid != prompt.appid);
+        self.toast(format!(
+            "Uninstalling {} — freeing {:.1} GB",
+            prompt.title, prompt.storage_gb
+        ));
     }
 
     pub fn launch_game(&mut self, idx: usize, force_official: bool) {
@@ -527,9 +658,12 @@ impl AppState {
             self.enqueue_download(idx);
             return;
         }
-        let use_shim = !force_official && matches!(game.engine_mode, EngineMode::ShimZeroMb);
+        let use_shim = !force_official && game.engine_mode.supports_shim();
         let engine_label = if use_shim {
-            "0 MB Shim"
+            match game.engine_mode {
+                EngineMode::AntiCheatOptionalOffline { .. } => "0 MB Shim (Offline SP)",
+                _ => "0 MB Shim",
+            }
         } else if self.offline_mode {
             "Headless Steam (Offline)"
         } else {
@@ -537,28 +671,45 @@ impl AppState {
         };
         let appid = game.appid;
         let title = game.title.clone();
+        let install_dir_name = game.install_dir_name.clone();
+        let launch_offline =
+            self.offline_mode || matches!(game.engine_mode, EngineMode::AntiCheatOptionalOffline { .. }) && use_shim;
 
         let pid = if !cfg!(test) {
-            dispatch_real_game_launch(appid, use_shim, self.offline_mode)
-                .unwrap_or(41000 + (appid % 9000))
+            dispatch_real_game_launch(appid, use_shim, launch_offline)
+                .unwrap_or(0)
         } else {
             41000 + (appid % 9000)
         };
 
+        let now = self.last_poll_t;
         self.active_session = Some(ActiveSession {
+            appid,
             title: title.clone(),
+            install_dir_name,
             engine_label,
             pid,
             elapsed_secs: 0.0,
-            vram_mb: 3420 + (appid % 2100),
+            vram_mb: 0,
+            grace_until_t: now + 14.0,
+            last_probe_t: now,
+            probe_in_flight: false,
         });
         self.toast(format!("Launched {title} via {engine_label}"));
     }
 
     pub fn terminate_session(&mut self) {
         if let Some(sess) = self.active_session.take() {
+            if !cfg!(test) {
+                stop_active_session_and_reclaim(
+                    sess.pid,
+                    sess.appid,
+                    sess.install_dir_name,
+                    !self.download_queue.is_empty(),
+                );
+            }
             self.toast(format!(
-                "Closed {} — Steam daemon reclaimed (0 MB idle)",
+                "Stopped {} — closing Steam & reclaiming VRAM",
                 sess.title
             ));
         }
@@ -566,40 +717,80 @@ impl AppState {
 
     pub fn toggle_workshop_mod(&mut self, mod_id: u64) {
         let idx = self.selected_idx;
+        let mut msg = None;
         if let Some(game) = self.games.get_mut(idx) {
-            if let Some(m) = game.mods.iter_mut().find(|m| m.id == mod_id) {
-                m.enabled = !m.enabled;
+            let appid = game.appid;
+            if let Some(m) = game.mods.iter_mut().find(|m| m.id == mod_id && m.installed) {
+                if cfg!(test) {
+                    m.enabled = !m.enabled;
+                } else {
+                    match toggle_workshop_mod_on_disk(appid, mod_id, m.enabled) {
+                        Ok(new_enabled) => {
+                            m.enabled = new_enabled;
+                            msg = Some(format!(
+                                "{}: {}",
+                                if new_enabled { "Enabled Workshop mod" } else { "Disabled Workshop mod" },
+                                m.title
+                            ));
+                        }
+                        Err(e) => msg = Some(format!("Workshop toggle failed: {e}")),
+                    }
+                }
             }
+        }
+        if let Some(m) = msg {
+            self.toast(m);
         }
     }
 
     pub fn install_workshop_mod(&mut self, mod_id: u64) {
         let idx = self.selected_idx;
-        let mut installed_title = None;
+        let mut toast_msg = None;
         if let Some(game) = self.games.get_mut(idx) {
+            let appid = game.appid;
             if let Some(m) = game.mods.iter_mut().find(|m| m.id == mod_id) {
-                m.installed = true;
-                m.enabled = true;
-                installed_title = Some(m.title.clone());
+                let status = if cfg!(test) {
+                    "Installed mod"
+                } else {
+                    install_workshop_mod_real(appid, mod_id)
+                };
+                if cfg!(test) {
+                    m.installed = true;
+                    m.enabled = true;
+                }
+                toast_msg = Some(format!("{status}: {}", m.title));
             }
         }
-        if let Some(t) = installed_title {
-            self.toast(format!("Installed mod: {t}"));
+        if let Some(t) = toast_msg {
+            self.toast(t);
         }
     }
 
     pub fn uninstall_workshop_mod(&mut self, mod_id: u64) {
         let idx = self.selected_idx;
-        let mut removed_title = None;
+        let mut toast_msg = None;
         if let Some(game) = self.games.get_mut(idx) {
-            if let Some(m) = game.mods.iter_mut().find(|m| m.id == mod_id) {
-                m.installed = false;
-                m.enabled = false;
-                removed_title = Some(m.title.clone());
+            let appid = game.appid;
+            if let Some(m) = game.mods.iter_mut().find(|m| m.id == mod_id && m.installed) {
+                let title = m.title.clone();
+                if cfg!(test) {
+                    m.installed = false;
+                    m.enabled = false;
+                    toast_msg = Some(format!("Uninstalled mod: {title}"));
+                } else {
+                    match uninstall_workshop_mod_on_disk(appid, mod_id) {
+                        Ok(()) => {
+                            m.installed = false;
+                            m.enabled = false;
+                            toast_msg = Some(format!("Removed Workshop mod from disk: {title}"));
+                        }
+                        Err(e) => toast_msg = Some(format!("Uninstall mod failed: {e}")),
+                    }
+                }
             }
         }
-        if let Some(t) = removed_title {
-            self.toast(format!("Uninstalled mod: {t}"));
+        if let Some(t) = toast_msg {
+            self.toast(t);
         }
     }
 
@@ -775,9 +966,16 @@ impl AppState {
     }
 
     pub fn trigger_steam_sign_in(&mut self) {
-        launch_official_steam_login();
+        let tx = self.login_done_tx.clone();
+        let waker = self.waker.clone();
+        launch_official_steam_login(move || {
+            let _ = tx.send(());
+            if let Some(w) = waker {
+                w();
+            }
+        });
         self.account_modal_open = false;
-        self.toast("Launched official Steam client login".into());
+        self.toast("Opened official Steam login — Steam will close & free VRAM when done".into());
     }
 
     pub fn toast(&mut self, msg: String) {
@@ -822,6 +1020,9 @@ impl AppState {
                 if let Some(desc) = upd.meta.short_desc {
                     g.description = desc;
                 }
+                if let Some(h) = upd.meta.hltb_hours {
+                    g.hltb_hours = Some(h);
+                }
                 if let Some(ws) = upd.meta.has_workshop {
                     g.workshop_supported = ws;
                 }
@@ -831,7 +1032,95 @@ impl AppState {
                             apply_workshop_meta(m, wm);
                         }
                     }
-                    g.mods.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+                }
+                if !upd.meta.workshop_discover.is_empty() {
+                    for wm in &upd.meta.workshop_discover {
+                        if !g.mods.iter().any(|m| m.id == wm.id) {
+                            let mut item = WorkshopMod {
+                                id: wm.id,
+                                title: wm.title.clone(),
+                                author: if wm.author.is_empty() {
+                                    "Steam Workshop".into()
+                                } else {
+                                    wm.author.clone()
+                                },
+                                category: wm.category.clone(),
+                                rating: if wm.subscriptions > 0 {
+                                    format!("{} subs", format_players(wm.subscriptions))
+                                } else {
+                                    "Workshop".into()
+                                },
+                                summary: wm.description.clone(),
+                                workshop_url: format!(
+                                    "https://steamcommunity.com/sharedfiles/filedetails/?id={}",
+                                    wm.id
+                                ),
+                                size_mb: ((wm.file_size_bytes / (1024 * 1024)) as u32).max(1),
+                                subscribers: wm.subscriptions,
+                                favorited: wm.favorited,
+                                views: wm.views,
+                                updated_label: format_relative_timestamp(wm.time_updated),
+                                installed: false,
+                                enabled: false,
+                            };
+                            apply_workshop_meta(&mut item, wm);
+                            g.mods.push(item);
+                        }
+                    }
+                    g.mods.sort_by(|a, b| {
+                        b.installed
+                            .cmp(&a.installed)
+                            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                    });
+                }
+                if !upd.meta.api_achievements.is_empty() {
+                    if g.achievements.is_empty() {
+                        g.achievements = upd
+                            .meta
+                            .api_achievements
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, r)| {
+                                let id = (i + 1) as u32;
+                                let emblem = load_cached_achievement_icon(
+                                    upd.appid,
+                                    &r.internal_name,
+                                    r.unlocked,
+                                )
+                                .unwrap_or_else(|| {
+                                    generate_achievement_emblem(id, r.rarity_pct, r.unlocked)
+                                });
+                                Achievement {
+                                    id,
+                                    internal_name: r.internal_name,
+                                    title: r.title,
+                                    desc: r.desc,
+                                    unlocked: r.unlocked,
+                                    rarity_pct: r.rarity_pct,
+                                    emblem,
+                                }
+                            })
+                            .collect();
+                    } else {
+                        for r in &upd.meta.api_achievements {
+                            if let Some(a) = g
+                                .achievements
+                                .iter_mut()
+                                .find(|a| a.internal_name.eq_ignore_ascii_case(&r.internal_name))
+                            {
+                                if r.unlocked {
+                                    a.unlocked = true;
+                                }
+                                if let Some(icon) = load_cached_achievement_icon(
+                                    upd.appid,
+                                    &a.internal_name,
+                                    a.unlocked,
+                                ) {
+                                    a.emblem = icon;
+                                }
+                            }
+                        }
+                    }
                 }
                 if !upd.meta.global_rarities.is_empty() {
                     for (name, pct) in &upd.meta.global_rarities {
@@ -841,13 +1130,21 @@ impl AppState {
                             .find(|a| a.internal_name.eq_ignore_ascii_case(name))
                         {
                             a.rarity_pct = *pct;
-                            a.emblem = generate_achievement_emblem(a.id, a.rarity_pct, a.unlocked);
+                            a.emblem = load_cached_achievement_icon(
+                                upd.appid,
+                                &a.internal_name,
+                                a.unlocked,
+                            )
+                            .unwrap_or_else(|| {
+                                generate_achievement_emblem(a.id, a.rarity_pct, a.unlocked)
+                            });
                         }
                     }
                     g.achievements
                         .sort_by(|a, b| a.rarity_pct.partial_cmp(&b.rarity_pct).unwrap());
                 }
-                let refreshed = load_game_art(upd.appid, default_seed_colors(upd.appid), upd.appid % 17);
+                let refreshed =
+                    load_game_art(upd.appid, default_seed_colors(upd.appid), upd.appid % 17);
                 g.banner = refreshed.banner;
                 if refreshed.logo.is_some() {
                     g.logo = refreshed.logo;
@@ -862,6 +1159,46 @@ impl AppState {
             if let Some(aur) = new_target_aurora {
                 self.aurora_target_colors = aur;
                 self.aurora_dirty = true;
+            }
+        }
+
+        // 1b. Drain Steam login auto-close notification -> refresh accounts immediately
+        while self.login_done_rx.try_recv().is_ok() {
+            self.accounts = load_steam_accounts();
+            self.active_account_idx = 0;
+            self.status_toast = Some((
+                "Steam login complete — closed Steam & reclaimed VRAM".into(),
+                t + 4.0,
+            ));
+            changed = true;
+        }
+
+        // 1c. Drain live active session process & VRAM telemetry probes
+        while let Ok(probe) = self.session_rx.try_recv() {
+            let mut ended_title = None;
+            if let Some(sess) = &mut self.active_session {
+                if sess.pid == probe.pid {
+                    sess.probe_in_flight = false;
+                    if probe.vram_mb > 0 {
+                        sess.vram_mb = probe.vram_mb;
+                    }
+                    if !probe.alive && t >= sess.grace_until_t {
+                        ended_title = Some(sess.title.clone());
+                    }
+                    changed = true;
+                }
+            }
+            if let Some(title) = ended_title {
+                self.active_session = None;
+                let has_dls = !self.download_queue.is_empty();
+                if !has_dls && !cfg!(test) {
+                    std::thread::spawn(shutdown_steam_reclaim_vram);
+                }
+                self.status_toast = Some((
+                    format!("{title} exited — Steam closed & VRAM reclaimed"),
+                    t + 3.8,
+                ));
+                changed = true;
             }
         }
 
@@ -911,25 +1248,83 @@ impl AppState {
                 sess.elapsed_secs += dt;
                 changed = true;
             }
+            // Spawn a non-blocking process + GPU VRAM probe every 2.0 seconds
+            if !sess.probe_in_flight && (t - sess.last_probe_t) >= 2.0 && !cfg!(test) {
+                sess.last_probe_t = t;
+                sess.probe_in_flight = true;
+                let pid = sess.pid;
+                let appid = sess.appid;
+                let dir_name = sess.install_dir_name.clone();
+                let tx = self.session_tx.clone();
+                let waker = self.waker.clone();
+                std::thread::spawn(move || {
+                    let alive = is_game_or_launcher_alive(pid, appid, &dir_name);
+                    let vram_mb = if alive { query_gpu_vram_mb() } else { 0 };
+                    let _ = tx.send(SessionProbeResult {
+                        pid,
+                        alive,
+                        vram_mb,
+                    });
+                    if let Some(w) = waker {
+                        w();
+                    }
+                });
+            }
         }
 
-        if !self.downloads_paused {
+        if !self.downloads_paused && !cfg!(test) {
+            let mut completed = false;
             if let Some(front) = self.download_queue.front_mut() {
-                if dt > 0.0 {
-                    front.downloaded_mb += (front.speed_mb_s * dt as f32) * 3.5;
-                    changed = true;
+                if !front.dispatched {
+                    front.dispatched = true;
+                    dispatch_real_download(front.appid, front.is_install);
                 }
-                if front.downloaded_mb >= front.total_mb {
-                    let done = self.download_queue.pop_front().unwrap();
-                    if let Some(g) = self.games.iter_mut().find(|g| g.appid == done.appid) {
-                        if done.is_install {
-                            g.storage_gb = (done.total_mb / 1024.0).max(1.2);
+                if (t - front.prev_poll_t) >= 1.0 {
+                    let elapsed = (t - front.prev_poll_t).max(0.5);
+                    let mp = poll_manifest_download_progress(front.appid);
+                    if mp.bytes_to_download > 0 {
+                        front.total_mb = (mp.bytes_to_download as f64 / 1_048_576.0) as f32;
+                        front.downloaded_mb = (mp.bytes_downloaded as f64 / 1_048_576.0) as f32;
+                        if mp.bytes_downloaded > 0 {
+                            front.saw_active_bytes = true;
                         }
-                        g.install_state = InstallState::Playable;
+                        if mp.bytes_downloaded >= front.prev_bytes && front.prev_bytes > 0 {
+                            let delta_mb =
+                                (mp.bytes_downloaded - front.prev_bytes) as f64 / 1_048_576.0;
+                            front.speed_mb_s = (delta_mb / elapsed) as f32;
+                        }
+                        front.prev_bytes = mp.bytes_downloaded;
                     }
-                    self.status_toast = Some((format!("{} ready to play", done.title), t + 3.2));
+                    front.prev_poll_t = t;
+                    // StateFlags == 4 (Fully Installed) with all bytes fetched completes the job
+                    if mp.installed_on_disk
+                        && mp.state_flags == 4
+                        && (front.saw_active_bytes || !front.is_install)
+                        && mp.bytes_to_download <= mp.bytes_downloaded
+                    {
+                        completed = true;
+                    }
                     changed = true;
                 }
+            }
+            if completed {
+                let done = self.download_queue.pop_front().unwrap();
+                if let Some(g) = self.games.iter_mut().find(|g| g.appid == done.appid) {
+                    if done.is_install && done.total_mb > 0.0 {
+                        g.storage_gb = (done.total_mb / 1024.0).max(0.1);
+                    }
+                    g.install_state = InstallState::Playable;
+                }
+                if let Some(next) = self.download_queue.front_mut() {
+                    if !next.dispatched {
+                        next.dispatched = true;
+                        dispatch_real_download(next.appid, next.is_install);
+                    }
+                } else if self.active_session.is_none() {
+                    std::thread::spawn(shutdown_steam_reclaim_vram);
+                }
+                self.status_toast = Some((format!("{} ready to play", done.title), t + 3.5));
+                changed = true;
             }
         }
 
@@ -999,10 +1394,14 @@ fn build_real_library(
         let cfg = app_configs.get(&appid);
         let ov = overrides.get(&appid);
 
-        let (is_native, ac_reason) = inspect_install_binary_and_ac(appid, &mf.install_path);
-        let engine_mode = match ac_reason {
-            Some(reason) => EngineMode::OfficialHeadless { reason },
-            None => EngineMode::ShimZeroMb,
+        let insp = inspect_install_binary_and_ac(appid, &mf.install_path);
+        let is_native = insp.is_native;
+        let engine_mode = if let Some(reason) = insp.steamstub_drm {
+            EngineMode::SteamStubRequired { reason }
+        } else if let Some(reason) = insp.anticheat {
+            EngineMode::AntiCheatOptionalOffline { reason }
+        } else {
+            EngineMode::ShimZeroMb
         };
 
         let runtime = ov
@@ -1056,7 +1455,8 @@ fn build_real_library(
             .enumerate()
             .map(|(i, r)| {
                 let id = (i + 1) as u32;
-                let emblem = generate_achievement_emblem(id, r.rarity_pct, r.unlocked);
+                let emblem = load_cached_achievement_icon(appid, &r.internal_name, r.unlocked)
+                    .unwrap_or_else(|| generate_achievement_emblem(id, r.rarity_pct, r.unlocked));
                 Achievement {
                     id,
                     internal_name: r.internal_name,
@@ -1069,7 +1469,18 @@ fn build_real_library(
             })
             .collect();
 
+        let cloud_report = inspect_steam_cloud_and_saves(
+            appid,
+            account_id32,
+            &mf.install_path,
+            &saves_path_str,
+            is_native,
+        );
+        let cloud_status = CloudStatus::from_raw(&cloud_report.state);
+        let cloud_detail = cloud_report.detail_note;
+
         let cached = fetch_cached_meta_only(appid);
+        let hltb_hours = fetch_cached_hltb_only(appid);
         let workshop_dir = mf
             .library_root
             .join("steamapps/workshop/content")
@@ -1096,10 +1507,12 @@ fn build_real_library(
             storage_gb,
             last_played,
             hours_played,
-            cloud_status: CloudStatus::Synced,
+            cloud_status,
+            cloud_detail,
             runtime,
             engine_mode,
             launch_options,
+            install_dir_name: mf.install_dir_name,
             game_path: game_path_str,
             saves_path: saves_path_str,
             mods_dir,
@@ -1107,7 +1520,7 @@ fn build_real_library(
                 "Installed locally in Steam library. Synopsis, live players, and global achievement rarity sync automatically on selection.".into()
             }),
             live_players: cached.live_players.unwrap_or(0),
-            hltb_hours: None,
+            hltb_hours,
             achievements,
             workshop_supported,
             mods: workshop_mods,
@@ -1128,6 +1541,7 @@ fn build_real_library(
         let cfg = app_configs.get(&appid);
         let ov = overrides.get(&appid);
         let cached = fetch_cached_meta_only(appid);
+        let hltb_hours = fetch_cached_hltb_only(appid);
         let mins = cfg
             .map(|c| c.playtime_mins)
             .filter(|&m| m > 0)
@@ -1156,10 +1570,12 @@ fn build_real_library(
             storage_gb: 0.0,
             last_played: "Not installed".into(),
             hours_played,
-            cloud_status: CloudStatus::Synced,
+            cloud_status: CloudStatus::LocalOnly,
+            cloud_detail: "Not installed locally".into(),
             runtime,
             engine_mode: EngineMode::ShimZeroMb,
             launch_options,
+            install_dir_name: String::new(),
             game_path: "Not installed locally".into(),
             saves_path: format!("~/.local/share/Steam/steamapps/compatdata/{appid}/pfx"),
             mods_dir: format!("~/.local/share/steam-rust/mods/{appid}"),
@@ -1167,7 +1583,7 @@ fn build_real_library(
                 "Owned in your Steam library (not currently installed on disk). Select to sync live store synopsis and artwork.".into()
             }),
             live_players: cached.live_players.unwrap_or(0),
-            hltb_hours: None,
+            hltb_hours,
             achievements: Vec::new(),
             workshop_supported: cached.has_workshop.unwrap_or(false),
             mods: Vec::new(),
@@ -1180,6 +1596,15 @@ fn build_real_library(
     }
 
     entries
+}
+
+fn fetch_cached_hltb_only(appid: u32) -> Option<f32> {
+    let p = crate::steam::app_cache_dir()
+        .join("hltb")
+        .join(format!("{appid}.txt"));
+    let raw = fs::read_to_string(p).ok()?;
+    let h = raw.trim().parse::<f32>().ok()?;
+    (h > 0.1).then_some(h)
 }
 
 fn fetch_cached_meta_only(appid: u32) -> CachedStoreMeta {
@@ -1199,15 +1624,22 @@ fn fetch_cached_meta_only(appid: u32) -> CachedStoreMeta {
         release_year,
         short_desc: (!desc.is_empty()).then_some(desc),
         live_players: None,
+        hltb_hours: None,
         has_workshop,
         global_rarities: Vec::new(),
+        api_achievements: Vec::new(),
         workshop_items: Vec::new(),
+        workshop_discover: Vec::new(),
+        art_updated: false,
     }
 }
 
 fn apply_workshop_meta(m: &mut WorkshopMod, wm: &crate::steam::WorkshopItemMeta) {
     if !wm.title.is_empty() {
         m.title = wm.title.clone();
+    }
+    if !wm.author.is_empty() {
+        m.author = wm.author.clone();
     }
     if !wm.category.is_empty() {
         m.category = wm.category.clone();
@@ -1229,47 +1661,55 @@ fn apply_workshop_meta(m: &mut WorkshopMod, wm: &crate::steam::WorkshopItemMeta)
 
 fn scan_subscribed_workshop_items(appid: u32, ws_dir: &PathBuf) -> Vec<WorkshopMod> {
     let mut out = Vec::new();
-    let Ok(rd) = fs::read_dir(ws_dir) else {
-        return out;
-    };
     let cached_ws = load_cached_workshop_details(appid);
-    for e in rd.flatten() {
-        let Some(id_str) = e.file_name().to_str().map(String::from) else {
-            continue;
+
+    let mut scan_dir = |dir: &PathBuf, enabled: bool| {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
         };
-        let Ok(wid) = id_str.parse::<u64>() else {
-            continue;
-        };
-        let p = e.path();
-        let bytes = fs::read_dir(&p)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|f| f.metadata().ok().map(|m| m.len()))
-            .sum::<u64>();
-        let size_mb = ((bytes / (1024 * 1024)) as u32).max(1);
-        let mut item = WorkshopMod {
-            id: wid,
-            title: format!("Workshop Item #{wid}"),
-            author: "Steam Workshop".into(),
-            category: "Subscribed Add-on".into(),
-            rating: "Syncing…".into(),
-            summary: format!("Downloaded Steam Workshop package for AppID {appid} stored in workshop/content/{appid}/{wid}."),
-            workshop_url: format!("https://steamcommunity.com/sharedfiles/filedetails/?id={wid}"),
-            size_mb,
-            subscribers: 0,
-            favorited: 0,
-            views: 0,
-            updated_label: "—".into(),
-            installed: true,
-            enabled: true,
-        };
-        if let Some(wm) = cached_ws.get(&wid) {
-            apply_workshop_meta(&mut item, wm);
+        for e in rd.flatten() {
+            let Some(id_str) = e.file_name().to_str().map(String::from) else {
+                continue;
+            };
+            let Ok(wid) = id_str.parse::<u64>() else {
+                continue;
+            };
+            let p = e.path();
+            let bytes = fs::read_dir(&p)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|f| f.metadata().ok().map(|m| m.len()))
+                .sum::<u64>();
+            let size_mb = ((bytes / (1024 * 1024)) as u32).max(1);
+            let mut item = WorkshopMod {
+                id: wid,
+                title: format!("Workshop Item #{wid}"),
+                author: "Steam Workshop".into(),
+                category: "Subscribed Add-on".into(),
+                rating: "Syncing…".into(),
+                summary: format!(
+                    "Downloaded Steam Workshop package for AppID {appid} stored in workshop/content/{appid}/{wid}."
+                ),
+                workshop_url: format!("https://steamcommunity.com/sharedfiles/filedetails/?id={wid}"),
+                size_mb,
+                subscribers: 0,
+                favorited: 0,
+                views: 0,
+                updated_label: "—".into(),
+                installed: true,
+                enabled,
+            };
+            if let Some(wm) = cached_ws.get(&wid) {
+                apply_workshop_meta(&mut item, wm);
+            }
+            out.push(item);
         }
-        out.push(item);
-    }
+    };
+
+    scan_dir(ws_dir, true);
+    scan_dir(&ws_dir.join(".disabled"), false);
     out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
     out
 }
@@ -1319,9 +1759,11 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             last_played: "Today".into(),
             hours_played: 84.6,
             cloud_status: CloudStatus::Synced,
+            cloud_detail: "Synced (fallback test entry)".into(),
             runtime: default_proton.clone(),
             engine_mode: EngineMode::ShimZeroMb,
             launch_options: "gamemoderun mangohud %command%".into(),
+            install_dir_name: "Sekiro".into(),
             game_path: "~/Games/Sekiro".into(),
             saves_path: "~/.local/share/Steam/steamapps/compatdata/814380/pfx".into(),
             mods_dir: "~/Games/Sekiro/mods".into(),
@@ -1370,9 +1812,11 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             last_played: "3 days ago".into(),
             hours_played: 162.4,
             cloud_status: CloudStatus::Synced,
+            cloud_detail: "Synced (fallback test entry)".into(),
             runtime: default_proton,
-            engine_mode: EngineMode::OfficialHeadless { reason: "Easy Anti-Cheat (EAC)" },
+            engine_mode: EngineMode::AntiCheatOptionalOffline { reason: "Easy Anti-Cheat (EAC)" },
             launch_options: String::new(),
+            install_dir_name: "ELDEN RING".into(),
             game_path: "~/Games/ELDEN RING".into(),
             saves_path: "~/.local/share/Steam/steamapps/compatdata/1245620/pfx".into(),
             mods_dir: "~/Games/ELDEN RING/mods".into(),
@@ -1402,9 +1846,11 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             last_played: "2 weeks ago".into(),
             hours_played: 118.0,
             cloud_status: CloudStatus::Synced,
+            cloud_detail: "Synced (fallback test entry)".into(),
             runtime: "Native Linux".into(),
             engine_mode: EngineMode::ShimZeroMb,
             launch_options: String::new(),
+            install_dir_name: "Terraria".into(),
             game_path: "~/Games/Terraria".into(),
             saves_path: "~/.local/share/Terraria".into(),
             mods_dir: "~/Games/Terraria/mods".into(),

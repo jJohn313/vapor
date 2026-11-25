@@ -57,6 +57,8 @@ pub struct LocalModEntry {
 pub struct WorkshopItemMeta {
     pub id: u64,
     pub title: String,
+    pub author: String,
+    pub creator_sid: String,
     pub description: String,
     pub file_size_bytes: u64,
     pub subscriptions: u32,
@@ -64,6 +66,37 @@ pub struct WorkshopItemMeta {
     pub views: u32,
     pub time_updated: u64,
     pub category: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BinaryInspection {
+    pub is_native: bool,
+    pub steamstub_drm: Option<&'static str>,
+    pub anticheat: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloudStateRaw {
+    Synced,
+    LocalOnly,
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct CloudSyncReport {
+    pub state: CloudStateRaw,
+    pub is_synced: bool,
+    pub will_uninstall_delete_saves: bool,
+    pub primary_save_dir: String,
+    pub detail_note: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ManifestProgress {
+    pub bytes_downloaded: u64,
+    pub bytes_to_download: u64,
+    pub state_flags: u32,
+    pub installed_on_disk: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -79,9 +112,13 @@ pub struct CachedStoreMeta {
     pub release_year: Option<u16>,
     pub short_desc: Option<String>,
     pub live_players: Option<u32>,
+    pub hltb_hours: Option<f32>,
     pub has_workshop: Option<bool>,
     pub global_rarities: Vec<(String, f32)>,
+    pub api_achievements: Vec<RawAchievement>,
     pub workshop_items: Vec<WorkshopItemMeta>,
+    pub workshop_discover: Vec<WorkshopItemMeta>,
+    pub art_updated: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -417,18 +454,29 @@ fn parse_compat_mapping(raw: &str, out: &mut HashMap<u32, LocalAppConfig>) {
 /// Inspect a game's installation folder to detect:
 /// 1. Native Linux ELF executable vs Windows PE `.exe`
 /// 2. Anti-cheat / SteamStub `.bind` DRM requiring Official Steam
-pub fn inspect_install_binary_and_ac(appid: u32, install_path: &Path) -> (bool, Option<&'static str>) {
+/// Smart binary & protection classifier:
+/// Distinguishes HARD Steam-binary blockers (Valve SteamStub `.bind` DRM, which crashes without
+/// the real Steam client) from ONLINE-ONLY Anti-Cheat (EAC / BattlEye / VAC), which can safely
+/// run offline single-player through the 0 MB Shim without triggering bans or online servers!
+pub fn inspect_install_binary_and_ac(appid: u32, install_path: &Path) -> BinaryInspection {
     const VAC_APPS: &[u32] = &[730, 240, 440, 570, 252490, 10, 20, 30, 40, 50, 60, 70, 80, 100];
-    if VAC_APPS.contains(&appid) {
-        return (true, Some("Valve Anti-Cheat (VAC)"));
-    }
+    let mut anticheat = if VAC_APPS.contains(&appid) {
+        Some("Valve Anti-Cheat (VAC)")
+    } else {
+        None
+    };
+    let mut steamstub_drm: Option<&'static str> = None;
+
     if !install_path.is_dir() {
-        return (false, None);
+        return BinaryInspection {
+            is_native: false,
+            steamstub_drm,
+            anticheat,
+        };
     }
 
     let mut found_elf = false;
     let mut found_exe = false;
-    let mut ac_reason: Option<&'static str> = None;
 
     let mut dirs_to_scan = vec![(install_path.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = dirs_to_scan.pop() {
@@ -447,10 +495,12 @@ pub fn inspect_install_binary_and_ac(appid: u32, install_path: &Path) -> (bool, 
                 .to_lowercase();
 
             if p.is_dir() {
-                if name_low == "easyanticheat" || name_low == "eac" {
-                    ac_reason = Some("Easy Anti-Cheat (EAC)");
+                if name_low == "easyanticheat" || name_low == "eac" || name_low == "easyanticheat_eos" {
+                    anticheat = Some("Easy Anti-Cheat (EAC)");
                 } else if name_low == "battleye" {
-                    ac_reason = Some("BattlEye Anti-Cheat");
+                    anticheat = Some("BattlEye Anti-Cheat");
+                } else if name_low.contains("gameguard") || name_low.contains("nprotect") {
+                    anticheat = Some("nProtect GameGuard");
                 } else if depth < 2
                     && !name_low.starts_with('.')
                     && name_low != "mono"
@@ -461,6 +511,12 @@ pub fn inspect_install_binary_and_ac(appid: u32, install_path: &Path) -> (bool, 
                 continue;
             }
 
+            if name_low.contains("easyanticheat") || name_low == "start_protected_game.exe" {
+                anticheat.get_or_insert("Easy Anti-Cheat (EAC)");
+            } else if name_low.contains("beservice") || name_low.contains("beclient") {
+                anticheat.get_or_insert("BattlEye Anti-Cheat");
+            }
+
             if name_low.ends_with(".exe")
                 && !name_low.contains("crash")
                 && !name_low.contains("redist")
@@ -468,8 +524,8 @@ pub fn inspect_install_binary_and_ac(appid: u32, install_path: &Path) -> (bool, 
                 && !name_low.contains("unins")
             {
                 found_exe = true;
-                if ac_reason.is_none() && pe_has_steamstub(&p) {
-                    ac_reason = Some("Valve SteamStub DRM");
+                if steamstub_drm.is_none() && pe_has_steamstub(&p) {
+                    steamstub_drm = Some("Valve SteamStub DRM");
                 }
             } else if name_low.ends_with(".x86_64") || name_low.ends_with(".x86") || !name_low.contains('.') {
                 if is_elf_binary(&p) {
@@ -480,7 +536,186 @@ pub fn inspect_install_binary_and_ac(appid: u32, install_path: &Path) -> (bool, 
     }
 
     let is_native = found_elf && !found_exe;
-    (is_native, ac_reason)
+    BinaryInspection {
+        is_native,
+        steamstub_drm,
+        anticheat,
+    }
+}
+
+/// Real Steam Cloud status & Save-Deletion Pre-Flight Inspector:
+/// Reads `~/.local/share/Steam/userdata/<uid>/<appid>/remotecache.vdf` AND recent lines
+/// of `~/.local/share/Steam/logs/cloud_log.txt` to report:
+/// 1. Real cloud sync status (`Synced`, `LocalOnly`, or `Failed(...)`)
+/// 2. Whether uninstalling the game will wipe local saves (inside Proton prefix or game dir)
+/// 3. Exact local save directory path so the user can back it up before uninstalling.
+pub fn inspect_steam_cloud_and_saves(
+    appid: u32,
+    account_id32: Option<u32>,
+    install_path: &Path,
+    saves_path: &str,
+    is_native: bool,
+) -> CloudSyncReport {
+    let uid = account_id32.unwrap_or(0);
+    let user_app_dir = steam_root()
+        .join("userdata")
+        .join(uid.to_string())
+        .join(appid.to_string());
+    let remotecache_path = user_app_dir.join("remotecache.vdf");
+
+    let mut save_files = 0usize;
+    let mut unsynced_files = 0usize;
+    let mut failed_files = 0usize;
+    let mut roots_seen: HashSet<u32> = HashSet::new();
+    let mut first_rel_path: Option<(u32, String)> = None;
+
+    if let Ok(raw) = fs::read_to_string(&remotecache_path) {
+        let mut cur_file: Option<String> = None;
+        let mut cur_root: u32 = 0;
+        let mut cur_syncstate: u32 = 1;
+        let mut cur_local: u64 = 0;
+        let mut cur_remote: u64 = 0;
+        let mut depth = 0i32;
+
+        for line in raw.lines() {
+            let t = line.trim();
+            if t == "{" {
+                depth += 1;
+                continue;
+            }
+            if t == "}" {
+                if depth == 2 {
+                    if let Some(fname) = cur_file.take() {
+                        save_files += 1;
+                        roots_seen.insert(cur_root);
+                        if first_rel_path.is_none() {
+                            first_rel_path = Some((cur_root, fname));
+                        }
+                        if cur_syncstate == 4 || cur_syncstate == 5 {
+                            failed_files += 1;
+                        } else if cur_syncstate != 1 || cur_local > cur_remote.saturating_add(15) {
+                            unsynced_files += 1;
+                        }
+                    }
+                    cur_root = 0;
+                    cur_syncstate = 1;
+                    cur_local = 0;
+                    cur_remote = 0;
+                }
+                depth -= 1;
+                continue;
+            }
+            let tokens = parse_vdf_quoted_tokens(t);
+            if depth == 1 && tokens.len() == 1 {
+                let k = &tokens[0];
+                if k != "ChangeNumber" && k != "OSType" && k != "AppID" {
+                    cur_file = Some(k.clone());
+                }
+            } else if depth == 2 && tokens.len() >= 2 {
+                match tokens[0].as_str() {
+                    "root" => cur_root = tokens[1].parse().unwrap_or(0),
+                    "syncstate" => cur_syncstate = tokens[1].parse().unwrap_or(1),
+                    "localtime" => cur_local = tokens[1].parse().unwrap_or(0),
+                    "remotetime" => cur_remote = tokens[1].parse().unwrap_or(0),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Check recent Steam cloud_log.txt for any explicit sync error/conflict on this AppID
+    let mut cloud_log_error: Option<String> = None;
+    let cloud_log = steam_root().join("logs/cloud_log.txt");
+    if let Ok(raw) = fs::read_to_string(cloud_log) {
+        let needle = format!("[AppID {appid}]");
+        for line in raw.lines().rev().take(350) {
+            if line.contains(&needle) {
+                let low = line.to_lowercase();
+                if low.contains("conflict") {
+                    cloud_log_error = Some("Cloud Save Conflict".to_string());
+                    break;
+                } else if low.contains("failed") || low.contains("error") {
+                    cloud_log_error = Some("Cloud Sync Failed".to_string());
+                    break;
+                } else if low.contains("file is in sync") || low.contains("already synced") {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Resolve concrete local save directory on disk
+    let primary_save_dir = if let Some((root_id, rel)) = first_rel_path {
+        let rel_dir = Path::new(&rel)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let pfx_user = PathBuf::from(saves_path).join("drive_c/users/steamuser");
+        let resolved = match root_id {
+            0 => user_app_dir.join("remote").join(&rel_dir),
+            1 => install_path.join(&rel_dir),
+            2 => pfx_user.join("Documents").join(&rel_dir),
+            4 => pfx_user.join("AppData/Roaming").join(&rel_dir),
+            5 | 12 => pfx_user.join("AppData/Local").join(&rel_dir),
+            9 => pfx_user.join("AppData/LocalLow").join(&rel_dir),
+            _ => PathBuf::from(saves_path),
+        };
+        if resolved.exists() {
+            resolved.to_string_lossy().into_owned()
+        } else {
+            saves_path.to_string()
+        }
+    } else {
+        saves_path.to_string()
+    };
+
+    // Uninstalling a Proton game deletes its `compatdata/<appid>/pfx` and game directory;
+    // saves inside `userdata/<uid>/<appid>/remote` (root 0) or native `~/.local/share` survive.
+    let stored_in_wiped_location = if !roots_seen.is_empty() {
+        roots_seen.iter().any(|&r| r != 0)
+    } else {
+        !is_native
+    };
+
+    let (state, is_synced, detail_note) = if let Some(err) = cloud_log_error {
+        (
+            CloudStateRaw::Failed(err.clone()),
+            false,
+            format!("{err} detected in cloud_log.txt"),
+        )
+    } else if failed_files > 0 {
+        (
+            CloudStateRaw::Failed("Sync Conflict".into()),
+            false,
+            format!("{failed_files} save file(s) failed Steam Cloud sync"),
+        )
+    } else if unsynced_files > 0 {
+        (
+            CloudStateRaw::Failed("Pending Upload".into()),
+            false,
+            format!("{unsynced_files} local save file(s) newer than Steam Cloud"),
+        )
+    } else if save_files > 0 {
+        (
+            CloudStateRaw::Synced,
+            true,
+            format!("Synced ({save_files} cloud file(s) verified in remotecache.vdf)"),
+        )
+    } else {
+        (
+            CloudStateRaw::LocalOnly,
+            false,
+            "No Steam Cloud remotecache found — saves are local only".to_string(),
+        )
+    };
+
+    CloudSyncReport {
+        state,
+        is_synced,
+        will_uninstall_delete_saves: stored_in_wiped_location,
+        primary_save_dir,
+        detail_note,
+    }
 }
 
 fn is_elf_binary(path: &Path) -> bool {
@@ -1004,8 +1239,8 @@ pub fn load_owned_games_catalog(steamid64: Option<u64>) -> Vec<OwnedGameStub> {
     out
 }
 
-fn read_optional_steam_api_key() -> Option<String> {
-    if let Ok(k) = std::env::var("STEAM_API_KEY") {
+pub fn read_config_key(key: &str) -> Option<String> {
+    if let Ok(k) = std::env::var(key) {
         let t = k.trim();
         if !t.is_empty() {
             return Some(t.to_string());
@@ -1015,11 +1250,12 @@ fn read_optional_steam_api_key() -> Option<String> {
         app_config_dir().join("config.env"),
         home_dir().join(".config/steam_tui/config.env"),
     ];
+    let prefix = format!("{key}=");
     for p in env_files {
         if let Ok(raw) = fs::read_to_string(p) {
             for line in raw.lines() {
                 let t = line.trim();
-                if let Some(rest) = t.strip_prefix("STEAM_API_KEY=") {
+                if let Some(rest) = t.strip_prefix(&prefix) {
                     let val = rest.trim().trim_matches('"').trim_matches('\'');
                     if !val.is_empty() {
                         return Some(val.to_string());
@@ -1029,6 +1265,14 @@ fn read_optional_steam_api_key() -> Option<String> {
         }
     }
     None
+}
+
+fn read_optional_steam_api_key() -> Option<String> {
+    read_config_key("STEAM_API_KEY")
+}
+
+pub fn read_steamgriddb_api_key() -> Option<String> {
+    read_config_key("STEAMGRIDDB_API_KEY")
 }
 
 fn parse_owned_cache_json(json: &str) -> Vec<OwnedGameStub> {
@@ -1114,23 +1358,55 @@ fn save_owned_cache_json(items: &[OwnedGameStub]) {
     let _ = fs::write(dir.join("owned_games.json"), buf);
 }
 
-/// Open official Steam Client login/main GUI so Valve handles credentials/2FA directly.
-/// Handles the case where headless `steam -silent -cef-disable-gpu` is already running in the background.
-pub fn launch_official_steam_login() {
-    let backend = home_dir().join(".local/bin/steam-tui-backend");
-    if backend.is_file() {
-        let _ = Command::new(&backend)
-            .arg("--open-gui")
-            .stdin(Stdio::null())
+/// Gracefully shut down Valve's Steam client and reclaim all GPU VRAM / RAM.
+pub fn shutdown_steam_reclaim_vram() {
+    let _ = Command::new("/usr/bin/steam")
+        .arg("-shutdown")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let still_up = Command::new("pgrep")
+            .args(["-x", "steam"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
-        return;
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !still_up {
+            break;
+        }
     }
+    // Reap any lingering steamwebhelper processes holding VRAM
+    let _ = Command::new("pkill")
+        .args(["-TERM", "-f", "steamwebhelper"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
 
-    // Standalone fallback when steam-tui-backend is not installed:
-    // If Steam is already running headless (`-silent`), shut it down cleanly before launching GUI.
-    std::thread::spawn(|| {
+/// Open official Steam Client login/main GUI so Valve handles credentials/2FA directly.
+/// Monitors ALL Steam GUI windows (both `"Sign in to Steam"` and `"Steam"`) and automatically
+/// shuts down Steam & reclaims GPU VRAM/RAM as soon as login finishes and the window closes.
+pub fn launch_official_steam_login(on_finished: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        let backend = home_dir().join(".local/bin/steam-tui-backend");
+        if backend.is_file() {
+            let _ = Command::new(&backend)
+                .arg("--open-gui")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            // Ensure Steam is fully closed & VRAM reclaimed even if login dialog closed early
+            shutdown_steam_reclaim_vram();
+            on_finished();
+            return;
+        }
+
+        // Standalone fallback: restart headless Steam into GUI, watch Hyprland steam windows, then shut down
         let headless_running = Command::new("pgrep")
             .args(["-f", "steam.*-silent"])
             .stdout(Stdio::null())
@@ -1138,27 +1414,8 @@ pub fn launch_official_steam_login() {
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-
         if headless_running {
-            let _ = Command::new("/usr/bin/steam")
-                .arg("-shutdown")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            for _ in 0..16 {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                let still_up = Command::new("pgrep")
-                    .args(["-x", "steam"])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if !still_up {
-                    break;
-                }
-            }
+            shutdown_steam_reclaim_vram();
         }
 
         let _ = Command::new("/usr/bin/steam")
@@ -1167,6 +1424,34 @@ pub fn launch_official_steam_login() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
+
+        let has_steam_gui = || -> bool {
+            Command::new("hyprctl")
+                .args(["-j", "clients"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|j| j.contains("\"class\": \"steam\"") || j.contains("\"class\":\"steam\""))
+                .unwrap_or(false)
+        };
+
+        // Wait up to 25s for Steam login or main window to appear
+        let mut appeared = false;
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if has_steam_gui() {
+                appeared = true;
+                break;
+            }
+        }
+        if appeared {
+            // Poll until user closes Steam login/main window
+            while has_steam_gui() {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        shutdown_steam_reclaim_vram();
+        on_finished();
     });
 }
 
@@ -1176,9 +1461,7 @@ pub fn dispatch_real_game_launch(appid: u32, use_shim: bool, offline: bool) -> R
     let backend = home_dir().join(".local/bin/steam-tui-backend");
     if backend.is_file() {
         let mut cmd = Command::new(&backend);
-        cmd.arg("--launch-and-monitor")
-            .arg(appid.to_string())
-            .arg("");
+        cmd.arg("--launch-and-monitor").arg(appid.to_string());
         if use_shim {
             cmd.arg("--shim");
         } else {
@@ -1203,6 +1486,7 @@ pub fn dispatch_real_game_launch(appid: u32, use_shim: bool, offline: bool) -> R
     }
     cmd.arg("-applaunch").arg(appid.to_string());
     let child = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1210,15 +1494,346 @@ pub fn dispatch_real_game_launch(appid: u32, use_shim: bool, offline: bool) -> R
     Ok(child.id())
 }
 
+/// Check whether a spawned game session (either its launcher PID or the game process itself)
+/// is still alive on Linux. Ignores zombie (`Z`) launcher processes.
+pub fn is_game_or_launcher_alive(child_pid: u32, appid: u32, install_dir_name: &str) -> bool {
+    // 1. Check launcher / backend PID in /proc
+    let stat_path = format!("/proc/{child_pid}/stat");
+    if let Ok(stat) = fs::read_to_string(&stat_path) {
+        if let Some(rp) = stat.rfind(')') {
+            let state = stat[rp + 1..].trim_start().chars().next().unwrap_or('Z');
+            if state != 'Z' && state != 'X' {
+                return true;
+            }
+        }
+    }
+
+    // 2. Check for any live Steam/Proton reaper or game process matching AppID
+    let appid_pat = format!("AppId={appid}");
+    if Command::new("pgrep")
+        .args(["-f", &appid_pat])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+
+    // 3. Check for any live process executing from the game's install directory
+    if !install_dir_name.is_empty() && install_dir_name.len() >= 4 {
+        let dir_pat = format!("steamapps/common/{install_dir_name}");
+        if Command::new("pgrep")
+            .args(["-f", &dir_pat])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Query real GPU VRAM usage (MB) from AMD sysfs or `nvidia-smi` (non-failing).
+pub fn query_gpu_vram_mb() -> u32 {
+    // AMD / Intel DRM sysfs
+    if let Ok(rd) = fs::read_dir("/sys/class/drm") {
+        for e in rd.flatten() {
+            let p = e.path().join("device/mem_info_vram_used");
+            if let Ok(raw) = fs::read_to_string(p) {
+                if let Ok(bytes) = raw.trim().parse::<u64>() {
+                    if bytes > 0 {
+                        return (bytes / (1024 * 1024)) as u32;
+                    }
+                }
+            }
+        }
+    }
+    // NVIDIA GPU
+    if let Ok(out) = Command::new("nvidia-smi")
+        .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
+        .output()
+    {
+        if out.status.success() {
+            if let Ok(s) = String::from_utf8(out.stdout) {
+                if let Some(first) = s.lines().next() {
+                    if let Ok(mb) = first.trim().parse::<u32>() {
+                        return mb;
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Force-stop an active game session, terminate its launcher/game processes, and shut down
+/// headless Steam if no downloads are active so GPU VRAM & RAM drop to 0 MB.
+pub fn stop_active_session_and_reclaim(
+    child_pid: u32,
+    appid: u32,
+    install_dir_name: String,
+    has_active_downloads: bool,
+) {
+    std::thread::spawn(move || {
+        let _ = Command::new("kill")
+            .args(["-TERM", &child_pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        let appid_pat = format!("AppId={appid}");
+        let _ = Command::new("pkill")
+            .args(["-TERM", "-f", &appid_pat])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        if !install_dir_name.is_empty() && install_dir_name.len() >= 4 {
+            let dir_pat = format!("steamapps/common/{install_dir_name}");
+            let _ = Command::new("pkill")
+                .args(["-TERM", "-f", &dir_pat])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(900));
+
+        // Escalate to SIGKILL if game process ignored SIGTERM
+        let _ = Command::new("pkill")
+            .args(["-KILL", "-f", &appid_pat])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        if !has_active_downloads {
+            shutdown_steam_reclaim_vram();
+        }
+    });
+}
+
+/// Trigger a real headless Steam download or update for `appid`.
+pub fn dispatch_real_download(appid: u32, is_install: bool) {
+    std::thread::spawn(move || {
+        let backend = home_dir().join(".local/bin/steam-tui-backend");
+        if backend.is_file() {
+            let flag = if is_install { "--install" } else { "--track-update" };
+            let _ = Command::new(&backend)
+                .args([flag, &appid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            return;
+        }
+        let arg = if is_install {
+            format!("steam://install/{appid}")
+        } else {
+            format!("+app_update {appid}")
+        };
+        let mut cmd = Command::new("/usr/bin/steam");
+        cmd.arg("-silent");
+        if is_install {
+            cmd.arg(arg);
+        } else {
+            cmd.arg("+app_update").arg(appid.to_string());
+        }
+        let _ = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    });
+}
+
+/// Poll real Steam download/update progress directly from `appmanifest_<appid>.acf`.
+pub fn poll_manifest_download_progress(appid: u32) -> ManifestProgress {
+    let fname = format!("appmanifest_{appid}.acf");
+    for lib in discover_library_folders() {
+        let p = lib.join("steamapps").join(&fname);
+        if let Ok(raw) = fs::read_to_string(&p) {
+            let mut mp = ManifestProgress {
+                installed_on_disk: true,
+                ..Default::default()
+            };
+            for line in raw.lines() {
+                let t = parse_vdf_quoted_tokens(line.trim());
+                if t.len() >= 2 {
+                    match t[0].as_str() {
+                        "BytesDownloaded" => mp.bytes_downloaded = t[1].parse().unwrap_or(0),
+                        "BytesToDownload" => mp.bytes_to_download = t[1].parse().unwrap_or(0),
+                        "StateFlags" => mp.state_flags = t[1].parse().unwrap_or(4),
+                        _ => {}
+                    }
+                }
+            }
+            return mp;
+        }
+    }
+    ManifestProgress::default()
+}
+
+/// Pause or stop an active Steam download; shuts down headless Steam when queue is emptied.
+pub fn pause_or_stop_download_on_steam(appid: u32, shutdown_if_idle: bool) {
+    std::thread::spawn(move || {
+        let _ = Command::new("/usr/bin/steam")
+            .args(["-silent", "+app_stop", &appid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if shutdown_if_idle {
+            shutdown_steam_reclaim_vram();
+        }
+    });
+}
+
+/// Trigger real Steam game uninstallation (only invoked AFTER the user confirms the Safe Uninstall
+/// Save-Backup Guard modal), then reclaims Steam RAM when idle.
+pub fn dispatch_real_uninstall(appid: u32) {
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let backend = home_dir().join(".local/bin/steam-tui-backend");
+        if backend.is_file() {
+            if let Ok(mut child) = Command::new(&backend)
+                .args(["--uninstall", &appid.to_string()])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(b"y\n");
+                }
+                let _ = child.wait();
+                shutdown_steam_reclaim_vram();
+                return;
+            }
+        }
+        let _ = Command::new("/usr/bin/steam")
+            .args(["-silent", "+app_uninstall", &appid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        shutdown_steam_reclaim_vram();
+    });
+}
+
+/// Locate the Steam Workshop content directory for `appid` across all mounted Steam libraries.
+pub fn find_workshop_dir(appid: u32) -> Option<PathBuf> {
+    for lib in discover_library_folders() {
+        let dir = lib
+            .join("steamapps/workshop/content")
+            .join(appid.to_string());
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// Enable/disable a Steam Workshop mod atomically on disk using `.disabled/<mod_id>` staging.
+pub fn toggle_workshop_mod_on_disk(
+    appid: u32,
+    mod_id: u64,
+    currently_enabled: bool,
+) -> Result<bool, String> {
+    let ws_dir = find_workshop_dir(appid)
+        .ok_or_else(|| format!("Workshop directory for AppID {appid} not found"))?;
+    let active = ws_dir.join(mod_id.to_string());
+    let disabled_dir = ws_dir.join(".disabled");
+    let disabled = disabled_dir.join(mod_id.to_string());
+
+    if currently_enabled {
+        fs::create_dir_all(&disabled_dir).map_err(|e| e.to_string())?;
+        if active.exists() {
+            fs::rename(&active, &disabled).map_err(|e| e.to_string())?;
+        }
+        Ok(false)
+    } else {
+        if disabled.exists() {
+            fs::rename(&disabled, &active).map_err(|e| e.to_string())?;
+        }
+        Ok(true)
+    }
+}
+
+/// Remove a downloaded Steam Workshop mod directory from disk (active or `.disabled/`).
+pub fn uninstall_workshop_mod_on_disk(appid: u32, mod_id: u64) -> Result<(), String> {
+    let ws_dir = find_workshop_dir(appid)
+        .ok_or_else(|| format!("Workshop directory for AppID {appid} not found"))?;
+    let active = ws_dir.join(mod_id.to_string());
+    let disabled = ws_dir.join(".disabled").join(mod_id.to_string());
+    if active.is_dir() {
+        fs::remove_dir_all(&active).map_err(|e| e.to_string())?;
+    } else if active.is_file() {
+        fs::remove_file(&active).map_err(|e| e.to_string())?;
+    }
+    if disabled.is_dir() {
+        fs::remove_dir_all(&disabled).map_err(|e| e.to_string())?;
+    } else if disabled.is_file() {
+        fs::remove_file(&disabled).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Install a Steam Workshop mod using `steamcmd` (if installed on PATH) or open its Steam
+/// Workshop page (`https://steamcommunity.com/sharedfiles/filedetails/?id=<mod_id>`).
+pub fn install_workshop_mod_real(appid: u32, mod_id: u64) -> &'static str {
+    let has_steamcmd = Command::new("which")
+        .arg("steamcmd")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if has_steamcmd {
+        std::thread::spawn(move || {
+            let _ = Command::new("steamcmd")
+                .args([
+                    "+login",
+                    "anonymous",
+                    "+workshop_download_item",
+                    &appid.to_string(),
+                    &mod_id.to_string(),
+                    "+quit",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        });
+        "Downloading Workshop mod via steamcmd"
+    } else {
+        open_path_or_url(&format!(
+            "https://steamcommunity.com/sharedfiles/filedetails/?id={mod_id}"
+        ));
+        "Opened Workshop item in browser to subscribe (install steamcmd for headless downloads)"
+    }
+}
+
 /// Fetch live player count, Store description/Workshop flag, global achievement rarity,
-/// official high-res CDN artwork (`library_hero.jpg` + `logo.png`), and subscribed Workshop
-/// item titles/telemetry (`ISteamRemoteStorage/GetPublishedFileDetails/v1/`) on a background thread.
+/// SteamGridDB preferred high-res Hero & Logo (with official Steam CDN fallback),
+/// HLTB completion hours, Steam Web API achievement schema/icons & Workshop Discover/authors.
 pub fn fetch_live_steam_telemetry(
     appid: u32,
+    title: &str,
+    steamid64: Option<u64>,
     need_art: bool,
     workshop_ids: &[u64],
 ) -> CachedStoreMeta {
     let mut meta = CachedStoreMeta::default();
+    let steam_api_key = read_optional_steam_api_key();
+    let sgdb_api_key = read_steamgriddb_api_key();
 
     // 1. Live Player Count (No API key required)
     if let Some(json) = curl_get(&format!(
@@ -1266,39 +1881,427 @@ pub fn fetch_live_steam_telemetry(
         }
     }
 
-    // 3. Global Achievement Rarity Percentages (No API key required)
+    // 3. HowLongToBeat Main Story completion hours (cached on disk)
+    meta.hltb_hours = fetch_hltb_hours(appid, title);
+
+    // 4. Global Achievement Rarity Percentages (No API key required)
     if let Some(json) = curl_get(&format!(
         "https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/?gameid={appid}"
     )) {
         meta.global_rarities = extract_achievement_rarities(&json);
     }
 
-    // 4. Real Steam Workshop Item Titles & Telemetry (No API key required)
-    if !workshop_ids.is_empty() {
-        meta.workshop_items = fetch_workshop_item_details(appid, workshop_ids);
+    // 5. Steam Web API: Achievement Schema + Real Icons + Player Unlocks (when STEAM_API_KEY is set)
+    if let Some(ref key) = steam_api_key {
+        meta.api_achievements = fetch_steam_api_achievements(appid, key, steamid64);
     }
 
-    // 5. Official Steam CDN High-Res Hero & Logo if missing locally
-    if need_art {
-        let art_dir = app_cache_dir().join("art").join(appid.to_string());
+    // 6. Real Steam Workshop Item Titles, Telemetry & Author Persona Names
+    if !workshop_ids.is_empty() {
+        let mut items = fetch_workshop_item_details(appid, workshop_ids);
+        if let Some(ref key) = steam_api_key {
+            hydrate_workshop_authors(&mut items, key);
+        }
+        meta.workshop_items = items;
+    }
+
+    // 7. Steam Workshop Discover Feed (top popular mods via IPublishedFileService when STEAM_API_KEY is set)
+    if meta.has_workshop.unwrap_or(false) || !workshop_ids.is_empty() {
+        if let Some(ref key) = steam_api_key {
+            let mut disc = fetch_workshop_discover_items(appid, key);
+            hydrate_workshop_authors(&mut disc, key);
+            meta.workshop_discover = disc;
+        }
+    }
+
+    // 8. Preferred Art Pipeline: SteamGridDB (if STEAMGRIDDB_API_KEY set) -> Official Steam CDN fallback
+    let art_dir = app_cache_dir().join("art").join(appid.to_string());
+    let has_sgdb = art_dir.join("sgdb_hero.png").is_file()
+        || art_dir.join("sgdb_hero.jpg").is_file()
+        || art_dir.join("sgdb_hero.webp").is_file();
+
+    if let Some(ref sgdb_key) = sgdb_api_key {
+        if !has_sgdb {
+            if fetch_steamgriddb_art(appid, sgdb_key, &art_dir) {
+                meta.art_updated = true;
+            }
+        }
+    }
+
+    if need_art && !meta.art_updated && !has_sgdb {
         let _ = fs::create_dir_all(&art_dir);
         let hero_dest = art_dir.join("library_hero.jpg");
-        if !hero_dest.is_file() {
-            let _ = curl_download(
+        if !hero_dest.is_file()
+            && curl_download(
                 &format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appid}/library_hero.jpg"),
                 &hero_dest,
-            );
+            )
+        {
+            meta.art_updated = true;
         }
         let logo_dest = art_dir.join("logo.png");
-        if !logo_dest.is_file() {
-            let _ = curl_download(
+        if !logo_dest.is_file()
+            && curl_download(
                 &format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appid}/logo.png"),
                 &logo_dest,
-            );
+            )
+        {
+            meta.art_updated = true;
         }
     }
 
     meta
+}
+
+/// Preferred high-res Hero + Transparent Logo fetcher via SteamGridDB v2 API.
+fn fetch_steamgriddb_art(appid: u32, api_key: &str, art_dir: &Path) -> bool {
+    let _ = fs::create_dir_all(art_dir);
+    let auth = format!("Authorization: Bearer {api_key}");
+    let mut downloaded = false;
+
+    // Fetch Hero banner
+    if let Some(json) = curl_get_with_headers(
+        &format!("https://www.steamgriddb.com/api/v2/heroes/steam/{appid}?limit=1"),
+        &[&auth, "User-Agent: steam-rust/0.1"],
+    ) {
+        if let Some(url) = extract_json_str(&json, "\"url\":\"") {
+            let ext = if url.ends_with(".webp") {
+                "webp"
+            } else if url.ends_with(".jpg") || url.ends_with(".jpeg") {
+                "jpg"
+            } else {
+                "png"
+            };
+            let dest = art_dir.join(format!("sgdb_hero.{ext}"));
+            if curl_download(&url, &dest) {
+                downloaded = true;
+            }
+        }
+    }
+
+    // Fetch Transparent Logo
+    if let Some(json) = curl_get_with_headers(
+        &format!("https://www.steamgriddb.com/api/v2/logos/steam/{appid}?limit=1"),
+        &[&auth, "User-Agent: steam-rust/0.1"],
+    ) {
+        if let Some(url) = extract_json_str(&json, "\"url\":\"") {
+            let ext = if url.ends_with(".webp") {
+                "webp"
+            } else {
+                "png"
+            };
+            let dest = art_dir.join(format!("sgdb_logo.{ext}"));
+            if curl_download(&url, &dest) {
+                downloaded = true;
+            }
+        }
+    }
+
+    downloaded
+}
+
+/// Live HowLongToBeat Main Story hours fetcher using HLTB's public `/api/search/site/init` +
+/// `/api/search/site` token handshake, cached under `~/.cache/steam-rust/hltb/<appid>.txt`.
+pub fn fetch_hltb_hours(appid: u32, title: &str) -> Option<f32> {
+    let cache_path = app_cache_dir().join("hltb").join(format!("{appid}.txt"));
+    if let Ok(raw) = fs::read_to_string(&cache_path) {
+        let t = raw.trim();
+        if t == "none" {
+            return None;
+        }
+        if let Ok(h) = t.parse::<f32>() {
+            return (h > 0.1).then_some(h);
+        }
+    }
+
+    let clean_title: String = title
+        .replace(['™', '®', '©', ':', '—', '–', '-'], " ")
+        .split_whitespace()
+        .take(5)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean_title.is_empty() {
+        return None;
+    }
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(1);
+
+    let ua = "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
+    let init_json = curl_get_with_headers(
+        &format!("https://howlongtobeat.com/api/search/site/init?t={ts}"),
+        &[ua, "Referer: https://howlongtobeat.com/", "Origin: https://howlongtobeat.com"],
+    )?;
+    let token = extract_json_str(&init_json, "\"token\":\"")?;
+    let terms: Vec<String> = clean_title
+        .split_whitespace()
+        .map(|w| format!("\"{}\"", w.replace('"', "")))
+        .collect();
+    let payload = format!(
+        r#"{{"searchType":"games","searchTerms":[{}],"searchPage":1,"size":5,"searchOptions":{{"games":{{"userId":0,"platform":"","sortCategory":"popular","rangeCategory":"main","rangeTime":{{"min":null,"max":null}},"gameplay":{{"perspective":"","flow":"","genre":"","difficulty":""}},"rangeYear":{{"min":"","max":""}},"modifier":""}},"users":{{"sortCategory":"postcount"}},"lists":{{"sortCategory":"follows"}},"filter":"","sort":0,"randomizer":0}},"useCache":true}}"#,
+        terms.join(",")
+    );
+
+    let auth_hdr = format!("x-auth-token: {token}");
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "5",
+            "-X",
+            "POST",
+            "-H",
+            ua,
+            "-H",
+            "Referer: https://howlongtobeat.com/",
+            "-H",
+            "Origin: https://howlongtobeat.com",
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            &auth_hdr,
+            "-d",
+            &payload,
+            "https://howlongtobeat.com/api/search/site",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let json = String::from_utf8(out.stdout).ok()?;
+    let comp_main_secs = extract_json_u32(&json, "\"comp_main\":")?;
+    let hours = comp_main_secs as f32 / 3600.0;
+    let _ = fs::create_dir_all(cache_path.parent().unwrap());
+    if hours > 0.1 {
+        let _ = fs::write(&cache_path, format!("{hours:.1}"));
+        Some(hours)
+    } else {
+        let _ = fs::write(&cache_path, "none");
+        None
+    }
+}
+
+/// Fetch real Steam achievement schema, real icon PNG/JPG URLs, and player unlock status via
+/// `ISteamUserStats/GetSchemaForGame/v2/` + `GetPlayerAchievements/v1/` (requires `STEAM_API_KEY`).
+fn fetch_steam_api_achievements(
+    appid: u32,
+    api_key: &str,
+    steamid64: Option<u64>,
+) -> Vec<RawAchievement> {
+    let mut unlocked_map: HashMap<String, bool> = HashMap::new();
+    if let Some(sid) = steamid64 {
+        if let Some(pjson) = curl_get(&format!(
+            "https://api.steampowered.com/ISteamUserStats/GetPlayerAchievements/v1/?key={api_key}&steamid={sid}&appid={appid}"
+        )) {
+            let mut rest = pjson.as_str();
+            while let Some(idx) = rest.find("\"apiname\":\"") {
+                let slice = &rest[idx..];
+                let end = slice.find('}').unwrap_or(slice.len());
+                let obj = &slice[..end];
+                rest = &slice[end..];
+                if let Some(name) = extract_json_str(obj, "\"apiname\":\"") {
+                    let achieved = extract_json_u32(obj, "\"achieved\":").unwrap_or(0) == 1;
+                    unlocked_map.insert(name.to_lowercase(), achieved);
+                }
+            }
+        }
+    }
+
+    let Some(sjson) = curl_get(&format!(
+        "https://api.steampowered.com/ISteamUserStats/GetSchemaForGame/v2/?key={api_key}&appid={appid}&l=english"
+    )) else {
+        return Vec::new();
+    };
+    let Some(ach_idx) = sjson.find("\"achievements\":[") else {
+        return Vec::new();
+    };
+    let mut rest = &sjson[ach_idx + 16..];
+    let icon_dir = app_cache_dir().join("ach_icons").join(appid.to_string());
+    let _ = fs::create_dir_all(&icon_dir);
+
+    let mut out = Vec::new();
+    let mut downloads_left = 24usize; // Keep background fetch crisp and fast
+    while let Some(idx) = rest.find("\"name\":\"") {
+        let slice = &rest[idx..];
+        let end = slice.find('}').unwrap_or(slice.len());
+        let obj = &slice[..end];
+        rest = &slice[end..];
+
+        let Some(internal_name) = extract_json_str(obj, "\"name\":\"") else {
+            continue;
+        };
+        let title = extract_json_str(obj, "\"displayName\":\"")
+            .map(|s| strip_html_entities(&s))
+            .unwrap_or_else(|| internal_name.clone());
+        let desc = extract_json_str(obj, "\"description\":\"")
+            .map(|s| strip_html_entities(&s))
+            .unwrap_or_else(|| "Hidden milestone".to_string());
+        let unlocked = unlocked_map
+            .get(&internal_name.to_lowercase())
+            .copied()
+            .unwrap_or(false);
+
+        if downloads_left > 0 {
+            let safe: String = internal_name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .collect();
+            let icon_url = if unlocked {
+                extract_json_str(obj, "\"icon\":\"")
+            } else {
+                extract_json_str(obj, "\"icongray\":\"")
+                    .or_else(|| extract_json_str(obj, "\"icon\":\""))
+            };
+            if let Some(url) = icon_url {
+                let suffix = if unlocked { "on" } else { "off" };
+                let dest = icon_dir.join(format!("{safe}_{suffix}.img"));
+                if !dest.is_file() {
+                    let _ = curl_download(&url, &dest);
+                    downloads_left -= 1;
+                }
+            }
+        }
+
+        out.push(RawAchievement {
+            internal_name,
+            title,
+            desc,
+            unlocked,
+            rarity_pct: 50.0,
+        });
+    }
+    out
+}
+
+/// Batch-resolve SteamID64 creators on Workshop items into real author persona names
+/// via `ISteamUser/GetPlayerSummaries/v2/` (requires `STEAM_API_KEY`).
+fn hydrate_workshop_authors(items: &mut [WorkshopItemMeta], api_key: &str) {
+    let mut unique_sids: Vec<String> = items
+        .iter()
+        .filter(|m| !m.creator_sid.is_empty() && m.author.is_empty())
+        .map(|m| m.creator_sid.clone())
+        .collect();
+    unique_sids.sort();
+    unique_sids.dedup();
+    if unique_sids.is_empty() {
+        return;
+    }
+
+    let mut names: HashMap<String, String> = HashMap::new();
+    for chunk in unique_sids.chunks(50) {
+        let joined = chunk.join(",");
+        if let Some(json) = curl_get(&format!(
+            "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/?key={api_key}&steamids={joined}"
+        )) {
+            let mut rest = json.as_str();
+            while let Some(idx) = rest.find("\"steamid\":\"") {
+                let slice = &rest[idx..];
+                let end = slice.find('}').unwrap_or(slice.len());
+                let obj = &slice[..end];
+                rest = &slice[end..];
+                if let (Some(sid), Some(persona)) = (
+                    extract_json_str(obj, "\"steamid\":\""),
+                    extract_json_str(obj, "\"personaname\":\""),
+                ) {
+                    names.insert(sid, strip_html_entities(&persona));
+                }
+            }
+        }
+    }
+
+    for item in items.iter_mut() {
+        if let Some(name) = names.get(&item.creator_sid) {
+            item.author = name.clone();
+        }
+    }
+}
+
+/// Query top popular Workshop mods for `appid` via `IPublishedFileService/QueryFiles/v1/`
+/// (requires `STEAM_API_KEY`) to populate the in-app Workshop Discover tab.
+fn fetch_workshop_discover_items(appid: u32, api_key: &str) -> Vec<WorkshopItemMeta> {
+    let url = format!(
+        "https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/?key={api_key}&query_type=1&page=1&numperpage=16&appid={appid}&return_details=true&return_tags=true&return_short_description=true"
+    );
+    let Some(json) = curl_get(&url) else {
+        return Vec::new();
+    };
+    parse_workshop_objects(&json)
+}
+
+fn parse_workshop_objects(json: &str) -> Vec<WorkshopItemMeta> {
+    let mut results = Vec::new();
+    let mut rest = json;
+    while let Some(idx) = rest.find("\"publishedfileid\":\"") {
+        let start = &rest[idx..];
+        let next_rel = start[19..].find("\"publishedfileid\":\"");
+        let obj = match next_rel {
+            Some(n) => &start[..19 + n],
+            None => start,
+        };
+        rest = match next_rel {
+            Some(n) => &start[19 + n..],
+            None => "",
+        };
+
+        let Some(id_str) = extract_json_str(obj, "\"publishedfileid\":\"") else {
+            continue;
+        };
+        let Ok(id) = id_str.parse::<u64>() else {
+            continue;
+        };
+        let Some(title) = extract_json_str(obj, "\"title\":\"") else {
+            continue;
+        };
+        if title.trim().is_empty() {
+            continue;
+        }
+        let creator_sid = extract_json_str(obj, "\"creator\":\"").unwrap_or_default();
+        let raw_desc = extract_json_str(obj, "\"short_description\":\"")
+            .or_else(|| extract_json_str(obj, "\"file_description\":\""))
+            .or_else(|| extract_json_str(obj, "\"description\":\""))
+            .unwrap_or_default();
+        let description = clean_workshop_bbcode(&raw_desc);
+        let file_size_bytes = extract_json_u64(obj, "\"file_size\":").unwrap_or(0);
+        let subscriptions = extract_json_u32(obj, "\"subscriptions\":").unwrap_or(0);
+        let favorited = extract_json_u32(obj, "\"favorited\":").unwrap_or(0);
+        let views = extract_json_u32(obj, "\"views\":").unwrap_or(0);
+        let time_updated = extract_json_u64(obj, "\"time_updated\":").unwrap_or(0);
+        let category = extract_json_str(obj, "\"tag\":\"")
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "Workshop Mod".to_string());
+
+        results.push(WorkshopItemMeta {
+            id,
+            title: strip_html_entities(title.trim()),
+            author: String::new(),
+            creator_sid,
+            description,
+            file_size_bytes,
+            subscriptions,
+            favorited,
+            views,
+            time_updated,
+            category,
+        });
+    }
+    results
+}
+
+fn curl_get_with_headers(url: &str, headers: &[&str]) -> Option<String> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSL", "--max-time", "5"]);
+    for h in headers {
+        cmd.arg("-H").arg(h);
+    }
+    cmd.arg(url);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
 }
 
 /// Load previously fetched Steam Workshop item metadata for `appid` from `~/.cache/steam-rust/workshop/<appid>.tsv`.
@@ -1309,21 +2312,28 @@ pub fn load_cached_workshop_details(appid: u32) -> HashMap<u64, WorkshopItemMeta
     };
     let mut map = HashMap::new();
     for line in raw.lines() {
-        let p: Vec<&str> = line.splitn(9, '\t').collect();
-        if p.len() == 9 {
+        let p: Vec<&str> = line.splitn(10, '\t').collect();
+        if p.len() >= 9 {
             if let Ok(id) = p[0].parse::<u64>() {
+                let (author, desc) = if p.len() == 10 {
+                    (p[8].to_string(), p[9].to_string())
+                } else {
+                    (String::new(), p[8].to_string())
+                };
                 map.insert(
                     id,
                     WorkshopItemMeta {
                         id,
                         title: p[1].to_string(),
+                        author,
+                        creator_sid: String::new(),
                         category: p[2].to_string(),
                         file_size_bytes: p[3].parse().unwrap_or(0),
                         subscriptions: p[4].parse().unwrap_or(0),
                         favorited: p[5].parse().unwrap_or(0),
                         views: p[6].parse().unwrap_or(0),
                         time_updated: p[7].parse().unwrap_or(0),
-                        description: p[8].to_string(),
+                        description: desc,
                     },
                 );
             }
@@ -1348,56 +2358,11 @@ pub fn fetch_workshop_item_details(appid: u32, ids: &[u64]) -> Vec<WorkshopItemM
         ) else {
             continue;
         };
+        results.extend(parse_workshop_objects(&json));
+    }
 
-        // Split on each `"publishedfileid":"` object
-        let mut rest = json.as_str();
-        while let Some(idx) = rest.find("\"publishedfileid\":\"") {
-            let start = &rest[idx..];
-            let next_rel = start[19..].find("\"publishedfileid\":\"");
-            let obj = match next_rel {
-                Some(n) => &start[..19 + n],
-                None => start,
-            };
-            rest = match next_rel {
-                Some(n) => &start[19 + n..],
-                None => "",
-            };
-
-            let Some(id_str) = extract_json_str(obj, "\"publishedfileid\":\"") else {
-                continue;
-            };
-            let Ok(id) = id_str.parse::<u64>() else {
-                continue;
-            };
-            let Some(title) = extract_json_str(obj, "\"title\":\"") else {
-                continue;
-            };
-            if title.trim().is_empty() {
-                continue;
-            }
-            let raw_desc = extract_json_str(obj, "\"description\":\"").unwrap_or_default();
-            let description = clean_workshop_bbcode(&raw_desc);
-            let file_size_bytes = extract_json_u64(obj, "\"file_size\":").unwrap_or(0);
-            let subscriptions = extract_json_u32(obj, "\"subscriptions\":").unwrap_or(0);
-            let favorited = extract_json_u32(obj, "\"favorited\":").unwrap_or(0);
-            let views = extract_json_u32(obj, "\"views\":").unwrap_or(0);
-            let time_updated = extract_json_u64(obj, "\"time_updated\":").unwrap_or(0);
-            let category = extract_json_str(obj, "\"tag\":\"")
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| "Workshop Mod".to_string());
-
-            results.push(WorkshopItemMeta {
-                id,
-                title: strip_html_entities(title.trim()),
-                description,
-                file_size_bytes,
-                subscriptions,
-                favorited,
-                views,
-                time_updated,
-                category,
-            });
-        }
+    if let Some(key) = read_optional_steam_api_key() {
+        hydrate_workshop_authors(&mut results, &key);
     }
 
     if !results.is_empty() {
@@ -1410,7 +2375,7 @@ pub fn fetch_workshop_item_details(appid: u32, ids: &[u64]) -> Vec<WorkshopItemM
         let mut lines = Vec::with_capacity(merged.len());
         for m in merged.values() {
             lines.push(format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 m.id,
                 m.title.replace(['\t', '\n', '\r'], " "),
                 m.category.replace(['\t', '\n', '\r'], " "),
@@ -1419,6 +2384,7 @@ pub fn fetch_workshop_item_details(appid: u32, ids: &[u64]) -> Vec<WorkshopItemM
                 m.favorited,
                 m.views,
                 m.time_updated,
+                m.author.replace(['\t', '\n', '\r'], " "),
                 m.description.replace(['\t', '\n', '\r'], " "),
             ));
         }

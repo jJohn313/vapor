@@ -147,12 +147,17 @@ pub fn view(s: &AppState) -> El {
         out = out.child(mod_full_page_sheet(s, gp));
     }
 
+    if s.uninstall_prompt.is_some() {
+        out = out.child(uninstall_confirm_modal(s, gp));
+    }
+
     out
 }
 
 fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
     let game = s.selected_game();
-    let shim_ok = matches!(game.engine_mode, EngineMode::ShimZeroMb);
+    let shim_ok = game.engine_mode.supports_shim();
+    let is_ac_offline = matches!(game.engine_mode, EngineMode::AntiCheatOptionalOffline { .. });
     let queue_pos = s.queue_position(game.appid);
 
     let title_el = if let Some(logo) = &game.logo {
@@ -196,15 +201,23 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
             })
             .press(palette::PRESS_WHITE)
             .on_press(move |s: &mut AppState| {
-                if matches!(s.games[idx].engine_mode, EngineMode::ShimZeroMb) {
+                if s.games[idx].engine_mode.supports_shim() {
                     s.launch_game(idx, false);
                 } else {
-                    s.toast("Protected by Anti-Cheat — launching via Official Steam".into());
+                    s.toast("Packed with Valve SteamStub DRM (.bind) — launching via Headless Steam".into());
                     s.launch_game(idx, true);
                 }
             })
             .child(svg(&icons::PLAY, 13.0, shim_fg))
-            .child(text("Play (Shim)").font(typo::CTA_LARGE).color(shim_fg))
+            .child(
+                text(if is_ac_offline {
+                    "Play (Shim · Offline)"
+                } else {
+                    "Play (Shim)"
+                })
+                .font(typo::CTA_LARGE)
+                .color(shim_fg),
+            )
             .child(
                 row()
                     .px(7.0)
@@ -599,17 +612,11 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
     let (cloud_txt, cloud_col) = if s.offline_mode {
         ("Paused (Offline Mode)".to_string(), palette::UPDATE_AMBER)
     } else {
-        match game.cloud_status {
-            CloudStatus::Synced => (
-                "Synced · Pre/Post-Game Cloud Hook Active".to_string(),
-                palette::PLAYABLE_GREEN,
-            ),
-            CloudStatus::LocalOnly => (
-                "Local Saves Only (Shared with Shim)".to_string(),
-                palette::TEXT_SECONDARY,
-            ),
+        match &game.cloud_status {
+            CloudStatus::Synced => (game.cloud_detail.clone(), palette::PLAYABLE_GREEN),
+            CloudStatus::LocalOnly => (game.cloud_detail.clone(), palette::TEXT_SECONDARY),
             CloudStatus::Failed { reason } => (
-                format!("Failed ({reason}) — Click to retry sync"),
+                format!("Failed ({reason}) — {}", game.cloud_detail),
                 palette::DANGER_RED,
             ),
         }
@@ -621,12 +628,17 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
         cloud_col,
         None,
         move |s: &mut AppState| {
-            if s.games[idx].cloud_status.is_failed() {
-                s.games[idx].cloud_status = CloudStatus::Synced;
-                s.toast("Re-synchronized Steam Cloud saves".into());
-            } else {
-                s.toast("Verified Steam Cloud save state".into());
-            }
+            let uid = s.active_account().map(|a| a.account_id32);
+            let report = crate::steam::inspect_steam_cloud_and_saves(
+                s.games[idx].appid,
+                uid,
+                &crate::model::expand_tilde(&s.games[idx].game_path),
+                &s.games[idx].saves_path,
+                s.games[idx].is_native_linux,
+            );
+            s.games[idx].cloud_status = CloudStatus::from_raw(&report.state);
+            s.games[idx].cloud_detail = report.detail_note.clone();
+            s.toast(format!("Cloud check: {}", report.detail_note));
         },
     ));
 
@@ -636,7 +648,8 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
         .unwrap_or_else(|| "—".to_string());
     let engine_str = match game.engine_mode {
         EngineMode::ShimZeroMb => "0 MB Shim",
-        EngineMode::OfficialHeadless { .. } => "Headless Steam",
+        EngineMode::AntiCheatOptionalOffline { .. } => "Shim (SP) / Steam",
+        EngineMode::SteamStubRequired { .. } => "Headless Steam",
     };
 
     let mut right = col()
@@ -1074,8 +1087,8 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                             .child(
                                 text(if m.subscribers > 0 {
                                     format!(
-                                        "{}  ·  {} MB  ·  Updated {}",
-                                        m.category, m.size_mb, m.updated_label
+                                        "{}  ·  by {}  ·  {} MB  ·  Updated {}",
+                                        m.category, m.author, m.size_mb, m.updated_label
                                     )
                                 } else {
                                     format!(
@@ -1166,8 +1179,8 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
             .child(
                 text(if m.subscribers > 0 || m.views > 0 {
                     format!(
-                        "ID {}  ·  {} Views  ·  {} Favorites  ·  Updated {}",
-                        m.id,
+                        "by {}  ·  {} Views  ·  {} Favorites  ·  Updated {}",
+                        m.author,
                         format_players(m.views),
                         format_players(m.favorited),
                         m.updated_label
@@ -1546,6 +1559,246 @@ fn mod_full_page_sheet(s: &AppState, gp: GamePalette) -> El {
         .fill(rgba(5, 7, 11, 182))
         .center()
         .child(sheet)
+}
+
+/// Safe Uninstall Pre-Flight Modal:
+/// Checks (1) Was the savefile synced to Steam Cloud? and (2) Will uninstallation delete local saves?
+/// If unsynced & at risk, points the user directly to the save folder with a one-click Open button
+/// so they can back it up before clicking Continue & Uninstall.
+fn uninstall_confirm_modal(s: &AppState, gp: GamePalette) -> El {
+    let Some(prompt) = &s.uninstall_prompt else {
+        return el();
+    };
+    let r = &prompt.report;
+    let needs_backup = !r.is_synced && r.will_uninstall_delete_saves;
+    let save_dir = r.primary_save_dir.clone();
+
+    let (sync_label, sync_col) = if r.is_synced {
+        ("YES — Steam Cloud Synced", palette::PLAYABLE_GREEN)
+    } else {
+        ("NO — Not Synced to Steam Cloud", palette::DANGER_RED)
+    };
+    let (wipe_label, wipe_col) = if r.will_uninstall_delete_saves {
+        (
+            "YES — Saves live inside Proton prefix / game folder and WILL be deleted",
+            if r.is_synced {
+                palette::UPDATE_AMBER
+            } else {
+                palette::DANGER_RED
+            },
+        )
+    } else {
+        (
+            "NO — Saves live safely in Steam userdata / home directory",
+            palette::PLAYABLE_GREEN,
+        )
+    };
+
+    let mut card = col()
+        .key("uninstall-guard-card")
+        .w(600.0)
+        .padding(24.0)
+        .gap(14.0)
+        .radius(14.0)
+        .fill(gp.glass_strong)
+        .border_gradient(
+            1.5,
+            if needs_backup {
+                palette::DANGER_RED
+            } else {
+                gp.primary.alpha(0.75)
+            },
+            gp.secondary.alpha(0.45),
+        )
+        .backdrop_blur(22.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    row()
+                        .gap(10.0)
+                        .center_y()
+                        .child(svg(
+                            &icons::TRASH,
+                            16.0,
+                            if needs_backup {
+                                palette::DANGER_RED
+                            } else {
+                                gp.primary
+                            },
+                        ))
+                        .child(
+                            text(format!(
+                                "UNINSTALL {} ({:.1} GB)",
+                                prompt.title.to_uppercase(),
+                                prompt.storage_gb
+                            ))
+                            .font(typo::LABEL)
+                            .color(if needs_backup {
+                                palette::DANGER_RED
+                            } else {
+                                gp.primary
+                            }),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("close-uninstall-modal")
+                        .padding(6.0)
+                        .radius(6.0)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.uninstall_prompt = None)
+                        .child(svg(&icons::CLOSE, 13.0, palette::TEXT_SECONDARY)),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        // Check 1: Cloud Sync Status
+        .child(
+            col()
+                .gap(4.0)
+                .child(
+                    text("1. WAS THE SAVE FILE SYNCED TO STEAM CLOUD?")
+                        .font(typo::LABEL)
+                        .color(palette::TEXT_MUTED),
+                )
+                .child(text(sync_label).font(typo::ROW_TITLE_ACTIVE).color(sync_col))
+                .child(
+                    text(r.detail_note.clone())
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT_SECONDARY)
+                        .wrap(),
+                ),
+        )
+        // Check 2: Will uninstall delete it?
+        .child(
+            col()
+                .gap(4.0)
+                .child(
+                    text("2. WILL UNINSTALLATION DELETE LOCAL SAVE FILES?")
+                        .font(typo::LABEL)
+                        .color(palette::TEXT_MUTED),
+                )
+                .child(text(wipe_label).font(typo::ROW_TITLE_ACTIVE).color(wipe_col)),
+        );
+
+    if needs_backup || r.will_uninstall_delete_saves {
+        let dir_for_btn = save_dir.clone();
+        card = card.child(
+            col()
+                .w_full()
+                .padding(14.0)
+                .gap(10.0)
+                .radius(10.0)
+                .fill(if needs_backup {
+                    palette::DANGER_RED_BG
+                } else {
+                    rgba(0, 0, 0, 55)
+                })
+                .border(
+                    1.0,
+                    if needs_backup {
+                        palette::DANGER_RED.alpha(0.6)
+                    } else {
+                        palette::HAIRLINE
+                    },
+                )
+                .child(
+                    text(if needs_backup {
+                        "BACKUP RECOMMENDED BEFORE CONTINUING"
+                    } else {
+                        "LOCAL SAVE LOCATION (VERIFIED SYNCED)"
+                    })
+                    .font(typo::LABEL)
+                    .color(if needs_backup {
+                        palette::DANGER_RED
+                    } else {
+                        gp.secondary
+                    }),
+                )
+                .child(
+                    text(save_dir)
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT)
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate_middle(),
+                )
+                .child(
+                    row()
+                        .key("btn-open-backup-saves")
+                        .px(14.0)
+                        .py(7.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(gp.glass_strong)
+                        .border(1.0, gp.primary.alpha(0.6))
+                        .hover(gp.accent_soft)
+                        .on_press(move |s: &mut AppState| {
+                            s.open_folder(&dir_for_btn, "save folder for backup")
+                        })
+                        .child(svg(&icons::FOLDER, 13.0, gp.primary))
+                        .child(
+                            text("Open Save Folder to Back Up")
+                                .font(typo::BUTTON)
+                                .color(palette::TEXT),
+                        )
+                        .child(svg(&icons::EXTERNAL, 11.0, gp.primary)),
+                ),
+        );
+    }
+
+    card = card
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(10.0)
+                .child(
+                    row()
+                        .key("btn-cancel-uninstall")
+                        .h(40.0)
+                        .px(16.0)
+                        .center()
+                        .radius(8.0)
+                        .fill(gp.glass)
+                        .border(1.0, palette::HAIRLINE)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.uninstall_prompt = None)
+                        .child(text("Cancel").font(typo::BUTTON).color(palette::TEXT)),
+                )
+                .child(
+                    row()
+                        .key("btn-confirm-uninstall")
+                        .h(40.0)
+                        .px(18.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(8.0)
+                        .fill(palette::DANGER_RED)
+                        .hover(palette::DANGER_RED.alpha(0.85))
+                        .on_press(|s: &mut AppState| s.confirm_uninstall_game())
+                        .child(svg(&icons::TRASH, 13.0, rgba(10, 12, 16, 255)))
+                        .child(
+                            text(if needs_backup {
+                                "I Backed Up — Continue & Delete Game"
+                            } else {
+                                "Continue & Uninstall"
+                            })
+                            .font(typo::BUTTON)
+                            .color(rgba(10, 12, 16, 255)),
+                        ),
+                ),
+        );
+
+    el().key("uninstall-guard-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(rgba(5, 7, 11, 190))
+        .center()
+        .child(card)
 }
 
 /// Tab 3: Achievements View — every achievement displays its 48x48 artwork/symbol emblem box

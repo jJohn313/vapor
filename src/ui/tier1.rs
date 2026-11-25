@@ -202,7 +202,7 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
         let mut item = row()
             .key(format!("game-row-{}", game.appid))
             .w_full()
-            .h(34.0)
+            .h(38.0)
             .px(10.0)
             .gap(8.0)
             .center_y()
@@ -257,14 +257,14 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
         .child(text("Update").font(typo::MONO_SM).color(palette::TEXT_MUTED))
         .child(spacer())
         .child(
-            text("2× click / Enter Expand")
+            text("Enter / 2× Expand")
                 .font(typo::MONO_SM)
                 .color(palette::TEXT_MUTED),
         );
 
     col()
         .key("left-pane")
-        .w(296.0)
+        .w(316.0)
         .h_full()
         .px(16.0)
         .py(16.0)
@@ -377,8 +377,9 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
     };
 
     let engine_tag = match game.engine_mode {
-        EngineMode::ShimZeroMb => "0 MB Shim",
-        EngineMode::OfficialHeadless { reason } => reason,
+        EngineMode::ShimZeroMb => "0 MB Shim".to_string(),
+        EngineMode::AntiCheatOptionalOffline { reason } => format!("0 MB Shim (SP) · {reason}"),
+        EngineMode::SteamStubRequired { reason } => reason.to_string(),
     };
 
     let hero_stage = el()
@@ -656,12 +657,12 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
     };
 
     let (cloud_str, cloud_col) = if s.offline_mode {
-        ("Offline", palette::UPDATE_AMBER)
+        ("Offline".to_string(), palette::UPDATE_AMBER)
     } else {
-        match game.cloud_status {
-            CloudStatus::Synced => ("Synced", palette::PLAYABLE_GREEN),
-            CloudStatus::LocalOnly => ("Local Only", palette::TEXT_SECONDARY),
-            CloudStatus::Failed { reason } => (reason, palette::DANGER_RED),
+        match &game.cloud_status {
+            CloudStatus::Synced => ("Synced".to_string(), palette::PLAYABLE_GREEN),
+            CloudStatus::LocalOnly => ("Local Only".to_string(), palette::TEXT_SECONDARY),
+            CloudStatus::Failed { reason } => (reason.clone(), palette::DANGER_RED),
         }
     };
 

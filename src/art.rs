@@ -137,10 +137,10 @@ pub fn find_in_librarycache(appid: u32, filenames: &[&str]) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let home_path = PathBuf::from(&home);
 
-    // Check both Steam's librarycache and our downloaded CDN cache
+    // Prefer SteamGridDB / downloaded high-res cache first, then Steam's local librarycache
     let bases = [
-        home_path.join(".local/share/Steam/appcache/librarycache"),
         home_path.join(".cache/steam-rust/art"),
+        home_path.join(".local/share/Steam/appcache/librarycache"),
     ];
 
     for base in &bases {
@@ -171,6 +171,9 @@ fn try_load_steam_hero(appid: u32, fallback_colors: [[u8; 3]; 3]) -> Option<(Pix
     let path = find_in_librarycache(
         appid,
         &[
+            "sgdb_hero.png",
+            "sgdb_hero.jpg",
+            "sgdb_hero.webp",
             "library_hero_2x.jpg",
             "library_hero.jpg",
             "library_header.jpg",
@@ -194,8 +197,51 @@ fn try_load_steam_hero(appid: u32, fallback_colors: [[u8; 3]; 3]) -> Option<(Pix
 }
 
 fn try_load_steam_logo(appid: u32) -> Option<Pixels> {
-    let path = find_in_librarycache(appid, &["logo_2x.png", "logo.png"])?;
+    let path = find_in_librarycache(
+        appid,
+        &[
+            "sgdb_logo.png",
+            "sgdb_logo.webp",
+            "logo_2x.png",
+            "logo.png",
+        ],
+    )?;
     load_transparent_logo(&path)
+}
+
+/// Load a real Steam achievement icon from `~/.cache/steam-rust/ach_icons/<appid>/<name>.img`
+/// if downloaded via `ISteamUserStats/GetSchemaForGame/v2/`.
+pub fn load_cached_achievement_icon(appid: u32, internal_name: &str, unlocked: bool) -> Option<Pixels> {
+    let home = std::env::var_os("HOME")?;
+    let safe: String = internal_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let suffix = if unlocked { "on" } else { "off" };
+    let dir = PathBuf::from(home)
+        .join(".cache/steam-rust/ach_icons")
+        .join(appid.to_string());
+    let path = dir.join(format!("{safe}_{suffix}.img"));
+    let fallback_path = dir.join(format!("{safe}_on.img"));
+    let chosen = if path.is_file() {
+        path
+    } else if fallback_path.is_file() {
+        fallback_path
+    } else {
+        return None;
+    };
+    let img = image::ImageReader::open(chosen)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
+    let rgba = img
+        .resize_exact(48, 48, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    let p = Pixels::new();
+    p.set(rgba.width(), rgba.height(), rgba.into_raw());
+    Some(p)
 }
 
 fn load_transparent_logo(path: &Path) -> Option<Pixels> {

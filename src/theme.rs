@@ -135,18 +135,18 @@ pub mod typo {
     const SANS_FAM: Family = Family::Named("Inter, Noto Sans, Sans");
     const MONO_FAM: Family = Family::Named("JetBrainsMono Nerd Font, Iosevka, ui-monospace, Monospace");
 
-    pub const HERO_DISPLAY: TextStyle = TextStyle::new(34.0, 750.0).family(DISPLAY_FAM).tracking(-0.4);
-    pub const DETAIL_DISPLAY: TextStyle = TextStyle::new(38.0, 780.0).family(DISPLAY_FAM).tracking(-0.5);
-    pub const STAT_BIG: TextStyle = TextStyle::new(20.0, 700.0).family(DISPLAY_FAM).tracking(-0.2);
-    pub const STAT_MED: TextStyle = TextStyle::new(15.0, 650.0).family(DISPLAY_FAM);
-    pub const TAB_TITLE: TextStyle = TextStyle::new(13.5, 650.0).family(SANS_FAM).tracking(0.2);
-    pub const ROW_TITLE: TextStyle = TextStyle::new(13.5, 480.0).family(SANS_FAM);
-    pub const ROW_TITLE_ACTIVE: TextStyle = TextStyle::new(13.5, 660.0).family(SANS_FAM);
-    pub const BODY: TextStyle = TextStyle::new(13.0, 420.0).family(SANS_FAM).lh(20.0);
-    pub const LABEL: TextStyle = TextStyle::new(10.5, 650.0).family(SANS_FAM).tracking(0.8);
-    pub const BADGE: TextStyle = TextStyle::new(10.5, 700.0).family(MONO_FAM).tracking(0.35);
-    pub const MONO: TextStyle = TextStyle::new(11.5, 520.0).family(MONO_FAM);
-    pub const MONO_SM: TextStyle = TextStyle::new(10.5, 500.0).family(MONO_FAM);
-    pub const CTA_LARGE: TextStyle = TextStyle::new(14.5, 700.0).family(DISPLAY_FAM).tracking(0.2);
-    pub const BUTTON: TextStyle = TextStyle::new(12.5, 630.0).family(SANS_FAM);
+    pub const HERO_DISPLAY: TextStyle = TextStyle::new(38.0, 750.0).family(DISPLAY_FAM).tracking(-0.4);
+    pub const DETAIL_DISPLAY: TextStyle = TextStyle::new(42.0, 780.0).family(DISPLAY_FAM).tracking(-0.5);
+    pub const STAT_BIG: TextStyle = TextStyle::new(23.0, 700.0).family(DISPLAY_FAM).tracking(-0.2);
+    pub const STAT_MED: TextStyle = TextStyle::new(17.0, 650.0).family(DISPLAY_FAM);
+    pub const TAB_TITLE: TextStyle = TextStyle::new(15.0, 650.0).family(SANS_FAM).tracking(0.2);
+    pub const ROW_TITLE: TextStyle = TextStyle::new(15.0, 480.0).family(SANS_FAM);
+    pub const ROW_TITLE_ACTIVE: TextStyle = TextStyle::new(15.0, 660.0).family(SANS_FAM);
+    pub const BODY: TextStyle = TextStyle::new(14.5, 420.0).family(SANS_FAM).lh(22.0);
+    pub const LABEL: TextStyle = TextStyle::new(11.5, 650.0).family(SANS_FAM).tracking(0.8);
+    pub const BADGE: TextStyle = TextStyle::new(11.5, 700.0).family(MONO_FAM).tracking(0.35);
+    pub const MONO: TextStyle = TextStyle::new(13.0, 520.0).family(MONO_FAM);
+    pub const MONO_SM: TextStyle = TextStyle::new(12.0, 500.0).family(MONO_FAM);
+    pub const CTA_LARGE: TextStyle = TextStyle::new(16.0, 700.0).family(DISPLAY_FAM).tracking(0.2);
+    pub const BUTTON: TextStyle = TextStyle::new(14.0, 630.0).family(SANS_FAM);
 }

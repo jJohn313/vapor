@@ -6,7 +6,7 @@ description = "Lean, anti-clutter Steam library UI built in Rust with Rune"
 
 [dependencies]
 rune = { path = "../rune/crates/rune" }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 [patch.crates-io]
 wgpu-hal = { path = "../rune/vendor/wgpu-hal" }

@@ -33,7 +33,9 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
     match ev.key {
         Key::Escape => {
-            if s.account_modal_open {
+            if s.uninstall_prompt.is_some() {
+                s.uninstall_prompt = None;
+            } else if s.account_modal_open {
                 s.account_modal_open = false;
             } else if s.mod_page_open {
                 s.mod_page_open = false;
@@ -88,10 +90,19 @@ fn main() {
                 .take(3)
                 .collect();
             for &idx in &upd_indices {
-                s.enqueue_download(idx);
-            }
-            if let Some(front) = s.download_queue.front_mut() {
-                front.downloaded_mb = front.total_mb * 0.46;
+                let g = &s.games[idx];
+                s.download_queue.push_back(model::DownloadJob {
+                    appid: g.appid,
+                    title: g.title.clone(),
+                    downloaded_mb: 822.0,
+                    total_mb: 1777.0,
+                    speed_mb_s: 82.0,
+                    is_install: matches!(g.install_state, model::InstallState::Uninstalled { .. }),
+                    dispatched: true,
+                    prev_bytes: 0,
+                    prev_poll_t: 0.0,
+                    saw_active_bytes: true,
+                });
             }
             if let Some(&first) = upd_indices.first() {
                 s.select_game(first);
@@ -112,6 +123,28 @@ fn main() {
                 .unwrap_or(0);
             s.open_tier2(idx);
             s.detail_tab = DetailTab::Overview;
+            // Synchronously hydrate live telemetry (SteamGridDB + HLTB + real achievement icons) for verification
+            let appid = s.games[idx].appid;
+            let title = s.games[idx].title.clone();
+            let sid = s.active_account().map(|a| a.steamid64);
+            let meta = steam::fetch_live_steam_telemetry(appid, &title, sid, true, &[]);
+            if let Some(p) = meta.live_players {
+                s.games[idx].live_players = p;
+            }
+            if let Some(h) = meta.hltb_hours {
+                s.games[idx].hltb_hours = Some(h);
+            }
+            for a in &mut s.games[idx].achievements {
+                if let Some(icon) = art::load_cached_achievement_icon(appid, &a.internal_name, a.unlocked) {
+                    a.emblem = icon;
+                }
+            }
+            let refreshed = art::load_game_art(appid, [[22, 13, 15], [88, 30, 34], [244, 143, 86]], 1);
+            s.games[idx].banner = refreshed.banner;
+            if refreshed.logo.is_some() {
+                s.games[idx].logo = refreshed.logo;
+            }
+            s.games[idx].palette = refreshed.palette;
             s.aurora_colors = s.games[idx].palette.aurora_rgb;
             let gp = s.games[idx].palette;
             art::update_aurora_surface(
@@ -138,6 +171,9 @@ fn main() {
                     if let Some(m) = s.games[idx].mods.iter_mut().find(|m| m.id == wm.id) {
                         if !wm.title.is_empty() {
                             m.title = wm.title.clone();
+                        }
+                        if !wm.author.is_empty() {
+                            m.author = wm.author.clone();
                         }
                         if !wm.category.is_empty() {
                             m.category = wm.category.clone();
@@ -178,6 +214,15 @@ fn main() {
             s.open_tier2(0);
             s.detail_tab = DetailTab::Workshop;
             s.mod_page_open = true;
+        }),
+        ("tier2-uninstall-guard", |s| {
+            let idx = s
+                .games
+                .iter()
+                .position(|g| g.appid == 814380)
+                .unwrap_or(0);
+            s.open_tier2(idx);
+            s.uninstall_game(idx);
         }),
         ("tier2-achievements", |s| {
             s.open_tier2(0);
