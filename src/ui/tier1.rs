@@ -5,7 +5,8 @@ use crate::model::{
 use crate::theme::{GamePalette, palette, rgba, typo};
 use crate::ui::top_bar::top_strip;
 use rune::{
-    Color, El, ScrollSpec, Spring, SurfaceFit, Transition, col, el, row, spacer, text, text_input,
+    Color, El, ScrollSpec, Spring, SpringPair, SurfaceFit, Transition, col, el, row, spacer, text,
+    text_input,
 };
 
 pub fn view(s: &AppState) -> El {
@@ -14,7 +15,11 @@ pub fn view(s: &AppState) -> El {
     let mut outer = col()
         .key("tier1-root")
         .w_full()
-        .h_full();
+        .h_full()
+        .transition(
+            Transition::opacity()
+                .springs(SpringPair::with_exit_ratio(Spring::from_motion(0.22, 0.0), 0.85)),
+        );
 
     if let Some(strip) = top_strip(s) {
         outer = outer.child(el().w_full().px(18.0).pt(14.0).pb(4.0).child(strip));
@@ -384,7 +389,6 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
 
     let hero_stage = el()
         .key(hero_id.as_str())
-        .matched(hero_id.as_str())
         .w_full()
         .h(370.0)
         .on_double_press(move |s: &mut AppState| s.open_tier2(idx))

@@ -1,6 +1,7 @@
 use crate::art::{
-    find_in_librarycache, generate_achievement_emblem, load_cached_achievement_icon,
-    load_game_art_into, make_fallback_palette, update_aurora_surface,
+    DecodedArtData, decode_achievement_emblem_raw, decode_game_art_raw, find_in_librarycache,
+    generate_achievement_emblem, load_cached_achievement_icon, load_game_art_into,
+    make_fallback_palette, update_aurora_surface,
 };
 use crate::steam::{
     CachedStoreMeta, CloudStateRaw, CloudSyncReport, LaunchContext, LiveDownloadTelemetry,
@@ -273,9 +274,28 @@ pub struct UninstallPrompt {
     pub report: CloudSyncReport,
 }
 
+const ART_LRU_CAP: usize = 6;
+
 pub struct TelemetryUpdate {
     pub appid: u32,
     pub meta: CachedStoreMeta,
+}
+
+pub struct DecodedArtMsg {
+    pub appid: u32,
+    pub seq: u64,
+    pub data: DecodedArtData,
+}
+
+pub struct DecodedEmblemsMsg {
+    pub appid: u32,
+    pub seq: u64,
+    pub items: Vec<(u32, u32, u32, Vec<u8>)>,
+}
+
+struct CachedArt {
+    appid: u32,
+    data: DecodedArtData,
 }
 
 pub struct AppState {
@@ -288,9 +308,13 @@ pub struct AppState {
     pub sgdb_api_key_input: TextEdit,
     pub uninstall_prompt: Option<UninstallPrompt>,
     pub games: Vec<GameEntry>,
-    // Single active texture slot (zero RGBA bitmaps retained on inactive GameEntry items!)
+    // Single active GPU texture slot + small 6-slot RAM LRU for instant 0ms game switching
     pub active_banner: Pixels,
     pub active_logo: Option<Pixels>,
+    pub active_art_appid: u32,
+    art_lru: VecDeque<CachedArt>,
+    art_gen: u64,
+    ach_gen: u64,
     pub overrides: HashMap<u32, UserGameOverride>,
     pub available_runtimes: Vec<String>,
     pub selected_idx: usize,
@@ -318,10 +342,14 @@ pub struct AppState {
     pub aurora_colors: [[f32; 3]; 3],
     pub aurora_target_colors: [[f32; 3]; 3],
     pub aurora_dirty: bool,
-    // Async live Steam Web API, session monitor & login completion channels
+    // Async live Steam Web API, art/emblem decode, session monitor & login completion channels
     pub waker: Option<Waker>,
     pub api_tx: Sender<TelemetryUpdate>,
     pub api_rx: Receiver<TelemetryUpdate>,
+    pub art_tx: Sender<DecodedArtMsg>,
+    pub art_rx: Receiver<DecodedArtMsg>,
+    pub ach_tx: Sender<DecodedEmblemsMsg>,
+    pub ach_rx: Receiver<DecodedEmblemsMsg>,
     pub session_tx: Sender<SessionProbeResult>,
     pub session_rx: Receiver<SessionProbeResult>,
     pub dl_tx: Sender<LiveDownloadTelemetry>,
@@ -353,9 +381,22 @@ impl AppState {
 
         // Decode ONLY the single currently selected game's artwork into the reused active slot
         let active_banner = Pixels::new();
+        let mut active_art_appid = 0;
+        let mut art_lru = VecDeque::with_capacity(ART_LRU_CAP);
         let active_logo = if let Some(first) = games.first_mut() {
-            let (logo, pal) = load_game_art_into(&active_banner, first.appid, default_seed_colors(1), 1);
-            first.palette = pal;
+            let decoded = decode_game_art_raw(first.appid, default_seed_colors(1), 1);
+            active_banner.set(decoded.banner_w, decoded.banner_h, decoded.banner_rgba.clone());
+            let logo = decoded.logo.as_ref().map(|(w, h, rgba)| {
+                let p = Pixels::new();
+                p.set(*w, *h, rgba.clone());
+                p
+            });
+            first.palette = decoded.palette;
+            active_art_appid = first.appid;
+            art_lru.push_back(CachedArt {
+                appid: first.appid,
+                data: decoded,
+            });
             logo
         } else {
             None
@@ -382,6 +423,8 @@ impl AppState {
             .or_else(|| games[0].local_mods.first().map(|m| m.id));
 
         let (api_tx, api_rx) = channel();
+        let (art_tx, art_rx) = channel();
+        let (ach_tx, ach_rx) = channel();
         let (session_tx, session_rx) = channel();
         let (dl_tx, dl_rx) = channel();
         let (login_done_tx, login_done_rx) = channel();
@@ -398,6 +441,10 @@ impl AppState {
             games,
             active_banner,
             active_logo,
+            active_art_appid,
+            art_lru,
+            art_gen: 0,
+            ach_gen: 0,
             overrides,
             available_runtimes,
             selected_idx: 0,
@@ -427,6 +474,10 @@ impl AppState {
             waker: None,
             api_tx,
             api_rx,
+            art_tx,
+            art_rx,
+            ach_tx,
+            ach_rx,
             session_tx,
             session_rx,
             dl_tx,
@@ -470,18 +521,119 @@ impl AppState {
         }
     }
 
-    /// Decode ONLY the currently selected game's hero & logo into the single reused active slot.
+    /// Synchronously decode the selected game's hero & logo into the reused active slot (used by `--snap` scenes).
     pub fn load_active_art(&mut self, idx: usize) {
         if let Some(g) = self.games.get_mut(idx) {
             let appid = g.appid;
             let seed = (idx as u32) + 1;
-            let (logo, pal) = load_game_art_into(&self.active_banner, appid, default_seed_colors(seed), seed);
+            let (logo, pal) =
+                load_game_art_into(&self.active_banner, appid, default_seed_colors(seed), seed);
             self.active_logo = logo;
+            self.active_art_appid = appid;
             g.palette = pal;
         }
     }
 
-    /// Hydrate achievement emblems ONLY for the currently active Detail game (cleared on game switch).
+    fn apply_decoded_art(&mut self, appid: u32, data: &DecodedArtData) {
+        self.active_banner
+            .set(data.banner_w, data.banner_h, data.banner_rgba.clone());
+        self.active_logo = data.logo.as_ref().map(|(w, h, rgba)| {
+            let p = Pixels::new();
+            p.set(*w, *h, rgba.clone());
+            p
+        });
+        self.active_art_appid = appid;
+        if let Some(g) = self.games.iter_mut().find(|g| g.appid == appid) {
+            g.palette = data.palette;
+        }
+        self.aurora_target_colors = data.palette.aurora_rgb;
+        self.aurora_dirty = true;
+    }
+
+    fn insert_art_lru(&mut self, appid: u32, data: DecodedArtData) {
+        if let Some(pos) = self.art_lru.iter().position(|e| e.appid == appid) {
+            self.art_lru.remove(pos);
+        }
+        while self.art_lru.len() >= ART_LRU_CAP {
+            self.art_lru.pop_front();
+        }
+        self.art_lru.push_back(CachedArt { appid, data });
+    }
+
+    /// Instant LRU hit (<0.5ms) or zero-stall off-thread decode of hero banner + logo + Matugen palette.
+    fn request_art_async(&mut self, idx: usize, force_reload: bool) {
+        let Some(g) = self.games.get(idx) else {
+            return;
+        };
+        let appid = g.appid;
+        if !force_reload && self.active_art_appid == appid {
+            return;
+        }
+        if force_reload {
+            if let Some(pos) = self.art_lru.iter().position(|e| e.appid == appid) {
+                self.art_lru.remove(pos);
+            }
+        } else if let Some(pos) = self.art_lru.iter().position(|e| e.appid == appid) {
+            if let Some(entry) = self.art_lru.remove(pos) {
+                self.art_gen = self.art_gen.wrapping_add(1);
+                self.apply_decoded_art(appid, &entry.data);
+                self.art_lru.push_back(entry);
+                return;
+            }
+        }
+
+        // Cache miss: decode entirely off the UI thread so switching games is 0ms instant
+        self.art_gen = self.art_gen.wrapping_add(1);
+        let seq = self.art_gen;
+        let seed = (idx as u32) + 1;
+        let fallback = default_seed_colors(seed);
+        let tx = self.art_tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let data = decode_game_art_raw(appid, fallback, seed);
+            let _ = tx.send(DecodedArtMsg { appid, seq, data });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Off-thread achievement emblem hydration so opening Tier 2 never stalls the UI thread.
+    fn request_achievement_emblems_async(&mut self, idx: usize) {
+        let Some(g) = self.games.get(idx) else {
+            return;
+        };
+        let appid = g.appid;
+        let pending: Vec<(u32, String, f32, bool)> = g
+            .achievements
+            .iter()
+            .filter(|a| a.emblem.is_none())
+            .map(|a| (a.id, a.internal_name.clone(), a.rarity_pct, a.unlocked))
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        self.ach_gen = self.ach_gen.wrapping_add(1);
+        let seq = self.ach_gen;
+        let tx = self.ach_tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let items: Vec<(u32, u32, u32, Vec<u8>)> = pending
+                .into_iter()
+                .map(|(id, name, rarity, unlocked)| {
+                    let (w, h, rgba) =
+                        decode_achievement_emblem_raw(appid, id, &name, rarity, unlocked);
+                    (id, w, h, rgba)
+                })
+                .collect();
+            let _ = tx.send(DecodedEmblemsMsg { appid, seq, items });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Synchronously hydrate achievement emblems (used only by headless `--snap` scenes).
     pub fn ensure_active_achievement_emblems(&mut self, idx: usize) {
         if let Some(g) = self.games.get_mut(idx) {
             let appid = g.appid;
@@ -503,7 +655,6 @@ impl AppState {
                 self.clear_achievement_emblems(prev);
             }
             self.selected_idx = idx;
-            self.load_active_art(idx);
             self.editing_launch_opts = false;
             self.editing_mods_dir = false;
             self.proton_picker_open = false;
@@ -517,6 +668,7 @@ impl AppState {
                 .or_else(|| self.games[idx].local_mods.first().map(|m| m.id));
             self.aurora_target_colors = self.games[idx].palette.aurora_rgb;
             self.aurora_dirty = true;
+            self.request_art_async(idx, false);
             self.request_live_telemetry_for_selected();
         }
     }
@@ -566,9 +718,9 @@ impl AppState {
 
     pub fn open_tier2(&mut self, idx: usize) {
         self.select_game(idx);
-        self.ensure_active_achievement_emblems(idx);
         self.detail_tab = DetailTab::Overview;
         self.tier = ViewTier::Tier2;
+        self.request_achievement_emblems_async(idx);
     }
 
     pub fn back_to_tier1(&mut self) {
@@ -1124,10 +1276,40 @@ impl AppState {
         self.last_poll_t = t;
         let mut changed = false;
 
-        // 1. Drain live Steam Web API telemetry updates
+        // 0. Drain off-thread decoded hero/logo art (drop stale rapid-scroll generations, cache in 6-slot LRU)
         let selected_appid = self.games.get(self.selected_idx).map(|g| g.appid).unwrap_or(0);
+        while let Ok(msg) = self.art_rx.try_recv() {
+            let is_current = msg.seq == self.art_gen && msg.appid == selected_appid;
+            if is_current {
+                self.apply_decoded_art(msg.appid, &msg.data);
+                changed = true;
+            }
+            self.insert_art_lru(msg.appid, msg.data);
+        }
+
+        // 0b. Drain off-thread decoded achievement emblems for active Tier 2 game
+        while let Ok(msg) = self.ach_rx.try_recv() {
+            if msg.seq == self.ach_gen
+                && self.tier == ViewTier::Tier2
+                && msg.appid == selected_appid
+            {
+                if let Some(g) = self.games.get_mut(self.selected_idx) {
+                    for (id, w, h, rgba) in msg.items {
+                        if let Some(a) = g.achievements.iter_mut().find(|a| a.id == id) {
+                            let p = Pixels::new();
+                            p.set(w, h, rgba);
+                            a.emblem = Some(p);
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        // 1. Drain live Steam Web API telemetry updates
+        let mut need_async_art_reload = false;
+        let mut need_async_emblems = false;
         while let Ok(upd) = self.api_rx.try_recv() {
-            let mut new_target_aurora = None;
             if let Some(g) = self.games.iter_mut().find(|g| g.appid == upd.appid) {
                 if let Some(p) = upd.meta.live_players {
                     g.live_players = p;
@@ -1195,39 +1377,23 @@ impl AppState {
                     });
                 }
                 let is_selected = upd.appid == selected_appid;
-                let hydrate_emblems = is_selected && self.tier == ViewTier::Tier2;
+                let mut ach_touched = false;
                 if !upd.meta.api_achievements.is_empty() {
+                    ach_touched = true;
                     if g.achievements.is_empty() {
                         g.achievements = upd
                             .meta
                             .api_achievements
                             .into_iter()
                             .enumerate()
-                            .map(|(i, r)| {
-                                let id = (i + 1) as u32;
-                                let emblem = if hydrate_emblems {
-                                    Some(
-                                        load_cached_achievement_icon(
-                                            upd.appid,
-                                            &r.internal_name,
-                                            r.unlocked,
-                                        )
-                                        .unwrap_or_else(|| {
-                                            generate_achievement_emblem(id, r.rarity_pct, r.unlocked)
-                                        }),
-                                    )
-                                } else {
-                                    None
-                                };
-                                Achievement {
-                                    id,
-                                    internal_name: r.internal_name,
-                                    title: r.title,
-                                    desc: r.desc,
-                                    unlocked: r.unlocked,
-                                    rarity_pct: r.rarity_pct,
-                                    emblem,
-                                }
+                            .map(|(i, r)| Achievement {
+                                id: (i + 1) as u32,
+                                internal_name: r.internal_name,
+                                title: r.title,
+                                desc: r.desc,
+                                unlocked: r.unlocked,
+                                rarity_pct: r.rarity_pct,
+                                emblem: None,
                             })
                             .collect();
                     } else {
@@ -1240,20 +1406,13 @@ impl AppState {
                                 if r.unlocked {
                                     a.unlocked = true;
                                 }
-                                if hydrate_emblems {
-                                    if let Some(icon) = load_cached_achievement_icon(
-                                        upd.appid,
-                                        &a.internal_name,
-                                        a.unlocked,
-                                    ) {
-                                        a.emblem = Some(icon);
-                                    }
-                                }
+                                a.emblem = None;
                             }
                         }
                     }
                 }
                 if !upd.meta.global_rarities.is_empty() {
+                    ach_touched = true;
                     for (name, pct) in &upd.meta.global_rarities {
                         if let Some(a) = g
                             .achievements
@@ -1261,42 +1420,26 @@ impl AppState {
                             .find(|a| a.internal_name.eq_ignore_ascii_case(name))
                         {
                             a.rarity_pct = *pct;
-                            if hydrate_emblems {
-                                a.emblem = Some(
-                                    load_cached_achievement_icon(
-                                        upd.appid,
-                                        &a.internal_name,
-                                        a.unlocked,
-                                    )
-                                    .unwrap_or_else(|| {
-                                        generate_achievement_emblem(a.id, a.rarity_pct, a.unlocked)
-                                    }),
-                                );
-                            }
+                            a.emblem = None;
                         }
                     }
                     g.achievements
                         .sort_by(|a, b| a.rarity_pct.partial_cmp(&b.rarity_pct).unwrap());
                 }
-                if is_selected {
-                    let (logo, pal) = load_game_art_into(
-                        &self.active_banner,
-                        upd.appid,
-                        default_seed_colors(upd.appid),
-                        upd.appid % 17,
-                    );
-                    if logo.is_some() {
-                        self.active_logo = logo;
-                    }
-                    g.palette = pal;
-                    new_target_aurora = Some(g.palette.aurora_rgb);
+                if is_selected && upd.meta.art_updated {
+                    need_async_art_reload = true;
+                }
+                if is_selected && self.tier == ViewTier::Tier2 && ach_touched {
+                    need_async_emblems = true;
                 }
                 changed = true;
             }
-            if let Some(aur) = new_target_aurora {
-                self.aurora_target_colors = aur;
-                self.aurora_dirty = true;
-            }
+        }
+        if need_async_art_reload {
+            self.request_art_async(self.selected_idx, true);
+        }
+        if need_async_emblems {
+            self.request_achievement_emblems_async(self.selected_idx);
         }
 
         // 1b. Drain Steam login auto-close notification -> refresh accounts immediately
@@ -1409,15 +1552,16 @@ impl AppState {
             }
         }
 
-        // 2. Smooth 3-color Matugen Aurora interpolation + gentle continuous wave drift (~18 fps)
+        // 2. Smooth 3-color Matugen Aurora interpolation (dt-independent) + steady 60 FPS wave drift
+        let lerp_k = (1.0 - (-10.0 * dt as f32).exp()).clamp(0.04, 0.45);
         let mut colors_moving = false;
         for z in 0..3 {
             for c in 0..3 {
                 let curr = self.aurora_colors[z][c];
                 let tgt = self.aurora_target_colors[z][c];
                 let diff = tgt - curr;
-                if diff.abs() > 0.6 {
-                    self.aurora_colors[z][c] = curr + diff * 0.16;
+                if diff.abs() > 0.4 {
+                    self.aurora_colors[z][c] = curr + diff * lerp_k;
                     colors_moving = true;
                 } else if diff != 0.0 {
                     self.aurora_colors[z][c] = tgt;
@@ -1425,10 +1569,10 @@ impl AppState {
                 }
             }
         }
-        let drift_due = (t - self.last_aurora_t) >= 0.085;
+        let drift_due = (t - self.last_aurora_t) >= 0.0155;
         if colors_moving || self.aurora_dirty || drift_due {
             self.last_aurora_t = t;
-            self.aurora_phase = (t as f32) * 0.72;
+            self.aurora_phase = (t as f32) * 0.55;
             let gp = self.selected_game().palette;
             update_aurora_surface(
                 &self.aurora_colors,

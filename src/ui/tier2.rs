@@ -7,20 +7,24 @@ use crate::model::{
 use crate::theme::{GamePalette, palette, rgba, typo};
 use crate::ui::top_bar::top_strip;
 use rune::{
-    Color, El, ScrollSpec, Spring, SurfaceFit, Transition, col, el, row, spacer, text, text_input,
+    Color, El, ScrollSpec, Spring, SpringPair, SurfaceFit, Transition, col, el, row, spacer, text,
+    text_input,
 };
 
 pub fn view(s: &AppState) -> El {
     let idx = s.selected_idx;
     let game = s.selected_game();
     let gp = game.palette;
-    let hero_id = format!("hero-{}", game.appid);
+    let hero_id = format!("hero-bg-{}", game.appid);
 
-    // 1. Shared-element hero artwork backdrop — light blur so game art shines through clearly
+    let bg_springs = SpringPair::with_exit_ratio(Spring::from_motion(0.26, 0.0), 0.85);
+    let fg_springs = SpringPair::with_exit_ratio(Spring::from_motion(0.28, 0.0), 0.80);
+
+    // 1. Hero artwork backdrop — blooms gently in background paint order (never lifted over foreground UI)
     let hero_bg = el()
         .key(hero_id.as_str())
-        .matched(hero_id.as_str())
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .transition(Transition::scale(0.95).springs(bg_springs))
         .child(
             el().w_full()
                 .h_full()
@@ -33,6 +37,7 @@ pub fn view(s: &AppState) -> El {
     let aurora_tint = el()
         .key("tier2-aurora-tint")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .transition(Transition::opacity().springs(bg_springs))
         .pixels_fit(get_aurora_surface(), SurfaceFit::Fill)
         .opacity(0.36);
 
@@ -40,6 +45,7 @@ pub fn view(s: &AppState) -> El {
     let scrim = el()
         .key("tier2-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .transition(Transition::opacity().springs(bg_springs))
         .linear_gradient(
             180.0,
             [
@@ -122,7 +128,12 @@ pub fn view(s: &AppState) -> El {
         .h_full()
         .px(28.0)
         .py(20.0)
-        .gap(14.0);
+        .gap(14.0)
+        .transition(
+            Transition::scale(0.975)
+                .combined(Transition::offset(0.0, 14.0))
+                .springs(fg_springs),
+        );
 
     if let Some(strip) = top_strip(s) {
         foreground = foreground.child(strip);

@@ -2814,6 +2814,7 @@ pub fn fetch_live_steam_telemetry(
     if let Some(ref sgdb_key) = sgdb_api_key {
         if !has_sgdb {
             if fetch_steamgriddb_art(appid, sgdb_key, &art_dir) {
+                let _ = fs::remove_file(art_dir.join("hero_1280.jpg"));
                 meta.art_updated = true;
             }
         }
@@ -2828,6 +2829,7 @@ pub fn fetch_live_steam_telemetry(
                 &hero_dest,
             )
         {
+            let _ = fs::remove_file(art_dir.join("hero_1280.jpg"));
             meta.art_updated = true;
         }
         let logo_dest = art_dir.join("logo.png");

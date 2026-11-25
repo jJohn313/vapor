@@ -17,12 +17,11 @@ fn setup_background_api(s: &mut AppState, waker: Waker) {
 fn on_poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     let changed = s.tick(t);
 
-    let interval_ms = if !s.download_queue.is_empty() || s.active_session.is_some() {
-        40
-    } else {
-        85
-    };
-    tx.wake_after(Duration::from_millis(interval_ms));
+    // Compute exact remaining time until the next 60 FPS Aurora frame so mouse/hover events
+    // never push or jitter the animation cadence on high-refresh monitors.
+    let next_aurora = s.last_aurora_t + 0.0166;
+    let wait_ms = ((next_aurora - t) * 1000.0).ceil().clamp(2.0, 16.0) as u64;
+    tx.wake_after(Duration::from_millis(wait_ms));
     changed
 }
 
@@ -111,6 +110,7 @@ fn main() {
             }
             if let Some(&first) = upd_indices.first() {
                 s.select_game(first);
+                s.load_active_art(first);
                 s.aurora_colors = s.games[first].palette.aurora_rgb;
                 let gp = s.games[first].palette;
                 art::update_aurora_surface(
@@ -161,6 +161,7 @@ fn main() {
                 .or_else(|| s.games.iter().position(|g| g.workshop_supported && !g.mods.is_empty()))
                 .unwrap_or(0);
             s.open_tier2(idx);
+            s.load_active_art(idx);
             s.detail_tab = DetailTab::Workshop;
             // Synchronously hydrate Workshop item titles for snapshot verification
             let appid = s.games[idx].appid;
@@ -226,6 +227,8 @@ fn main() {
         }),
         ("tier2-achievements", |s| {
             s.open_tier2(0);
+            s.load_active_art(0);
+            s.ensure_active_achievement_emblems(0);
             s.detail_tab = DetailTab::Achievements;
         }),
         ("account-login", |s| {
