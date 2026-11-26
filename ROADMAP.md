@@ -1,26 +1,35 @@
-# Steam Rust — Roadmap
+# Steam Rust — Roadmap & Engineering Notes
 
-A lightweight, native Rust/GPU alternative to the Chromium Steam client (~125 MB PSS, zero background bloat when idle).
+A lightweight, native Rust/GPU alternative to the Chromium Steam client (~125 MB PSS / ~61 MB Rust heap, zero background bloat when idle).
+
+---
 
 ## Completed (Library v1)
 - [x] **Full Library Discovery**: Reads all installed + uninstalled owned titles (`libraryfolders.vdf`, `appmanifest_*.acf`, `IPlayerService/GetOwnedGames`), playtime, storage size, and Steam accounts (`loginusers.vdf`).
-- [x] **Anti-Clutter Two-Tier GPU UI (Rune)**: Tier 1 split view + Tier 2 Detail view with 60 FPS 3-color Matugen Aurora, zero-leak fixed GPU atlas slots, single persistent art worker, and `<0.5 ms` LRU switching.
+- [x] **Anti-Clutter Two-Tier GPU UI (Rune)**: Tier 1 split view + Tier 2 Detail view with 60 FPS dt-independent 3-color Matugen Aurora (`96×60`), zero-leak fixed GPU atlas slots (`1280×414` banner, `640×260` logo, `48×48` pooled emblems), single persistent latest-wins art worker + neighbor `±1` prefetch + 4-slot LRU (`<0.5 ms` switches), and single-gesture Tier 1 → Tier 2 transitions.
 - [x] **Rich Telemetry**: Live player counts, SteamGridDB heroes & transparent logos (with `hero_1280.jpg` fast disk cache), HowLongToBeat hours, real Steam achievements + global rarity tiers + icons, AreWeAntiCheatYet (weekly auto-sync), and Steam Cloud inspection (`remotecache.vdf` + `cloud_log.txt`).
-- [x] **0 MB Goldberg Shim Launcher**: Runs supported games without spawning Steam/Chromium, auto-skips EAC/BattlEye bootstrappers for offline SP, and uses a **Direct Goldberg Save Root** (`GseSavePath` → `~/.local/share/Steam/userdata/<uid>`) so shim & official Steam share one unified save state with zero symlinks.
+- [x] **0 MB Goldberg Shim Launcher**: Runs supported games without spawning Steam/Chromium, auto-skips EAC/BattlEye bootstrappers for offline SP, and sets **Direct Goldberg Save Root** (`GseSavePath` → `~/.local/share/Steam/userdata/<uid>` on Linux or `Z:\...\userdata\<uid>` on Proton + synced `configs.user.ini`) so shim & official Steam share one save directory with zero symlinks.
 - [x] **Mods & Steam Workshop**: Live Workshop metadata/discovery, toggle/uninstall/install via `steamcmd`, and universal local/Nexus `.disabled/` staging.
-- [x] **Standalone Headless Downloads & Updates**: Pure-Rust RFC 6455 CDP controller with live progress bar (%, MB/s, disk MB/s, ETA, phase), pre-install Drive & Library Picker (with automatic new `SteamLibrary` creation), silent install dispatch (no Steam install popup), Safe Uninstall Save-Backup Guard, and automatic Steam shutdown + VRAM reclaim on completion.
+- [x] **Standalone Headless Downloads & Installs**: Pure-Rust RFC 6455 CDP controller with live top-bar telemetry (`RegisterForDownloadOverview`: %, MB/s, disk MB/s, ETA, phase), dynamic Pre-Install Drive & Library Picker (`libraryfolders.vdf` + `df -B1`, automatic new `SteamLibrary` creation + `AddInstallFolder`), silent install dispatch (no Steam popup), **post-install manifest re-hydration** (`game_path`, `saves_path`, `storage_gb`, `engine_mode`, `cloud_status`), Safe Uninstall Save-Backup Guard, and automatic Steam shutdown + VRAM reclaim when idle.
 - [x] **Steam VDF Write-Back**: Persists per-game Launch Options (`localconfig.vdf`) and Proton compatibility tool (`config.vdf`) directly to Steam.
+- [x] **Dynamic Launch Options Walkthrough & Auto-Parsed 1-Click Toggles (`src/launch_opts.rs`)**:
+  - Live rig discovery: monitor res/Hz/HDR/VRR (`hyprctl monitors -j`), GPU vendor (`/sys/class/drm`), `$PATH` wrappers (`gamescope`, `gamemoderun`, `mangohud`, `obs-gamecapture`, `prime-run`, `strangle`), and **all installed Khronos Vulkan overlay layers** (`/usr/share/vulkan/*_layer.d/*.json`, `~/.local/share/vulkan/*_layer.d/*.json` — e.g. `vkBasalt`, `Gamescope WSI`, `lsfg-vk`, `HDR WSI`).
+  - Live per-game discovery: local install folder mod proxy DLL scan (`dinput8.dll`, `dxgi.dll`, `version.dll`, etc. → `WINEDLLOVERRIDES`), detected engine (`Unity` / `Unreal` / `Source`), `Open-Wine-Components/umu-protonfixes` (with Git symlink resolution + docstrings + `winedll_override` / `set_dxvk_option`), PCGamingWiki (`action=parse&redirects=1` + `opensearch`, section-aware descriptions, native HDR detection), and ProtonDB live tier badge.
+  - Step-by-step interactive walkthrough (`✦ Guided Setup`) + Tier 2 1-click toggle chips with full manual editability where manually typed flags automatically become toggles.
+
+---
+
+## Pending Live Verification (At Desk)
+- [ ] Run a fresh install from `./target/release/steam-rust` on a secondary drive to confirm: (1) Steam's native Install popup stays hidden, (2) files land in the chosen drive, and (3) `Game Directory` / `Saves & Wine Prefix` / `Steam Cloud Status` populate automatically on completion.
+- [ ] Launch a 0 MB Shim game and confirm saves land directly under `~/.local/share/Steam/userdata/<uid>/<appid>/remote/` and are visible to official Steam.
+- [ ] Test `✦ Guided Setup` across Unity, Unreal, Source, and modded games.
 
 ---
 
 ## Future Library Updates
-- [x] **Dynamic Launch Options Walkthrough & Auto-Parsed 1-Click Toggles**:
-  - Automatically discovers system hardware/environment telemetry (monitor resolution/Hz, HDR, GPU vendor, installed wrappers like `gamescope`, `gamemoderun`, `mangohud`) plus live per-game community quirks & common flags (`Open-Wine-Components/umu-protonfixes` `gamefixes-steam/<appid>.py` + PCGamingWiki Cargo API — zero hardcoded per-game rules).
-  - Step-by-step interactive walkthrough guiding the user through each discovered quirk/option with a plain-English description and editable values (e.g. custom stretched/native resolutions for CS2, DX version, skip-intro, DLL overrides).
-  - End-of-walkthrough optional utility toggles (`MangoHud`, `GameMode`, `Gamescope`, `HDR`, `NVAPI/DLSS`, `Native Wayland`) for anything not yet enabled.
-  - **Tier 2 1-Click Toggles + Bidirectional Manual Sync**: Every option renders as an instant 1-click toggle chip in Tier 2, while preserving full manual text input — any flag or env var typed manually is automatically parsed into its own toggle chip.
+- [ ] **Persist Disabled Launch Chips Across Restarts**: Save toggled-off chips in `~/.config/steam-rust/overrides.tsv` (Steam's `localconfig.vdf` only stores enabled flags, so disabled chips currently persist for the current session only).
 - [ ] **Verify Integrity of Game Files**: Trigger Steam file verification (`SteamClient.Apps.VerifyApp`) from Tier 2 Overview with live progress in the top bar.
-- [ ] **Move Install Folder**: Relocate an installed game between Steam libraries (`SteamClient.InstallFolder.MoveInstallFolderForApp`) using the Drive Picker UI with live transfer progress.
+- [ ] **Move Install Folder**: Relocate an installed game between Steam libraries (`SteamClient.InstallFolder.MoveInstallFolderForApp`) reusing the Drive Picker UI with live transfer progress.
 - [ ] **Cloud Conflict Diff Resolver**: Side-by-side timestamp/size comparison when local saves are newer than `remotecache.vdf`, with one-click upload via headless Steam.
 - [ ] **Dynamic Collections & Sorting**: Sort by Recent / Playtime / Size / Alphabetical and custom tags.
 
@@ -29,7 +38,7 @@ A lightweight, native Rust/GPU alternative to the Chromium Steam client (~125 MB
 ## Upcoming Major Milestones
 
 ### Milestone 2 — Minimal Anti-Clutter Store Page
-- [ ] Top navigation switch (`Library | Store`) reusing the existing Matugen Aurora, hero banner, and Detail card components.
+- [ ] Top navigation switch (`Library | Store`) reusing existing Matugen Aurora, fixed-size hero/logo GPU slots, and Detail card layout (**RAM budget: ~0 MB extra — never allocate per-card `Pixels` handles!**).
 - [ ] Focused landing view: **Search**, **Top Sellers**, **Weekly Deals / Specials**, and synced **Steam Wishlist** (`IWishlistService/GetWishlist/v1/`).
 - [ ] Inline decision badges on every store card: ProtonDB tier, HowLongToBeat hours, AreWeAntiCheatYet status, and discount %.
 - [ ] **Browser-Only Checkout Handoff**: Clicking Buy / Add to Cart opens Steam's official store checkout in the system browser (zero payment/credential handling inside `steam-rust`).
@@ -40,3 +49,39 @@ A lightweight, native Rust/GPU alternative to the Chromium Steam client (~125 MB
 
 ### Milestone 4 — Optional Zero-Steam Downloader (Research)
 - [ ] Evaluate an optional pure-Rust Steam CM WebSocket depot downloader (like `DepotDownloader` / `steam-vent`) so downloads can optionally run without launching Valve's headless Steam binary at all.
+
+---
+
+## Engineering Notes & Hard-Won Gotchas (Read Before Editing)
+
+### 1. Memory & GPU Atlas Discipline (Keeping PSS ~125 MB)
+- **Rune `ImageAtlas` leaks pages on new IDs or size changes:** In `rune/crates/rune/src/image/pixels.rs`, calling `Pixels::new()` per item or calling `.set(w, h, ...)` with changing dimensions pushes a brand-new `ImagePage` that is never freed. **Rule:** Always reuse fixed-size `Pixels` slots in-place (`active_banner` = `1280×414`, `active_logo` = `640×260` on a transparent canvas + `active_logo_visible: bool`, `ach_emblem_pool` = `48×48`, Aurora = `96×60`). Apply this exact same rule when building Store cards/thumbnails!
+- **Never `std::thread::spawn` per UI click for image decoding:** Rapid scrolling with `std::thread::spawn` caused glibc to allocate six 64 MB per-thread `malloc` arenas (`+178 MB` unreturned RSS). **Rule:** Route all image/art decoding through the single persistent latest-wins worker (`spawn_single_art_worker` in `src/model.rs`) and call `art::release_freed_heap_to_os()` (`malloc_trim(0)`) after large decodes.
+- **Always benchmark & run `--release`:** `target/debug/steam-rust` maps `+60 MB` of debug symbols and decodes PNGs ~15× slower. Raw `RSS` (~235 MB) includes ~135 MB of shared NVIDIA Vulkan `.so`s; measure `Pss` + `Anonymous` in `/proc/<pid>/smaps_rollup` for true footprint.
+- **Pre-resized fast disk cache (`hero_1280.jpg`):** SteamGridDB PNGs are often 4–5.4 MB 4K files. Always deliver decoded pixels to the UI *before* writing `hero_1280.jpg` so disk writes never delay display, and invalidate `hero_1280.jpg` whenever new SteamGridDB/CDN art is downloaded.
+
+### 2. Rune UI & Motion Rules
+- **Never put `.matched(id)` on a full-window background:** Rune lifts `.matched(...)` elements into an unclipped top-most overlay layer (`Launches::unclip`) until the spring settles — putting it on `hero_bg` covers the entire `tier2-fg` UI until landing, causing a rigid two-stage pop. Use synchronized `Transition` + critically damped `Spring::from_motion(0.26, 0.0)` instead.
+- **Frame-paced timers (zero Aurora stutter):** Never reset a fixed `wake_after(N)` on mouse/hover polls. In `src/main.rs` (`on_poll`), compute exact remaining ms until `last_aurora_t + 0.0166` (~60 FPS) and use dt-independent exponential smoothing (`1 - e^(-10·dt)`) in `tick()`.
+- **Overflow & scroll hygiene:** Rune `ScrollSpec` takes `ScrollSpec { stick_bottom: false }` (no `Default`). Bound modal lists with `.max_h(...)` + `.scroll(...)`, and wrap long monospace previews inside `el().w_full().clip_rounded(...).child(text(...).w_full().wrap())`.
+
+### 3. Headless Steam CDP Protocol (`src/steam.rs`)
+- **Newline escaping in `cdp_eval_shared`:** Must escape `\n` → `\\n` (never `" "` — otherwise any `//` comment comments out the rest of the JS!). Avoid `//` comments inside CDP JS strings anyway.
+- **Cold-start readiness:** Always wait for `SharedJSContext` AND `appStore.allApps.length > 0` before dispatching downloads/installs.
+- **Required `'0'` `clientid`:** `SteamClient.Downloads.QueueAppUpdate(appid, '0')`, `ResumeAppUpdate(appid, '0')`, and `InstallApp(appid, '0')` require `'0'` as the 2nd arg.
+- **Exact Valve `k_EInstallMgrState` enum (verified in `~/.local/share/Steam/steamui/library.js`):** `0 = None`, `7 = ShowConfig`, `8 = ShowEULAs`, `9 = CreateApps`.
+- **Silent installs (no Steam popup):** Call `SteamClient.InstallFolder.AddInstallFolder` / `SetDefaultInstallFolder(idx)`, suppress `manager.BShowDiskSettingsForInstall` and `BShowDeckCompatForInstall` (restoring in `finally`), wrap `manager.StartRequestedInstall` to invoke `SteamClient.Installs.SetInstallFolder(idx)` before continuing, and never fall back to `steam://install/<appid>`.
+- **Live download telemetry:** Steam does not continuously flush `BytesDownloaded` to `appmanifest_*.acf` mid-download — poll `SteamClient.Downloads.RegisterForDownloadOverview` via CDP on a non-blocking 1s worker.
+- **Clean stderr:** Always pass `-fsSL` + `.stderr(Stdio::null())` on `curl` calls.
+
+### 4. Upstream API & Linux Discovery Rules (`src/launch_opts.rs`, `src/steam.rs`)
+- **Goldberg (`gbe_fork`) saves:** Both `steamclient64.dll` and `x64/steamclient.so` natively honor `GseSavePath`; pass Linux path for ELF or `Z:\...` for Proton.
+- **PCGamingWiki:** `action=cargoquery` is permission-blocked publicly. Use `action=parse&page=<Title>&redirects=1&prop=wikitext&format=json` with `action=opensearch` fallback, track `===Section Headings===`, and only treat uppercase / `mesa_*` `KEY=VAL` spans as Linux env vars (filtering out lowercase game INI keys).
+- **`umu-protonfixes`:** Raw GitHub files can be 1-line Git symlinks (e.g. `377160.py` → `22330.py`); always follow `.py` symlinks up to 3 hops and parse both `"""docstrings"""` and `# comments`.
+- **Vulkan layers:** Auto-discover installed overlays from Khronos JSON manifests (`/usr/share/vulkan/*_layer.d/*.json`, `~/.local/share/vulkan/*_layer.d/*.json`) rather than hardcoding tool lists.
+- **Drive picker:** Filter auto-suggested `+ CREATE LIBRARY` mounts to local block filesystems (`btrfs`, `ext4`, `xfs`, `ntfs`, `ntfs3`, `zfs`, etc.) so NFS/FUSE NAS mounts don't clutter local game installs.
+
+### 5. Repo Hygiene
+- Never commit `.env` or editor swap files (`*.kate-swp`); secrets live in `~/.config/steam-rust/config.env` (`chmod 600`).
+- Dual-push every finished commit via `git push origin main` (configured for both GitHub and Forgejo `git.lan`).
+- Always inspect headless `--snap` PNGs visually after UI changes.
