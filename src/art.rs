@@ -900,6 +900,25 @@ pub fn decode_store_media_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(sized.to_rgba8().into_raw())
 }
 
+/// Decode full-resolution Steam screenshot bounded to 1600x900 (~5.7 MB max RGBA while open) preserving aspect ratio.
+pub fn decode_store_full_media_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    const MAX_W: u32 = 1600;
+    const MAX_H: u32 = 900;
+    let out = if w > MAX_W || h > MAX_H {
+        img.resize(MAX_W, MAX_H, image::imageops::FilterType::Triangle)
+            .to_rgba8()
+    } else {
+        img.to_rgba8()
+    };
+    let (ow, oh) = out.dimensions();
+    Some((ow, oh, out.into_raw()))
+}
+
 /// Decode small Wishlist/Search row capsule thumbnail into exact `THUMB_W x THUMB_H` (216x100) RGBA.
 pub fn decode_store_thumb_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     let img = image::load_from_memory(bytes).ok()?;

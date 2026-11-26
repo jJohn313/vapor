@@ -163,4 +163,5 @@ pub mod typo {
     pub const STORE_PRICE_SM: TextStyle = TextStyle::new(15.5, 660.0).family(NUM_FAM).tracking(0.25);
     pub const STORE_COUNTER: TextStyle = TextStyle::new(42.0, 720.0).family(NUM_FAM).tracking(-0.5);
     pub const STORE_STAGE_NUM: TextStyle = TextStyle::new(11.5, 700.0).family(MONO_FAM).tracking(1.3);
+    pub const STORE_PILLAR: TextStyle = TextStyle::new(13.5, 740.0).family(DISPLAY_FAM).tracking(1.6);
 }

@@ -153,6 +153,7 @@ pub struct StoreDossierExtra {
     pub appid: u32,
     pub detailed_desc: String,
     pub screenshots: Vec<String>,
+    pub screenshots_full: Vec<String>,
     pub trailer_poster_url: Option<String>,
     pub trailer_url: Option<String>,
     pub pc_min_specs: Vec<(String, String)>,
@@ -748,23 +749,32 @@ pub fn fetch_store_dossier(appid: u32, title: &str, cc: &str) -> StoreDossierExt
                 extract_json_u32(&raw[mc_pos..], "\"score\":").map(|n| n.min(100) as u8);
         }
 
-        // Screenshots (`path_thumbnail` is 600x338 JPEG — fast & clean for our 480x270 Media Slit!)
+        // Screenshots (`path_thumbnail` 600x338 + `path_full` 1080p) across full Steam gallery
         if let Some(ss_pos) = raw.find("\"screenshots\":[") {
-            let slice = &raw[ss_pos..];
-            let end = slice.find("],\"").unwrap_or(slice.len());
+            let slice = &raw[ss_pos + "\"screenshots\":[".len()..];
+            let end = slice.find("],\"").or_else(|| slice.find("]}")).unwrap_or(slice.len());
+            let arr = &slice[..end];
             let mut cur = 0usize;
-            while let Some(p) = slice[cur..end].find("\"path_thumbnail\":\"") {
-                let start = cur + p + "\"path_thumbnail\":\"".len();
-                if let Some(val) = read_json_string_at(slice, start) {
-                    let clean = val.replace("\\/", "/");
-                    if !extra.screenshots.contains(&clean) {
-                        extra.screenshots.push(clean);
+            while let Some(rel_open) = arr[cur..].find('{') {
+                let obj_start = cur + rel_open;
+                let Some(rel_close) = arr[obj_start..].find('}') else {
+                    break;
+                };
+                let obj = &arr[obj_start..=obj_start + rel_close];
+                if let Some(thumb) = extract_json_str(obj, "\"path_thumbnail\":\"") {
+                    let clean_thumb = thumb.replace("\\/", "/");
+                    let clean_full = extract_json_str(obj, "\"path_full\":\"")
+                        .map(|f| f.replace("\\/", "/"))
+                        .unwrap_or_else(|| clean_thumb.clone());
+                    if !extra.screenshots.contains(&clean_thumb) {
+                        extra.screenshots.push(clean_thumb);
+                        extra.screenshots_full.push(clean_full);
                     }
-                    if extra.screenshots.len() >= 8 {
+                    if extra.screenshots.len() >= 24 {
                         break;
                     }
                 }
-                cur = start + 8;
+                cur = obj_start + rel_close + 1;
             }
         }
 

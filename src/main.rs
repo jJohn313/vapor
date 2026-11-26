@@ -49,6 +49,10 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     if s.store.view == store::StoreView::Search {
                         s.store_go_home();
                     }
+                } else if s.store.view == store::StoreView::Dossier
+                    && s.store.active_media_idx.is_some()
+                {
+                    s.store_close_full_media();
                 } else {
                     s.store_back();
                 }
@@ -65,6 +69,20 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             Key::Right if s.store.view == store::StoreView::Landing => {
                 s.store_cycle_spotlight(1);
+                return true;
+            }
+            Key::Left
+                if s.store.view == store::StoreView::Dossier
+                    && s.store.active_media_idx.is_some() =>
+            {
+                s.store_step_full_media(-1);
+                return true;
+            }
+            Key::Right
+                if s.store.view == store::StoreView::Dossier
+                    && s.store.active_media_idx.is_some() =>
+            {
+                s.store_step_full_media(1);
                 return true;
             }
             _ => return false,
@@ -461,6 +479,26 @@ fn main() {
                 s.hydrate_store_art_sync();
             }
         }),
+        ("store-dossier-lightbox", |s| {
+            s.app_mode = AppMode::Store;
+            let fp = store::fetch_store_frontpage();
+            let cc = fp.country_code.clone();
+            let chosen = fp
+                .spotlights
+                .first()
+                .or_else(|| fp.weekly_deals.first())
+                .cloned();
+            s.hydrate_store_frontpage_sync(fp);
+            if let Some(item) = chosen {
+                let extra = store::fetch_store_dossier(item.appid, &item.name, &cc);
+                s.store.view = store::StoreView::Dossier;
+                s.store.dossier_item = Some(item);
+                s.store.dossier_extra = Some(extra);
+                s.store.dossier_loading = false;
+                s.store.active_media_idx = Some(0);
+                s.hydrate_store_art_sync();
+            }
+        }),
         ("store-dossier-system", |s| {
             s.app_mode = AppMode::Store;
             let fp = store::fetch_store_frontpage();
@@ -478,6 +516,26 @@ fn main() {
                 s.store.dossier_item = Some(item);
                 s.store.dossier_extra = Some(extra);
                 s.store.dossier_loading = false;
+                s.hydrate_store_art_sync();
+            }
+        }),
+        ("store-dossier-lightbox", |s| {
+            s.app_mode = AppMode::Store;
+            let fp = store::fetch_store_frontpage();
+            let cc = fp.country_code.clone();
+            let chosen = fp
+                .spotlights
+                .first()
+                .or_else(|| fp.weekly_deals.first())
+                .cloned();
+            s.hydrate_store_frontpage_sync(fp);
+            if let Some(item) = chosen {
+                let extra = store::fetch_store_dossier(item.appid, &item.name, &cc);
+                s.store.view = store::StoreView::Dossier;
+                s.store.dossier_item = Some(item);
+                s.store.dossier_extra = Some(extra);
+                s.store.dossier_loading = false;
+                s.store.active_media_idx = Some(0);
                 s.hydrate_store_art_sync();
             }
         }),

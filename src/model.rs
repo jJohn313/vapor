@@ -1,8 +1,9 @@
 use crate::art::{
     BANNER_H, BANNER_W, DecodedArtData, LOGO_H, LOGO_W, MEDIA_H, MEDIA_W, PLATE_H, PLATE_W,
     THUMB_H, THUMB_W, decode_achievement_emblem_raw, decode_game_art_raw,
-    decode_store_hero_bytes, decode_store_logo_bytes, decode_store_media_bytes,
-    decode_store_plate_bytes, decode_store_thumb_bytes, drop_cold_driver_pages,
+    decode_store_full_media_bytes, decode_store_hero_bytes, decode_store_logo_bytes,
+    decode_store_media_bytes, decode_store_plate_bytes, decode_store_thumb_bytes,
+    drop_cold_driver_pages,
     find_in_librarycache, generate_achievement_emblem, has_fast_hero_cache,
     load_cached_achievement_icon, load_game_art_into, make_fallback_palette,
     make_store_placeholder_rgba, release_freed_heap_to_os, update_aurora_surface,
@@ -466,6 +467,14 @@ enum StoreArtReq {
         seq: u64,
         slot: usize,
         appid: u32,
+        cache_key: String,
+        url: String,
+    },
+    FullMedia {
+        seq: u64,
+        appid: u32,
+        idx: usize,
+        cache_key: String,
         url: String,
     },
     ThumbBatch {
@@ -511,6 +520,14 @@ pub enum StoreArtMsg {
         appid: u32,
         rgba: Vec<u8>,
     },
+    FullMedia {
+        seq: u64,
+        appid: u32,
+        idx: usize,
+        w: u32,
+        h: u32,
+        rgba: Vec<u8>,
+    },
     Thumb {
         seq: u64,
         slot: usize,
@@ -533,6 +550,7 @@ pub struct CachedStoreHero {
 struct StoreArtQueue {
     latest_hero: Option<StoreArtReq>,
     latest_palette: Option<StoreArtReq>,
+    latest_full_media: Option<StoreArtReq>,
     plates: VecDeque<StoreArtReq>,
     media: VecDeque<StoreArtReq>,
     thumbs: VecDeque<StoreArtReq>,
@@ -578,7 +596,11 @@ pub struct StoreState {
     pub dossier_loading: bool,
     pub dossier_tab: DossierTab,
     pub spec_tier: SpecTier,
+    pub media_page: usize,
     pub active_media_idx: Option<usize>,
+    pub full_media_slot: Option<Pixels>,
+    pub full_media_loaded_idx: Option<usize>,
+    pub full_media_seq: u64,
     pub active_palette: GamePalette,
     pub palette_cache: HashMap<u32, GamePalette>,
     pub spotlight_cache: VecDeque<CachedStoreHero>,
@@ -632,7 +654,11 @@ impl StoreState {
             dossier_loading: false,
             dossier_tab: DossierTab::Overview,
             spec_tier: SpecTier::Min,
+            media_page: 0,
             active_media_idx: None,
+            full_media_slot: None,
+            full_media_loaded_idx: None,
+            full_media_seq: 0,
             active_palette: default_palette,
             palette_cache: HashMap::new(),
             spotlight_cache: VecDeque::with_capacity(SPOT_HERO_CACHE_CAP),
@@ -1486,16 +1512,27 @@ impl AppState {
     }
 
     pub fn request_store_dossier_media_async(&mut self, appid: u32, urls: &[String]) {
+        self.request_store_dossier_media_page_async(appid, self.store.media_page, urls);
+    }
+
+    pub fn request_store_dossier_media_page_async(
+        &mut self,
+        appid: u32,
+        page: usize,
+        urls: &[String],
+    ) {
         self.store.media_seq = self.store.media_seq.wrapping_add(1);
         let seq = self.store.media_seq;
         self.store.media_loaded = [false; 4];
         self.store.ensure_media_slots();
-        for (slot, url) in urls.iter().take(4).enumerate() {
+        let start = page.saturating_mul(4);
+        for (slot, url) in urls.iter().skip(start).take(4).enumerate() {
+            let global_idx = start + slot;
             if let Some(ref slots) = self.store.media_slots {
                 slots[slot].set(
                     MEDIA_W,
                     MEDIA_H,
-                    make_store_placeholder_rgba(MEDIA_W, MEDIA_H, appid.wrapping_add(slot as u32 * 31)),
+                    make_store_placeholder_rgba(MEDIA_W, MEDIA_H, appid.wrapping_add(global_idx as u32 * 31)),
                 );
             }
             if !cfg!(test) {
@@ -1507,14 +1544,104 @@ impl AppState {
                         seq,
                         slot,
                         appid,
+                        cache_key: format!("ss{global_idx}"),
                         url: url.clone(),
                     });
                 }
             }
         }
-        if !cfg!(test) && !urls.is_empty() {
+        if !cfg!(test) && urls.len() > start {
             self.store_art_worker.1.notify_one();
         }
+    }
+
+    pub fn store_cycle_media_page(&mut self, delta: isize) {
+        let Some(extra) = self.store.dossier_extra.as_ref() else {
+            return;
+        };
+        let total = extra.screenshots.len();
+        let pages = ((total + 3) / 4).max(1);
+        let next = ((self.store.media_page as isize + delta).rem_euclid(pages as isize)) as usize;
+        if next != self.store.media_page {
+            self.store.media_page = next;
+            let aid = extra.appid;
+            let shots = extra.screenshots.clone();
+            self.request_store_dossier_media_page_async(aid, next, &shots);
+        }
+    }
+
+    pub fn store_open_full_media(&mut self, global_idx: usize) {
+        let Some(extra) = self.store.dossier_extra.as_ref() else {
+            return;
+        };
+        let total = extra.screenshots.len();
+        if global_idx >= total {
+            return;
+        }
+        self.store.active_media_idx = Some(global_idx);
+        let target_page = global_idx / 4;
+        if target_page != self.store.media_page {
+            self.store.media_page = target_page;
+            let aid = extra.appid;
+            let shots = extra.screenshots.clone();
+            self.request_store_dossier_media_page_async(aid, target_page, &shots);
+        }
+        let extra = self.store.dossier_extra.as_ref().unwrap();
+        let aid = extra.appid;
+        let full_url = extra
+            .screenshots_full
+            .get(global_idx)
+            .or_else(|| extra.screenshots.get(global_idx))
+            .cloned()
+            .unwrap_or_default();
+        if full_url.is_empty() {
+            return;
+        }
+        let pix = self.store.full_media_slot.get_or_insert_with(Pixels::new);
+        if self.store.full_media_loaded_idx != Some(global_idx) {
+            pix.set(
+                MEDIA_W,
+                MEDIA_H,
+                make_store_placeholder_rgba(MEDIA_W, MEDIA_H, aid.wrapping_add(global_idx as u32 * 41)),
+            );
+            self.store.full_media_loaded_idx = None;
+        }
+        self.store.full_media_seq = self.store.full_media_seq.wrapping_add(1);
+        let seq = self.store.full_media_seq;
+        if !cfg!(test) {
+            if let Ok(mut q) = self.store_art_worker.0.lock() {
+                q.latest_full_media = Some(StoreArtReq::FullMedia {
+                    seq,
+                    appid: aid,
+                    idx: global_idx,
+                    cache_key: format!("ssf{global_idx}"),
+                    url: full_url,
+                });
+            }
+            self.store_art_worker.1.notify_one();
+        }
+    }
+
+    pub fn store_step_full_media(&mut self, delta: isize) {
+        let total = self
+            .store
+            .dossier_extra
+            .as_ref()
+            .map(|e| e.screenshots.len())
+            .unwrap_or(0);
+        if total == 0 {
+            return;
+        }
+        let cur = self.store.active_media_idx.unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(total as isize) as usize;
+        self.store_open_full_media(next);
+    }
+
+    pub fn store_close_full_media(&mut self) {
+        self.store.active_media_idx = None;
+        self.store.full_media_slot = None;
+        self.store.full_media_loaded_idx = None;
+        release_freed_heap_to_os();
     }
 
     /// Synchronously decode active hero/logo + current 4 deal plates + media (used by `--snap` headless scenes).
@@ -1572,15 +1699,34 @@ impl AppState {
         } else if self.store.view == StoreView::Dossier {
             self.store.ensure_media_slots();
             if let Some(extra) = self.store.dossier_extra.clone() {
-                for (slot, url) in extra.screenshots.iter().take(4).enumerate() {
+                let start = self.store.media_page.saturating_mul(4);
+                for (slot, url) in extra.screenshots.iter().skip(start).take(4).enumerate() {
+                    let gidx = start + slot;
                     if let Some(bytes) =
-                        fetch_store_image_cached(extra.appid, &format!("ss{slot}"), url)
+                        fetch_store_image_cached(extra.appid, &format!("ss{gidx}"), url)
                     {
                         if let Some(rgba) = decode_store_media_bytes(&bytes) {
                             if let Some(ref slots) = self.store.media_slots {
                                 slots[slot].set(MEDIA_W, MEDIA_H, rgba);
                             }
                             self.store.media_loaded[slot] = true;
+                        }
+                    }
+                }
+                if let Some(idx) = self.store.active_media_idx {
+                    if let Some(url) = extra
+                        .screenshots_full
+                        .get(idx)
+                        .or_else(|| extra.screenshots.get(idx))
+                    {
+                        if let Some(bytes) =
+                            fetch_store_image_cached(extra.appid, &format!("ssf{idx}"), url)
+                        {
+                            if let Some((w, h, rgba)) = decode_store_full_media_bytes(&bytes) {
+                                let pix = self.store.full_media_slot.get_or_insert_with(Pixels::new);
+                                pix.set(w, h, rgba);
+                                self.store.full_media_loaded_idx = Some(idx);
+                            }
                         }
                     }
                 }
@@ -1717,7 +1863,10 @@ impl AppState {
         self.store.view = StoreView::Dossier;
         self.store.dossier_tab = DossierTab::Overview;
         self.store.spec_tier = SpecTier::Min;
+        self.store.media_page = 0;
         self.store.active_media_idx = None;
+        self.store.full_media_slot = None;
+        self.store.full_media_loaded_idx = None;
         self.store.dossier_extra = None;
         self.store.dossier_loading = true;
         self.store.media_loaded = [false; 4];
@@ -1740,6 +1889,8 @@ impl AppState {
                 self.store.view = self.store.prev_view;
                 self.store.dossier_extra = None;
                 self.store.active_media_idx = None;
+                self.store.full_media_slot = None;
+                self.store.full_media_loaded_idx = None;
                 self.store.media_slots = None;
                 release_freed_heap_to_os();
                 if self.store.view == StoreView::Landing {
@@ -3799,6 +3950,28 @@ impl AppState {
                         changed = true;
                     }
                 }
+                StoreArtMsg::FullMedia {
+                    seq,
+                    appid,
+                    idx,
+                    w,
+                    h,
+                    rgba,
+                } => {
+                    if seq == self.store.full_media_seq
+                        && self.store.active_media_idx == Some(idx)
+                        && self
+                            .store
+                            .dossier_item
+                            .as_ref()
+                            .is_some_and(|d| d.appid == appid)
+                    {
+                        let pix = self.store.full_media_slot.get_or_insert_with(Pixels::new);
+                        pix.set(w, h, rgba);
+                        self.store.full_media_loaded_idx = Some(idx);
+                        changed = true;
+                    }
+                }
             }
         }
 
@@ -4761,6 +4934,9 @@ fn spawn_store_art_worker(
                         if let Some(p) = q.latest_palette.take() {
                             break p;
                         }
+                        if let Some(fm) = q.latest_full_media.take() {
+                            break fm;
+                        }
                         if let Some(p) = q.plates.pop_front() {
                             break p;
                         }
@@ -4906,16 +5082,36 @@ fn spawn_store_art_worker(
                         seq,
                         slot,
                         appid,
+                        cache_key,
                         url,
                     } => {
-                        if let Some(b) =
-                            fetch_store_image_cached(appid, &format!("ss{slot}"), &url)
-                        {
+                        if let Some(b) = fetch_store_image_cached(appid, &cache_key, &url) {
                             if let Some(rgba) = decode_store_media_bytes(&b) {
                                 let _ = tx.send(StoreArtMsg::Media {
                                     seq,
                                     slot,
                                     appid,
+                                    rgba,
+                                });
+                                wake_ui();
+                            }
+                        }
+                    }
+                    StoreArtReq::FullMedia {
+                        seq,
+                        appid,
+                        idx,
+                        cache_key,
+                        url,
+                    } => {
+                        if let Some(b) = fetch_store_image_cached(appid, &cache_key, &url) {
+                            if let Some((w, h, rgba)) = decode_store_full_media_bytes(&b) {
+                                let _ = tx.send(StoreArtMsg::FullMedia {
+                                    seq,
+                                    appid,
+                                    idx,
+                                    w,
+                                    h,
                                     rgba,
                                 });
                                 wake_ui();
