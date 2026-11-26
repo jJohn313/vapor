@@ -10,8 +10,8 @@ use crate::art::{
     warm_fast_hero_cache_if_needed, write_fast_hero_cache,
 };
 use crate::store::{
-    DossierTab, PulseFeed, SpecTier, StoreDossierExtra, StoreFrontpage, StoreItem, StoreView,
-    StoreWishlistResult, WishlistSort, fetch_store_dossier, fetch_store_frontpage,
+    DealsSort, DossierTab, PulseFeed, SpecTier, StoreDossierExtra, StoreFrontpage, StoreItem,
+    StoreView, StoreWishlistResult, WishlistSort, fetch_store_dossier, fetch_store_frontpage,
     fetch_store_image_cached, fetch_store_wishlist, load_local_watchlist,
     prefetch_store_images_parallel, read_cached_store_image, save_local_watchlist,
     search_store_items,
@@ -314,7 +314,7 @@ pub struct UninstallPrompt {
 const ART_LRU_CAP: usize = 6;
 const MAX_ACH_EMBLEM_SLOTS: usize = 32;
 pub const DEALS_PER_PAGE: usize = 5;
-pub const MAX_DEALS_TOTAL: usize = 10;
+pub const MAX_DEALS_TOTAL: usize = 60;
 pub const MAX_THUMB_SLOTS: usize = 64;
 
 /// Persistent network I/O jobs (replaces per-scroll / per-click `std::thread::spawn` storms).
@@ -576,6 +576,7 @@ pub struct StoreState {
     pub hide_owned: bool,
     pub spotlight_idx: usize,
     pub deals_page: usize,
+    pub deals_sort: DealsSort,
     pub hovered_deal_slot: Option<usize>,
     pub pulse_feed: PulseFeed,
     pub hovered_pulse_idx: Option<usize>,
@@ -642,6 +643,7 @@ impl StoreState {
             hide_owned: false,
             spotlight_idx: 0,
             deals_page: 0,
+            deals_sort: DealsSort::TopSpecials,
             hovered_deal_slot: None,
             pulse_feed: PulseFeed::LivePlayers,
             hovered_pulse_idx: None,
@@ -1138,14 +1140,19 @@ impl AppState {
     }
 
     pub fn store_visible_deals_refs(&self) -> Vec<&StoreItem> {
-        let iter = self.store.frontpage.weekly_deals.iter();
-        if !self.store.hide_owned {
-            iter.take(MAX_DEALS_TOTAL).collect()
-        } else {
-            iter.filter(|i| !self.is_owned_appid(i.appid))
-                .take(MAX_DEALS_TOTAL)
-                .collect()
+        let mut deals: Vec<&StoreItem> = self
+            .store
+            .frontpage
+            .weekly_deals
+            .iter()
+            .filter(|i| !self.store.hide_owned || !self.is_owned_appid(i.appid))
+            .collect();
+        if self.store.deals_sort == DealsSort::Deepest {
+            // Stable sort: steepest discount first, preserving Steam top-seller relevance on ties.
+            deals.sort_by(|a, b| b.discount_pct.cmp(&a.discount_pct));
         }
+        deals.truncate(MAX_DEALS_TOTAL);
+        deals
     }
 
     pub fn store_visible_deals(&self) -> Vec<StoreItem> {
@@ -1935,6 +1942,16 @@ impl AppState {
         let pages = total.div_ceil(DEALS_PER_PAGE);
         let next = ((self.store.deals_page as isize + delta).rem_euclid(pages as isize)) as usize;
         self.store.deals_page = next;
+        self.store.hovered_deal_slot = None;
+        self.request_store_deals_plates_async();
+    }
+
+    pub fn store_set_deals_sort(&mut self, sort: DealsSort) {
+        if self.store.deals_sort == sort {
+            return;
+        }
+        self.store.deals_sort = sort;
+        self.store.deals_page = 0;
         self.store.hovered_deal_slot = None;
         self.request_store_deals_plates_async();
     }

@@ -60,6 +60,13 @@ pub enum WishlistSort {
     Title,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DealsSort {
+    #[default]
+    TopSpecials,
+    Deepest,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StoreItem {
     pub appid: u32,
@@ -476,14 +483,15 @@ pub fn fetch_store_frontpage() -> StoreFrontpage {
         }
     }
 
-    // 2. Also pull Steam's top-selling Specials list so even with HIDE OWNED on there are >= 10 deals
-    if specials_ids.len() < 42 {
+    // 2. Also pull Steam's top-selling Specials list (over-fetch 100 candidates so HIDE OWNED
+    //    and DEEPEST % have deep headroom even during Summer/Winter/Black Friday sales)
+    if specials_ids.len() < 105 {
         let sp_url = format!(
-            "https://store.steampowered.com/search/results/?specials=1&filter=topsellers&json=1&count=40&cc={}",
+            "https://store.steampowered.com/search/results/?specials=1&filter=topsellers&json=1&count=100&cc={}",
             percent_encode(&fp.country_code)
         );
-        if let Some(sp_raw) = curl_get_text(&sp_url, "5") {
-            for id in parse_search_specials_appids(&sp_raw, 40) {
+        if let Some(sp_raw) = curl_get_text(&sp_url, "6") {
+            for id in parse_search_specials_appids(&sp_raw, 100) {
                 if !specials_ids.contains(&id) {
                     specials_ids.push(id);
                 }
@@ -509,7 +517,7 @@ pub fn fetch_store_frontpage() -> StoreFrontpage {
             batch_ids.push(id);
         }
     };
-    for &id in specials_ids.iter().take(48) {
+    for &id in specials_ids.iter().take(108) {
         push_unique(id);
     }
     for &(id, _) in live_pairs.iter().take(10) {
@@ -522,12 +530,22 @@ pub fn fetch_store_frontpage() -> StoreFrontpage {
         push_unique(id);
     }
 
-    let mut hydrated: HashMap<u32, StoreItem> = HashMap::new();
-    for chunk in batch_ids.chunks(40) {
-        for item in fetch_browse_items_batch(chunk, &fp.country_code, false) {
-            hydrated.insert(item.appid, item);
+    let cc = fp.country_code.as_str();
+    let hydrated: HashMap<u32, StoreItem> = std::thread::scope(|scope| {
+        let handles: Vec<_> = batch_ids
+            .chunks(40)
+            .map(|chunk| scope.spawn(move || fetch_browse_items_batch(chunk, cc, false)))
+            .collect();
+        let mut map = HashMap::with_capacity(batch_ids.len());
+        for h in handles {
+            if let Ok(items) = h.join() {
+                for item in items {
+                    map.insert(item.appid, item);
+                }
+            }
         }
-    }
+        map
+    });
 
     // Merge fallback featured info with hydrated browse info
     let resolve = |appid: u32, peak_override: Option<u32>| -> Option<StoreItem> {
@@ -590,9 +608,9 @@ pub fn fetch_store_frontpage() -> StoreFrontpage {
         }
     }
 
-    // Build Weekly Deals (up to 40 discounted candidates fetched; UI displays 2 crisp pages of 5 unowned deals)
-    for &id in specials_ids.iter().take(48) {
-        if fp.weekly_deals.len() >= 40 {
+    // Build Weekly Deals (up to 100 discounted candidates; UI exposes up to 60 deals / 12 pages of 5)
+    for &id in specials_ids.iter().take(108) {
+        if fp.weekly_deals.len() >= 100 {
             break;
         }
         if let Some(item) = resolve(id, None) {

@@ -1,6 +1,8 @@
 use crate::icons::{self, svg};
 use crate::model::{AppState, format_players};
-use crate::store::{DossierTab, PulseFeed, SpecTier, StoreItem, StoreView, WishlistSort};
+use crate::store::{
+    DealsSort, DossierTab, PulseFeed, SpecTier, StoreItem, StoreView, WishlistSort,
+};
 use crate::theme::{GamePalette, palette, rgba, typo};
 use rune::{
     El, ScrollSpec, Spring, SurfaceFit, Tx, col, el, row, text, text_input,
@@ -593,19 +595,52 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
         .child(right_arrow)
 }
 
-/// Stage 02: Weekly Deals Panorama (2 pages of 5 uncropped 2:3 plates centered on the exhibition floor).
+/// Stage 02: Weekly Deals Panorama (up to 12 pages of 5 uncropped 2:3 plates centered on the exhibition floor).
 /// Whisper ±0.6° micro-tilt springs smoothly to 0° on hover with constant row height (no layout jumps).
 fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
     let all_deals = s.store_visible_deals_refs();
     let slice = s.store_visible_deals_page_refs();
     let total_deals = all_deals.len();
     let per_page = crate::model::DEALS_PER_PAGE;
+    let page = if total_deals == 0 {
+        0
+    } else {
+        s.store.deals_page.min(total_deals.saturating_sub(1) / per_page)
+    };
     let start_num = if total_deals == 0 {
         0
     } else {
-        s.store.deals_page * per_page + 1
+        page * per_page + 1
     };
-    let end_num = (s.store.deals_page * per_page + slice.len()).min(total_deals);
+    let end_num = (page * per_page + slice.len()).min(total_deals);
+
+    let mut sort_tabs = row().gap(12.0).center_y();
+    for (sort, lbl) in [
+        (DealsSort::TopSpecials, "TOP SPECIALS"),
+        (DealsSort::Deepest, "DEEPEST %"),
+    ] {
+        let on = s.store.deals_sort == sort;
+        sort_tabs = sort_tabs.child(
+            col()
+                .key(format!("deals-sort-{lbl}"))
+                .px(4.0)
+                .py(2.0)
+                .gap(2.0)
+                .radius(4.0)
+                .hover(palette::HOVER_WHITE)
+                .on_press(move |s: &mut AppState| s.store_set_deals_sort(sort))
+                .child(
+                    text(lbl)
+                        .font(typo::BADGE)
+                        .color(if on { gp.primary } else { palette::TEXT_MUTED }),
+                )
+                .child(el().w_full().h(1.5).fill(if on {
+                    gp.primary
+                } else {
+                    rgba(0, 0, 0, 0)
+                })),
+        );
+    }
 
     let header = row()
         .w_full()
@@ -625,36 +660,43 @@ fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
         )
         .child(
             row()
-                .gap(8.0)
+                .gap(14.0)
                 .center_y()
-                .child(
-                    text(format!("{start_num}–{end_num} OF {total_deals}"))
-                        .font(typo::MONO_SM)
-                        .color(palette::TEXT_MUTED),
-                )
+                .child(sort_tabs)
+                .child(el().w(1.0).h(12.0).fill(palette::HAIRLINE_SOFT))
                 .child(
                     row()
-                        .key("deals-prev")
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(5.0)
-                        .fill(rgba(255, 255, 255, 10))
-                        .border(1.0, palette::HAIRLINE_SOFT)
-                        .hover(palette::HOVER_WHITE)
-                        .on_press(|s: &mut AppState| s.store_cycle_deals_page(-1))
-                        .child(svg(&icons::CHEVRON_LEFT, 12.0, palette::TEXT_SECONDARY)),
-                )
-                .child(
-                    row()
-                        .key("deals-next")
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(5.0)
-                        .fill(rgba(255, 255, 255, 10))
-                        .border(1.0, palette::HAIRLINE_SOFT)
-                        .hover(palette::HOVER_WHITE)
-                        .on_press(|s: &mut AppState| s.store_cycle_deals_page(1))
-                        .child(svg(&icons::CHEVRON_RIGHT, 12.0, palette::TEXT_SECONDARY)),
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(format!("{start_num}–{end_num} OF {total_deals}"))
+                                .font(typo::MONO_SM)
+                                .color(palette::TEXT_MUTED),
+                        )
+                        .child(
+                            row()
+                                .key("deals-prev")
+                                .px(8.0)
+                                .py(4.0)
+                                .radius(5.0)
+                                .fill(rgba(255, 255, 255, 10))
+                                .border(1.0, palette::HAIRLINE_SOFT)
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(|s: &mut AppState| s.store_cycle_deals_page(-1))
+                                .child(svg(&icons::CHEVRON_LEFT, 12.0, palette::TEXT_SECONDARY)),
+                        )
+                        .child(
+                            row()
+                                .key("deals-next")
+                                .px(8.0)
+                                .py(4.0)
+                                .radius(5.0)
+                                .fill(rgba(255, 255, 255, 10))
+                                .border(1.0, palette::HAIRLINE_SOFT)
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(|s: &mut AppState| s.store_cycle_deals_page(1))
+                                .child(svg(&icons::CHEVRON_RIGHT, 12.0, palette::TEXT_SECONDARY)),
+                        ),
                 ),
         );
 
