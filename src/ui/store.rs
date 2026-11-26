@@ -374,8 +374,8 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
             .wrap()
     };
 
-    // Pricing ledger (unboxed tabular baseline + angled SVG discount badge)
-    let mut price_row = row().gap(12.0).center_y();
+    // Pricing ledger (clean unboxed tabular baseline without neon sticker)
+    let mut price_row = row().gap(10.0).center_y();
     if let Some(orig) = item.display_original_price() {
         price_row = price_row
             .child(
@@ -391,7 +391,11 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
             .color(palette::TEXT),
     );
     if item.discount_pct > 0 {
-        price_row = price_row.child(angled_discount_badge(item.discount_pct));
+        price_row = price_row.child(
+            text(format!("-{}%", item.discount_pct))
+                .font(typo::STORE_PRICE_SM)
+                .color(palette::PLAYABLE_GREEN),
+        );
     }
 
     let item_for_dossier = item.clone();
@@ -528,7 +532,7 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
                 .child(
                     text(format!("·  {} / {}", s.store.spotlight_idx + 1, spot_count))
                         .font(typo::MONO_SM)
-                        .color(palette::TEXT_MUTED),
+                        .color(palette::TEXT_SECONDARY),
                 ),
         )
         .child(title_block)
@@ -546,30 +550,6 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
         )
         .child(price_row)
         .child(actions);
-
-    let scroll_cue = row()
-        .w_full()
-        .justify_center()
-        .child(
-            row()
-                .key("spot-scroll-cue")
-                .px(14.0)
-                .py(5.0)
-                .gap(10.0)
-                .center_y()
-                .radius(999.0)
-                .fill(rgba(9, 11, 15, 155))
-                .border(1.0, palette::HAIRLINE_SOFT)
-                .hover(palette::HOVER_WHITE)
-                .on_press(|s: &mut AppState| s.store_jump_section(1))
-                .child(el().w(18.0).h(1.0).fill(palette::HAIRLINE))
-                .child(
-                    text("01 / 03  ·  WEEKLY DEALS ↓")
-                        .font(typo::BADGE)
-                        .color(rgba(244, 246, 250, 178)),
-                )
-                .child(el().w(18.0).h(1.0).fill(palette::HAIRLINE)),
-        );
 
     let left_arrow = el()
         .key("spot-prev")
@@ -606,11 +586,8 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
                 .h_full()
                 .pl(78.0)
                 .pr(78.0)
-                .pt(46.0)
-                .pb(20.0)
-                .justify_between()
-                .child(left_identity)
-                .child(scroll_cue),
+                .justify_center()
+                .child(left_identity),
         )
         .child(left_arrow)
         .child(right_arrow)
@@ -720,12 +697,6 @@ fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
             art_plate = art_plate.pixels_fit(&slots[slot], SurfaceFit::Fit);
         }
 
-        if item.discount_pct > 0 {
-            art_plate = art_plate.child(
-                el().pin(Some(10.0), Some(10.0), None, None)
-                    .child(angled_discount_badge(item.discount_pct)),
-            );
-        }
         if owned {
             art_plate = art_plate.child(
                 el().pin(Some(10.0), None, None, Some(10.0)).child(
@@ -752,6 +723,48 @@ fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
             "Steam Catalog".to_string()
         };
 
+        let mut subtitle_row = row().w_full().center_y().gap(6.0).child(
+            text(dev_or_rev)
+                .font(typo::MONO_SM)
+                .color(palette::TEXT_SECONDARY)
+                .truncate(),
+        );
+        if let Some(db) = item.deck_badge() {
+            subtitle_row = subtitle_row
+                .child(text("·").font(typo::MONO_SM).color(palette::TEXT_MUTED))
+                .child(
+                    text(db.trim_start_matches("Deck: "))
+                        .font(typo::BADGE)
+                        .color(if item.deck_category == 3 {
+                            palette::PLAYABLE_GREEN
+                        } else {
+                            palette::UPDATE_AMBER
+                        }),
+                );
+        }
+
+        let mut price_footer = row().w_full().center_y().gap(7.0).pt(2.0);
+        if item.discount_pct > 0 {
+            price_footer = price_footer.child(
+                text(format!("-{}%", item.discount_pct))
+                    .font(typo::BADGE)
+                    .color(palette::PLAYABLE_GREEN),
+            );
+        }
+        price_footer = price_footer.child(
+            text(item.display_price())
+                .font(typo::STORE_PRICE_SM)
+                .color(palette::TEXT),
+        );
+        if let Some(orig) = item.display_original_price() {
+            price_footer = price_footer.child(
+                text(format!("({orig})"))
+                    .font(typo::MONO_SM)
+                    .color(palette::TEXT_MUTED)
+                    .truncate(),
+            );
+        }
+
         let meta = col()
             .w_full()
             .pt(10.0)
@@ -762,61 +775,8 @@ fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
                     .color(palette::TEXT)
                     .truncate(),
             )
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(6.0)
-                    .child(
-                        text(dev_or_rev)
-                            .font(typo::MONO_SM)
-                            .color(palette::TEXT_MUTED)
-                            .truncate(),
-                    )
-                    .child(if let Some(db) = item.deck_badge() {
-                        text(db.trim_start_matches("Deck: "))
-                            .font(typo::BADGE)
-                            .color(if item.deck_category == 3 {
-                                palette::PLAYABLE_GREEN
-                            } else {
-                                palette::UPDATE_AMBER
-                            })
-                    } else {
-                        el()
-                    }),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .pt(2.0)
-                    .child(
-                        row()
-                            .gap(7.0)
-                            .center_y()
-                            .child(if let Some(orig) = item.display_original_price() {
-                                text(orig).font(typo::MONO_SM).color(palette::TEXT_MUTED)
-                            } else {
-                                el()
-                            })
-                            .child(
-                                text(item.display_price())
-                                    .font(typo::STORE_PRICE_SM)
-                                    .color(palette::TEXT),
-                            ),
-                    )
-                    .child(
-                        text("DOSSIER →")
-                            .font(typo::BADGE)
-                            .color(if is_hovered {
-                                gp.primary
-                            } else {
-                                palette::TEXT_MUTED.alpha(0.55)
-                            }),
-                    ),
-            );
+            .child(subtitle_row)
+            .child(price_footer);
 
         let plate_col = col()
             .key(format!("deal-plate-col-{slot}"))
@@ -1637,6 +1597,15 @@ fn dossier_view(s: &AppState, gp: GamePalette) -> El {
                     .color(rgba(9, 12, 16, 255)),
             )
     } else {
+        let price_label = if item.discount_pct > 0 {
+            format!(
+                "PURCHASE IN BROWSER · {} (-{}%)",
+                item.display_price(),
+                item.discount_pct
+            )
+        } else {
+            format!("PURCHASE IN BROWSER · {}", item.display_price())
+        };
         row()
             .key("dossier-purchase-browser")
             .h(38.0)
@@ -1652,11 +1621,7 @@ fn dossier_view(s: &AppState, gp: GamePalette) -> El {
                     &format!("{} checkout in browser", item_buy.name),
                 );
             })
-            .child(
-                text(format!("PURCHASE IN BROWSER — {}", item.display_price()))
-                    .font(typo::BUTTON)
-                    .color(gp.accent_ink),
-            )
+            .child(text(price_label).font(typo::BUTTON).color(gp.accent_ink))
             .child(svg(&icons::EXTERNAL, 13.0, gp.accent_ink))
     };
 
@@ -1669,8 +1634,14 @@ fn dossier_view(s: &AppState, gp: GamePalette) -> El {
                 .gap(12.0)
                 .center_y()
                 .child(buy_btn)
-                .child(if item.discount_pct > 0 {
-                    angled_discount_badge(item.discount_pct)
+                .child(if !owned && item.discount_pct > 0 {
+                    if let Some(orig) = item.display_original_price() {
+                        text(format!("was {orig}"))
+                            .font(typo::MONO_SM)
+                            .color(palette::TEXT_MUTED)
+                    } else {
+                        el()
+                    }
                 } else {
                     el()
                 })
@@ -1789,7 +1760,9 @@ fn dossier_view(s: &AppState, gp: GamePalette) -> El {
                 ),
         );
 
-    if let Some(overlay) = dossier_full_lightbox_overlay(s, &item, extra, gp) {
+    if let Some(overlay) = dossier_video_fullscreen_overlay(s, &item, gp) {
+        root = root.child(overlay);
+    } else if let Some(overlay) = dossier_full_lightbox_overlay(s, &item, extra, gp) {
         root = root.child(overlay);
     }
     root
@@ -2021,7 +1994,7 @@ fn dossier_overview_pillar(
 
     let mut out = col()
         .key("dossier-pillar-1")
-        .grow(0.30)
+        .grow(0.29)
         .min_w(0.0)
         .gap(10.0)
         .child(ledger);
@@ -2042,8 +2015,17 @@ fn dossier_media_pillar(
     extra: Option<&crate::store::StoreDossierExtra>,
     gp: GamePalette,
 ) -> El {
-    let tr_url = extra
-        .and_then(|e| e.trailer_url.clone())
+    let trailers = extra.map(|e| e.trailers.as_slice()).unwrap_or(&[]);
+    let trailer_count = trailers.len();
+    let cur_trailer_idx = if trailer_count > 0 {
+        s.store.trailer_idx.min(trailer_count - 1)
+    } else {
+        0
+    };
+    let cur_trailer = trailers.get(cur_trailer_idx);
+    let tr_url = cur_trailer
+        .map(|t| t.stream_url.clone())
+        .or_else(|| extra.and_then(|e| e.trailer_url.clone()))
         .unwrap_or_else(|| item.store_url());
     let t_name = item.name.clone();
 
@@ -2052,8 +2034,71 @@ fn dossier_media_pillar(
     let page_end = (page_start + 4).min(total_shots);
     let visible_slots = page_end.saturating_sub(page_start);
 
-    let pager_el = if total_shots > 4 {
-        Some(
+    // Matching sub-bar directly above the Trailer player (with `< >` arrows across multiple trailers)
+    let trailer_title = cur_trailer
+        .map(|t| t.name.trim())
+        .filter(|n| !n.is_empty())
+        .map(|n| format!("TRAILER  ·  {}", truncate_editorial(n, 34)))
+        .unwrap_or_else(|| "TRAILER".to_string());
+    let mut trailer_header = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            text(trailer_title)
+                .grow(1.0)
+                .min_w(0.0)
+                .font(typo::BADGE)
+                .color(palette::TEXT_SECONDARY)
+                .truncate(),
+        );
+    if trailer_count > 1 {
+        trailer_header = trailer_header.child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(format!("{} / {}", cur_trailer_idx + 1, trailer_count))
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT_MUTED),
+                )
+                .child(
+                    row()
+                        .key("trailer-prev")
+                        .px(6.0)
+                        .py(3.0)
+                        .radius(4.0)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.store_cycle_trailer(-1))
+                        .child(svg(&icons::CHEVRON_LEFT, 12.0, palette::TEXT_SECONDARY)),
+                )
+                .child(
+                    row()
+                        .key("trailer-next")
+                        .px(6.0)
+                        .py(3.0)
+                        .radius(4.0)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.store_cycle_trailer(1))
+                        .child(svg(&icons::CHEVRON_RIGHT, 12.0, palette::TEXT_SECONDARY)),
+                ),
+        );
+    }
+
+    // Matching sub-bar directly above the 2x2 Captures grid
+    let mut captures_header = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            text("CAPTURES")
+                .font(typo::BADGE)
+                .color(palette::TEXT_SECONDARY),
+        );
+    if total_shots > 4 {
+        captures_header = captures_header.child(
             row()
                 .gap(8.0)
                 .center_y()
@@ -2082,58 +2127,221 @@ fn dossier_media_pillar(
                         .on_press(|s: &mut AppState| s.store_cycle_media_page(1))
                         .child(svg(&icons::CHEVRON_RIGHT, 12.0, palette::TEXT_SECONDARY)),
                 ),
-        )
+        );
     } else if total_shots > 0 {
-        Some(
-            text(format!("{total_shots} CAPTURES"))
+        captures_header = captures_header.child(
+            text(format!("{total_shots} / {total_shots}"))
                 .font(typo::MONO_SM)
                 .color(palette::TEXT_MUTED),
-        )
-    } else {
-        None
-    };
-
-    let trailer_card = el()
-        .key("dossier-trailer-handoff")
-        .w_full()
-        .h(172.0)
-        .radius(8.0)
-        .clip_rounded(8.0)
-        .hover(gp.accent_soft)
-        .on_press(move |s: &mut AppState| {
-            s.open_target(&tr_url, &format!("{t_name} trailer"));
-        })
-        .child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels_fit(&s.active_banner, SurfaceFit::Fill),
-        )
-        .child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .fill(rgba(7, 9, 13, 152)),
-        )
-        .child(
-            col()
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .center()
-                .gap(7.0)
-                .child(
-                    el().size(42.0, 42.0)
-                        .radius(999.0)
-                        .fill(gp.accent_soft)
-                        .center()
-                        .child(svg(&icons::PLAY, 17.0, gp.primary)),
-                )
-                .child(
-                    text("WATCH TRAILER ↗")
-                        .font(typo::BUTTON)
-                        .color(palette::TEXT),
-                )
-                .child(
-                    text("Opens externally · 0 MB video RAM")
-                        .font(typo::MONO_SM)
-                        .color(palette::TEXT_SECONDARY),
-                ),
         );
+    }
+
+    let video_active = s
+        .store
+        .video_player
+        .as_ref()
+        .is_some_and(|p| p.appid == item.appid);
+    let dossier_loading = s.store.dossier_loading && extra.is_none();
+    let has_stream = cur_trailer.is_some() || extra.and_then(|e| e.trailer_url.as_ref()).is_some();
+    let libmpv_ok = crate::video::is_libmpv_available_on_disk();
+    let can_embed = (has_stream || dossier_loading) && libmpv_ok;
+
+    let trailer_card = if video_active {
+        let st = &s.store.video_status;
+        let pct = if st.duration > 0.5 {
+            (st.time_pos / st.duration).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut video_box = el()
+            .key("dossier-trailer-embedded")
+            .w_full()
+            .h(208.0)
+            .radius(8.0)
+            .clip_rounded(8.0)
+            .fill(rgba(6, 8, 12, 235))
+            .on_press(|s: &mut AppState| s.store_toggle_trailer_fullscreen());
+
+        if let Some(ref vslot) = s.store.video_slot {
+            video_box = video_box.child(
+                el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .pixels_fit(vslot, SurfaceFit::Fit),
+            );
+        }
+        if !st.has_frame {
+            video_box = video_box.child(
+                col()
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .center()
+                    .gap(6.0)
+                    .child(
+                        text("BUFFERING TRAILER…")
+                            .font(typo::BADGE)
+                            .color(gp.primary),
+                    ),
+            );
+        }
+
+        let bar = col()
+            .pin(Some(0.0), None, Some(0.0), Some(0.0))
+            .fill(rgba(6, 8, 12, 198))
+            .child(
+                row()
+                    .w_full()
+                    .h(2.5)
+                    .fill(rgba(255, 255, 255, 26))
+                    .child(el().grow(pct as f32).h_full().fill(gp.primary))
+                    .child(el().grow((1.0 - pct) as f32).h_full()),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .justify_between()
+                    .center_y()
+                    .child(
+                        row()
+                            .gap(10.0)
+                            .center_y()
+                            .child(
+                                row()
+                                    .key("vid-inline-pause")
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .gap(5.0)
+                                    .center_y()
+                                    .radius(4.0)
+                                    .hover(palette::HOVER_WHITE)
+                                    .on_press(|s: &mut AppState| s.store_toggle_trailer_pause())
+                                    .child(svg(
+                                        if st.paused { &icons::PLAY } else { &icons::PAUSE },
+                                        11.0,
+                                        palette::TEXT,
+                                    ))
+                                    .child(
+                                        text(if st.paused { "PLAY" } else { "PAUSE" })
+                                            .font(typo::BADGE)
+                                            .color(palette::TEXT),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .key("vid-inline-mute")
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .hover(palette::HOVER_WHITE)
+                                    .on_press(|s: &mut AppState| s.store_toggle_trailer_mute())
+                                    .child(
+                                        text(if st.muted { "MUTED" } else { "AUDIO ON" })
+                                            .font(typo::BADGE)
+                                            .color(if st.muted {
+                                                palette::TEXT_MUTED
+                                            } else {
+                                                gp.primary
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                text(format!(
+                                    "{} / {}",
+                                    format_mmss(st.time_pos),
+                                    format_mmss(st.duration)
+                                ))
+                                .font(typo::MONO_SM)
+                                .color(palette::TEXT_SECONDARY),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                row()
+                                    .key("vid-inline-fs")
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .hover(palette::HOVER_WHITE)
+                                    .on_press(|s: &mut AppState| {
+                                        s.store_toggle_trailer_fullscreen()
+                                    })
+                                    .child(text("FULLSCREEN").font(typo::BADGE).color(gp.primary)),
+                            )
+                            .child(
+                                row()
+                                    .key("vid-inline-stop")
+                                    .px(5.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .hover(palette::HOVER_WHITE)
+                                    .on_press(|s: &mut AppState| s.store_stop_trailer())
+                                    .child(svg(&icons::CLOSE, 11.0, palette::TEXT_SECONDARY)),
+                            ),
+                    ),
+            );
+        video_box.child(bar)
+    } else {
+        let headline = if s.store.pending_trailer_play {
+            "STARTING TRAILER…"
+        } else if dossier_loading {
+            "LOADING TRAILER…"
+        } else if can_embed {
+            "PLAY TRAILER"
+        } else {
+            "WATCH TRAILER ↗"
+        };
+        let sub = if s.store.pending_trailer_play {
+            "Queued · starts automatically once metadata finishes"
+        } else if dossier_loading {
+            "Click to auto-play as soon as stream info loads"
+        } else if can_embed {
+            "Inline stream · click video for fullscreen · 0 MB idle"
+        } else {
+            "Opens externally · 0 MB video RAM"
+        };
+        el().key("dossier-trailer-handoff")
+            .w_full()
+            .h(184.0)
+            .radius(8.0)
+            .clip_rounded(8.0)
+            .hover(gp.accent_soft)
+            .on_press(move |s: &mut AppState| {
+                if can_embed {
+                    s.store_start_trailer();
+                } else {
+                    s.open_target(&tr_url, &format!("{t_name} trailer"));
+                }
+            })
+            .child(
+                el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .pixels_fit(&s.active_banner, SurfaceFit::Fill),
+            )
+            .child(
+                el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .fill(rgba(7, 9, 13, 152)),
+            )
+            .child(
+                col()
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .center()
+                    .gap(7.0)
+                    .child(
+                        el().size(44.0, 44.0)
+                            .radius(999.0)
+                            .fill(gp.accent_soft)
+                            .center()
+                            .child(svg(&icons::PLAY, 18.0, gp.primary)),
+                    )
+                    .child(text(headline).font(typo::BUTTON).color(palette::TEXT))
+                    .child(
+                        text(sub)
+                            .font(typo::MONO_SM)
+                            .color(palette::TEXT_SECONDARY),
+                    ),
+            )
+    };
 
     let make_shot = |slot: usize| -> El {
         let global_idx = page_start + slot;
@@ -2143,7 +2351,7 @@ fn dossier_media_pillar(
             .key(format!("dossier-shot-{global_idx}"))
             .grow(1.0)
             .min_w(0.0)
-            .h(124.0)
+            .h(132.0)
             .radius(7.0)
             .clip_rounded(7.0)
             .fill(rgba(16, 20, 28, 190))
@@ -2161,12 +2369,14 @@ fn dossier_media_pillar(
 
     let mut pillar = col()
         .key("dossier-media-pillar")
-        .grow(0.34)
+        .grow(0.37)
         .min_w(0.0)
-        .gap(12.0)
-        .child(dossier_pillar_header("MEDIA", pager_el, gp))
+        .gap(10.0)
+        .child(dossier_pillar_header("MEDIA", None, gp))
+        .child(trailer_header)
         .child(trailer_card)
-        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT));
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        .child(captures_header);
 
     for pair in (0..visible_slots).collect::<Vec<_>>().chunks(2) {
         let mut r = row().w_full().gap(10.0);
@@ -2179,6 +2389,219 @@ fn dossier_media_pillar(
         pillar = pillar.child(r);
     }
     pillar
+}
+
+fn dossier_video_fullscreen_overlay(
+    s: &AppState,
+    item: &StoreItem,
+    gp: GamePalette,
+) -> Option<El> {
+    if !s.store.video_fullscreen || s.store.video_player.is_none() {
+        return None;
+    }
+    let st = &s.store.video_status;
+    let pct = if st.duration > 0.5 {
+        (st.time_pos / st.duration).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let mut frame = el()
+        .key("dossier-video-fs-canvas")
+        .grow(1.0)
+        .w_full()
+        .min_h(0.0)
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .on_press(|s: &mut AppState| s.store_toggle_trailer_pause());
+    if let Some(ref vslot) = s.store.video_slot {
+        frame = frame.pixels_fit(vslot, SurfaceFit::Fit);
+    }
+
+    Some(
+        el().key("dossier-video-fs-overlay")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .backdrop_blur(18.0)
+            .fill(rgba(5, 7, 11, 236))
+            .on_press(|s: &mut AppState| {
+                s.store.video_fullscreen = false;
+            })
+            .child(
+                col()
+                    .w_full()
+                    .h_full()
+                    .px(44.0)
+                    .py(28.0)
+                    .gap(12.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .center_y()
+                            .child(
+                                text(format!("TRAILER  ·  {}", item.name.to_uppercase()))
+                                    .font(typo::STORE_PILLAR)
+                                    .color(gp.primary),
+                            )
+                            .child(
+                                row()
+                                    .gap(12.0)
+                                    .center_y()
+                                    .child(
+                                        row()
+                                            .key("vid-fs-exit")
+                                            .px(10.0)
+                                            .py(5.0)
+                                            .radius(6.0)
+                                            .hover(palette::HOVER_WHITE)
+                                            .on_press(|s: &mut AppState| {
+                                                s.store.video_fullscreen = false;
+                                            })
+                                            .child(
+                                                text("ESC · MINIMIZE")
+                                                    .font(typo::BADGE)
+                                                    .color(palette::TEXT_SECONDARY),
+                                            ),
+                                    )
+                                    .child(
+                                        row()
+                                            .key("vid-fs-stop")
+                                            .px(10.0)
+                                            .py(5.0)
+                                            .gap(5.0)
+                                            .radius(6.0)
+                                            .hover(palette::HOVER_WHITE)
+                                            .on_press(|s: &mut AppState| s.store_stop_trailer())
+                                            .child(text("STOP").font(typo::BADGE).color(palette::TEXT))
+                                            .child(svg(&icons::CLOSE, 13.0, palette::TEXT)),
+                                    ),
+                            ),
+                    )
+                    .child(frame)
+                    .child(
+                        col()
+                            .w_full()
+                            .gap(8.0)
+                            .on_press(|_s: &mut AppState| {})
+                            .child(
+                                row()
+                                    .w_full()
+                                    .h(3.0)
+                                    .radius(2.0)
+                                    .fill(rgba(255, 255, 255, 28))
+                                    .child(el().grow(pct as f32).h_full().fill(gp.primary))
+                                    .child(el().grow((1.0 - pct) as f32).h_full()),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .justify_between()
+                                    .center_y()
+                                    .child(
+                                        row()
+                                            .gap(12.0)
+                                            .center_y()
+                                            .child(
+                                                row()
+                                                    .key("vid-fs-back5")
+                                                    .px(8.0)
+                                                    .py(4.0)
+                                                    .radius(5.0)
+                                                    .hover(palette::HOVER_WHITE)
+                                                    .on_press(|s: &mut AppState| {
+                                                        s.store_seek_trailer(-5.0)
+                                                    })
+                                                    .child(
+                                                        text("−5s")
+                                                            .font(typo::BADGE)
+                                                            .color(palette::TEXT_SECONDARY),
+                                                    ),
+                                            )
+                                            .child(
+                                                row()
+                                                    .key("vid-fs-pause")
+                                                    .px(10.0)
+                                                    .py(4.0)
+                                                    .gap(6.0)
+                                                    .center_y()
+                                                    .radius(5.0)
+                                                    .hover(palette::HOVER_WHITE)
+                                                    .on_press(|s: &mut AppState| {
+                                                        s.store_toggle_trailer_pause()
+                                                    })
+                                                    .child(svg(
+                                                        if st.paused {
+                                                            &icons::PLAY
+                                                        } else {
+                                                            &icons::PAUSE
+                                                        },
+                                                        12.0,
+                                                        palette::TEXT,
+                                                    ))
+                                                    .child(
+                                                        text(if st.paused {
+                                                            "PLAY"
+                                                        } else {
+                                                            "PAUSE"
+                                                        })
+                                                        .font(typo::BADGE)
+                                                        .color(palette::TEXT),
+                                                    ),
+                                            )
+                                            .child(
+                                                row()
+                                                    .key("vid-fs-fwd5")
+                                                    .px(8.0)
+                                                    .py(4.0)
+                                                    .radius(5.0)
+                                                    .hover(palette::HOVER_WHITE)
+                                                    .on_press(|s: &mut AppState| {
+                                                        s.store_seek_trailer(5.0)
+                                                    })
+                                                    .child(
+                                                        text("+5s")
+                                                            .font(typo::BADGE)
+                                                            .color(palette::TEXT_SECONDARY),
+                                                    ),
+                                            )
+                                            .child(
+                                                row()
+                                                    .key("vid-fs-mute")
+                                                    .px(8.0)
+                                                    .py(4.0)
+                                                    .radius(5.0)
+                                                    .hover(palette::HOVER_WHITE)
+                                                    .on_press(|s: &mut AppState| {
+                                                        s.store_toggle_trailer_mute()
+                                                    })
+                                                    .child(
+                                                        text(if st.muted {
+                                                            "MUTED (M)"
+                                                        } else {
+                                                            "AUDIO ON (M)"
+                                                        })
+                                                        .font(typo::BADGE)
+                                                        .color(if st.muted {
+                                                            palette::TEXT_MUTED
+                                                        } else {
+                                                            gp.primary
+                                                        }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        text(format!(
+                                            "{} / {}  ·  Space Play/Pause  ·  ←/→ Seek",
+                                            format_mmss(st.time_pos),
+                                            format_mmss(st.duration)
+                                        ))
+                                        .font(typo::MONO_SM)
+                                        .color(palette::TEXT_MUTED),
+                                    ),
+                            ),
+                    ),
+            ),
+    )
 }
 
 fn dossier_full_lightbox_overlay(
@@ -2325,7 +2748,7 @@ fn dossier_perf_and_specs_pillar(
 
     let mut out = col()
         .key("dossier-pillar-2")
-        .grow(0.36)
+        .grow(0.34)
         .min_w(0.0)
         .gap(12.0)
         .child(dossier_pillar_header("PERFORMANCE", rig_tag, gp));
@@ -2589,6 +3012,13 @@ fn angled_discount_badge(pct: u8) -> El {
                         .color(rgba(8, 14, 12, 255)),
                 ),
         )
+}
+
+fn format_mmss(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let m = total / 60;
+    let s = total % 60;
+    format!("{m}:{s:02}")
 }
 
 fn format_commas(n: u32) -> String {

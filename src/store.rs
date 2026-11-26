@@ -149,11 +149,19 @@ pub struct StoreWishlistResult {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct StoreTrailer {
+    pub name: String,
+    pub stream_url: String,
+    pub poster_url: String,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct StoreDossierExtra {
     pub appid: u32,
     pub detailed_desc: String,
     pub screenshots: Vec<String>,
     pub screenshots_full: Vec<String>,
+    pub trailers: Vec<StoreTrailer>,
     pub trailer_poster_url: Option<String>,
     pub trailer_url: Option<String>,
     pub pc_min_specs: Vec<(String, String)>,
@@ -726,32 +734,75 @@ pub fn fetch_store_wishlist(
     }
 }
 
-/// Lazy-fetch full Archival Monograph details for one Store game (screenshots, trailer, HTML specs ledger,
-/// live players, ProtonDB tier, Valve Deck Compat, HLTB, AWACY anti-cheat, RenoDX HDR).
-pub fn fetch_store_dossier(appid: u32, title: &str, cc: &str) -> StoreDossierExtra {
+/// Lazy-fetch full Archival Monograph details for one Store game in parallel across all endpoints
+/// (appdetails in English for international descriptions/specs/trailers, live players, ProtonDB,
+/// Valve Deck Compat, HLTB, CheapShark historical low, Valve live Deck FPS & local rig estimate).
+pub fn fetch_store_dossier(appid: u32, title: &str, _cc: &str) -> StoreDossierExtra {
     let mut extra = StoreDossierExtra {
         appid,
         ..Default::default()
     };
 
-    // 1. Live concurrent players
-    if let Some(raw) = curl_get_text(
-        &format!("https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/?appid={appid}"),
-        "4",
-    ) {
-        extra.live_players = extract_json_u32(&raw, "\"player_count\":");
-    }
+    // Run all 7 independent telemetry/catalog endpoints concurrently (~0.5-0.7s instead of ~2.8s serial).
+    // Always pass `l=english&cc=US` to `appdetails` so descriptions, specs, and trailers are English
+    // regardless of region (regional currency pricing already comes from `StoreItem`).
+    let (
+        live_players,
+        appdetails_raw,
+        protondb_tier,
+        deck_compat,
+        hltb_hours,
+        historical_low_usd,
+        valve_fps,
+    ) = std::thread::scope(|s| {
+        let h_players = s.spawn(move || {
+            curl_get_text(
+                &format!("https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/?appid={appid}"),
+                "4",
+            )
+            .and_then(|raw| extract_json_u32(&raw, "\"player_count\":"))
+        });
+        let h_details = s.spawn(move || {
+            curl_get_text(
+                &format!("https://store.steampowered.com/api/appdetails?appids={appid}&l=english&cc=US"),
+                "5",
+            )
+        });
+        let h_pdb = s.spawn(move || {
+            curl_get_text(
+                &format!("https://www.protondb.com/api/v1/reports/summaries/{appid}.json"),
+                "4",
+            )
+            .and_then(|raw| extract_json_str(&raw, "\"tier\":\""))
+            .and_then(|tier| {
+                let mut c = tier.chars();
+                c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+            })
+        });
+        let h_deck = s.spawn(move || fetch_deck_compat_report(appid));
+        let h_hltb = s.spawn(move || fetch_hltb_hours(appid, title));
+        let h_low = s.spawn(move || fetch_historical_low_usd(appid));
+        let h_fps = s.spawn(move || fetch_valve_framerate_stats(appid));
 
-    // 2. Store `appdetails` for full screenshots, trailers, metacritic, and HTML PC/Linux system requirements
-    let cc_q = if cc.is_empty() {
-        String::new()
-    } else {
-        format!("&cc={}", percent_encode(cc))
-    };
-    if let Some(raw) = curl_get_text(
-        &format!("https://store.steampowered.com/api/appdetails?appids={appid}&l=english{cc_q}"),
-        "6",
-    ) {
+        (
+            h_players.join().ok().flatten(),
+            h_details.join().ok().flatten(),
+            h_pdb.join().ok().flatten(),
+            h_deck.join().ok().flatten(),
+            h_hltb.join().ok().flatten(),
+            h_low.join().ok().flatten(),
+            h_fps.join().ok().flatten(),
+        )
+    });
+
+    extra.live_players = live_players;
+    extra.protondb_tier = protondb_tier;
+    extra.deck_compat = deck_compat;
+    extra.hltb_hours = hltb_hours;
+    extra.historical_low_usd = historical_low_usd;
+    extra.valve_fps = valve_fps;
+
+    if let Some(raw) = appdetails_raw {
         if let Some(desc) = extract_json_str(&raw, "\"short_description\":\"") {
             extra.detailed_desc = decode_html_text(&desc);
         }
@@ -789,16 +840,38 @@ pub fn fetch_store_dossier(appid: u32, title: &str, cc: &str) -> StoreDossierExt
             }
         }
 
-        // First trailer poster + webm/mp4 URL (external handoff — never decoded inline!)
+        // Parse ALL Steam trailers (HLS/DASH/MP4) so the Media pillar can cycle every trailer
         if let Some(mv_pos) = raw.find("\"movies\":[") {
-            let slice = &raw[mv_pos..];
-            if let Some(thumb) = extract_json_str(slice, "\"thumbnail\":\"") {
-                extra.trailer_poster_url = Some(thumb.replace("\\/", "/"));
+            let slice = &raw[mv_pos + "\"movies\":[".len()..];
+            for obj in split_top_level_json_objects(slice).into_iter().take(10) {
+                let stream = extract_json_str(obj, "\"hls_h264\":\"")
+                    .or_else(|| extract_json_str(obj, "\"dash_h264\":\""))
+                    .or_else(|| extract_json_str(obj, "\"max\":\""))
+                    .or_else(|| extract_json_str(obj, "\"480\":\""))
+                    .map(|u| u.replace("\\/", "/"));
+                let Some(stream_url) = stream else {
+                    continue;
+                };
+                if extra.trailers.iter().any(|t| t.stream_url == stream_url) {
+                    continue;
+                }
+                let name = extract_json_str(obj, "\"name\":\"")
+                    .map(|n| decode_html_text(&n))
+                    .unwrap_or_default();
+                let poster_url = extract_json_str(obj, "\"thumbnail\":\"")
+                    .map(|u| u.replace("\\/", "/"))
+                    .unwrap_or_default();
+                extra.trailers.push(StoreTrailer {
+                    name,
+                    stream_url,
+                    poster_url,
+                });
             }
-            if let Some(mp4) = extract_json_str(slice, "\"480\":\"")
-                .or_else(|| extract_json_str(slice, "\"max\":\""))
-            {
-                extra.trailer_url = Some(mp4.replace("\\/", "/"));
+            if let Some(first) = extra.trailers.first() {
+                extra.trailer_url = Some(first.stream_url.clone());
+                if !first.poster_url.is_empty() {
+                    extra.trailer_poster_url = Some(first.poster_url.clone());
+                }
             }
         }
 
@@ -845,20 +918,7 @@ pub fn fetch_store_dossier(appid: u32, title: &str, cc: &str) -> StoreDossierExt
         }
     }
 
-    // 3. Decision telemetry (ProtonDB, Valve Deck Compat, HLTB, AWACY Anti-Cheat, RenoDX HDR)
-    if let Some(raw) = curl_get_text(
-        &format!("https://www.protondb.com/api/v1/reports/summaries/{appid}.json"),
-        "4",
-    ) {
-        if let Some(tier) = extract_json_str(&raw, "\"tier\":\"") {
-            let mut c = tier.chars();
-            if let Some(f) = c.next() {
-                extra.protondb_tier = Some(f.to_uppercase().collect::<String>() + c.as_str());
-            }
-        }
-    }
-    extra.deck_compat = fetch_deck_compat_report(appid);
-    extra.hltb_hours = fetch_hltb_hours(appid, title);
+    // Local/cached fast lookups (RenoDX, AWACY, Local Rig FPS scaling)
     extra.renodx_hdr = lookup_renodx_hdr(title);
 
     let awacy = load_awacy_anticheat_map();
@@ -874,9 +934,6 @@ pub fn fetch_store_dossier(appid: u32, title: &str, cc: &str) -> StoreDossierExt
         extra.anticheat_note = Some(info.clone());
     }
 
-    // 4. Historical Low (CheapShark public API, 24h cached) + Valve live FPS & Local Rig scaling estimate
-    extra.historical_low_usd = fetch_historical_low_usd(appid);
-    extra.valve_fps = fetch_valve_framerate_stats(appid);
     let rig = local_rig_profile();
     extra.rig_estimate = Some(estimate_rig_performance(
         rig,

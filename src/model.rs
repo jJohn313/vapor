@@ -43,6 +43,7 @@ use crate::steam::{
     write_steam_launch_options,
 };
 use crate::theme::GamePalette;
+use crate::video::{EmbeddedVideoPlayer, VIDEO_H, VIDEO_W, VideoStatus};
 use rune::{Pixels, TextEdit, Waker};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -602,6 +603,14 @@ pub struct StoreState {
     pub full_media_slot: Option<Pixels>,
     pub full_media_loaded_idx: Option<usize>,
     pub full_media_seq: u64,
+    /// Lazy single fixed video surface reused in-place (0 ImageAtlas leaks across plays)
+    pub video_slot: Option<Pixels>,
+    pub video_player: Option<EmbeddedVideoPlayer>,
+    pub video_status: VideoStatus,
+    pub video_fullscreen: bool,
+    pub trailer_idx: usize,
+    pub pending_trailer_play: bool,
+    pub dossier_cache: VecDeque<(u32, StoreDossierExtra)>,
     pub active_palette: GamePalette,
     pub palette_cache: HashMap<u32, GamePalette>,
     pub spotlight_cache: VecDeque<CachedStoreHero>,
@@ -660,6 +669,13 @@ impl StoreState {
             full_media_slot: None,
             full_media_loaded_idx: None,
             full_media_seq: 0,
+            video_slot: None,
+            video_player: None,
+            video_status: VideoStatus::default(),
+            video_fullscreen: false,
+            trailer_idx: 0,
+            pending_trailer_play: false,
+            dossier_cache: VecDeque::with_capacity(8),
             active_palette: default_palette,
             palette_cache: HashMap::new(),
             spotlight_cache: VecDeque::with_capacity(SPOT_HERO_CACHE_CAP),
@@ -1250,11 +1266,13 @@ impl AppState {
     }
 
     pub fn open_library(&mut self) {
+        self.store_stop_trailer();
         self.app_mode = AppMode::Library;
         self.store.search_open = false;
         self.store.pending_backdrop = None;
         // Reclaim transient Store metadata, decoded slots, & pending art queues when returning to Library
         self.store.dossier_extra = None;
+        self.store.dossier_cache.clear();
         self.store.active_media_idx = None;
         self.store.media_slots = None;
         self.store.thumb_slots = None;
@@ -1285,6 +1303,7 @@ impl AppState {
     }
 
     pub fn open_owned_game_from_store(&mut self, appid: u32) {
+        self.store_stop_trailer();
         if let Some(idx) = self.games.iter().position(|g| g.appid == appid) {
             self.app_mode = AppMode::Library;
             self.store.search_open = false;
@@ -1379,6 +1398,7 @@ impl AppState {
     }
 
     pub fn store_go_home(&mut self) {
+        self.store_stop_trailer();
         self.store.view = StoreView::Landing;
         self.store.search_open = false;
         self.store.hovered_deal_slot = None;
@@ -1617,6 +1637,7 @@ impl AppState {
     }
 
     pub fn store_open_full_media(&mut self, global_idx: usize) {
+        self.store.video_fullscreen = false;
         let Some(extra) = self.store.dossier_extra.as_ref() else {
             return;
         };
@@ -1688,6 +1709,118 @@ impl AppState {
         self.store.full_media_slot = None;
         self.store.full_media_loaded_idx = None;
         release_freed_heap_to_os();
+    }
+
+    /// Start embedded `libmpv` playback directly inside the Dossier Media trailer box.
+    /// If dossier metadata is still loading, queues autoplay instead of jumping to the browser.
+    pub fn store_start_trailer(&mut self) {
+        let Some(item) = self.store.dossier_item.clone() else {
+            return;
+        };
+        if self.store.dossier_loading && self.store.dossier_extra.is_none() {
+            self.store.pending_trailer_play = true;
+            return;
+        }
+        self.store.pending_trailer_play = false;
+        let stream_url = self.store.dossier_extra.as_ref().and_then(|e| {
+            e.trailers
+                .get(self.store.trailer_idx)
+                .or_else(|| e.trailers.first())
+                .map(|t| t.stream_url.clone())
+                .or_else(|| e.trailer_url.clone())
+        });
+        let Some(url) = stream_url else {
+            self.open_target(&item.store_url(), &format!("{} trailer", item.name));
+            return;
+        };
+
+        // Always drop any prior instance cleanly before starting a new stream
+        self.store_stop_trailer();
+
+        // Reuse one fixed Pixels slot forever so Rune's ImageAtlas never leaks pages
+        let slot = self.store.video_slot.get_or_insert_with(|| {
+            let p = Pixels::new();
+            p.set(
+                VIDEO_W,
+                VIDEO_H,
+                make_store_placeholder_rgba(VIDEO_W, VIDEO_H, item.appid),
+            );
+            p
+        });
+        let _ = slot;
+
+        match EmbeddedVideoPlayer::start(
+            item.appid,
+            url.clone(),
+            false,
+            Arc::clone(&self.worker_waker),
+        ) {
+            Ok(player) => {
+                self.store.video_status = VideoStatus::default();
+                self.store.video_fullscreen = false;
+                self.store.video_player = Some(player);
+            }
+            Err(_) => {
+                self.open_target(&url, &format!("{} trailer", item.name));
+            }
+        }
+    }
+
+    pub fn store_cycle_trailer(&mut self, delta: isize) {
+        let total = self
+            .store
+            .dossier_extra
+            .as_ref()
+            .map(|e| e.trailers.len())
+            .unwrap_or(0);
+        if total <= 1 {
+            return;
+        }
+        let next = ((self.store.trailer_idx as isize + delta).rem_euclid(total as isize)) as usize;
+        if next != self.store.trailer_idx {
+            self.store.trailer_idx = next;
+            if self.store.video_player.is_some() {
+                self.store_start_trailer();
+            }
+        }
+    }
+
+    /// Immediately tear down `libmpv` render context + core + worker thread and return freed heap to the OS.
+    pub fn store_stop_trailer(&mut self) {
+        let had_video = self.store.video_player.is_some();
+        self.store.video_player = None;
+        self.store.video_status = VideoStatus::default();
+        self.store.video_fullscreen = false;
+        self.store.pending_trailer_play = false;
+        if had_video {
+            release_freed_heap_to_os();
+            self.driver_trim_at_t = Some(self.last_poll_t + 1.0);
+        }
+    }
+
+    pub fn store_toggle_trailer_pause(&mut self) {
+        if let Some(ref p) = self.store.video_player {
+            p.toggle_pause();
+        }
+    }
+
+    pub fn store_toggle_trailer_mute(&mut self) {
+        if let Some(ref p) = self.store.video_player {
+            p.toggle_mute();
+        }
+    }
+
+    pub fn store_seek_trailer(&mut self, delta: f64) {
+        if let Some(ref p) = self.store.video_player {
+            p.seek_delta(delta);
+        }
+    }
+
+    pub fn store_toggle_trailer_fullscreen(&mut self) {
+        if self.store.video_player.is_some() {
+            self.store.active_media_idx = None;
+            self.store.video_fullscreen = !self.store.video_fullscreen;
+        }
     }
 
     /// Synchronously decode active hero/logo + current 4 deal plates + media (used by `--snap` headless scenes).
@@ -1842,6 +1975,7 @@ impl AppState {
     }
 
     pub fn store_submit_search(&mut self) {
+        self.store_stop_trailer();
         let q = self.store.search_input.text.trim().to_string();
         if q.len() < 2 {
             self.store.view = StoreView::Landing;
@@ -1872,6 +2006,7 @@ impl AppState {
     }
 
     pub fn store_open_wishlist(&mut self) {
+        self.store_stop_trailer();
         self.store.view = StoreView::Wishlist;
         self.store.search_open = false;
         if !self.store.wishlist_items.is_empty() {
@@ -1907,6 +2042,7 @@ impl AppState {
     }
 
     pub fn store_open_dossier(&mut self, item: StoreItem) {
+        self.store_stop_trailer();
         if self.store.view != StoreView::Dossier {
             self.store.prev_view = self.store.view;
         }
@@ -1914,11 +2050,11 @@ impl AppState {
         self.store.dossier_tab = DossierTab::Overview;
         self.store.spec_tier = SpecTier::Min;
         self.store.media_page = 0;
+        self.store.trailer_idx = 0;
+        self.store.pending_trailer_play = false;
         self.store.active_media_idx = None;
         self.store.full_media_slot = None;
         self.store.full_media_loaded_idx = None;
-        self.store.dossier_extra = None;
-        self.store.dossier_loading = true;
         self.store.media_loaded = [false; 4];
         self.driver_trim_at_t = Some(self.last_poll_t + 2.5);
         let appid = item.appid;
@@ -1926,6 +2062,24 @@ impl AppState {
         let cc = self.store.frontpage.country_code.clone();
         self.request_store_hero_async(&item);
         self.store.dossier_item = Some(item);
+
+        // Instant 0 ms hydration if this game's dossier was already fetched in this session
+        if let Some(cached) = self
+            .store
+            .dossier_cache
+            .iter()
+            .find(|(id, _)| *id == appid)
+            .map(|(_, e)| e.clone())
+        {
+            let shots = cached.screenshots.clone();
+            self.store.dossier_extra = Some(cached);
+            self.store.dossier_loading = false;
+            self.request_store_dossier_media_async(appid, &shots);
+            return;
+        }
+
+        self.store.dossier_extra = None;
+        self.store.dossier_loading = true;
         if !cfg!(test) {
             let _ = self
                 .net_io_tx
@@ -1936,6 +2090,7 @@ impl AppState {
     pub fn store_back(&mut self) {
         match self.store.view {
             StoreView::Dossier => {
+                self.store_stop_trailer();
                 self.store.view = self.store.prev_view;
                 self.store.dossier_extra = None;
                 self.store.active_media_idx = None;
@@ -3863,17 +4018,27 @@ impl AppState {
                     self.request_store_thumbs_async(&sorted);
                 }
                 StoreNetMsg::Dossier(extra) => {
+                    let aid = extra.appid;
+                    if let Some(pos) = self.store.dossier_cache.iter().position(|(id, _)| *id == aid) {
+                        self.store.dossier_cache.remove(pos);
+                    } else if self.store.dossier_cache.len() >= 8 {
+                        self.store.dossier_cache.pop_front();
+                    }
+                    self.store.dossier_cache.push_back((aid, extra.clone()));
+
                     if self
                         .store
                         .dossier_item
                         .as_ref()
-                        .is_some_and(|d| d.appid == extra.appid)
+                        .is_some_and(|d| d.appid == aid)
                     {
                         let shots = extra.screenshots.clone();
-                        let aid = extra.appid;
                         self.store.dossier_extra = Some(extra);
                         self.store.dossier_loading = false;
                         self.request_store_dossier_media_async(aid, &shots);
+                        if self.store.pending_trailer_play {
+                            self.store_start_trailer();
+                        }
                     }
                 }
                 StoreNetMsg::LibrarySync(stubs) => {
@@ -4025,6 +4190,35 @@ impl AppState {
                     }
                 }
             }
+        }
+
+        // 1b2. Drain embedded libmpv trailer frame & status into reused fixed 1280x720 slot
+        let mut video_failed_msg: Option<String> = None;
+        if let Some(ref player) = self.store.video_player {
+            if let Some(rgba) = player.take_latest_frame() {
+                if let Some(ref slot) = self.store.video_slot {
+                    slot.set(VIDEO_W, VIDEO_H, rgba);
+                }
+                changed = true;
+            }
+            let st = player.status();
+            if st.failed.is_some() {
+                video_failed_msg = st.failed.clone();
+            }
+            if st.has_frame != self.store.video_status.has_frame
+                || st.paused != self.store.video_status.paused
+                || st.muted != self.store.video_status.muted
+                || (st.time_pos - self.store.video_status.time_pos).abs() >= 0.4
+                || (st.duration - self.store.video_status.duration).abs() >= 0.5
+            {
+                self.store.video_status = st;
+                changed = true;
+            }
+        }
+        if let Some(err) = video_failed_msg {
+            self.store_stop_trailer();
+            self.toast(format!("Embedded trailer failed ({err})"));
+            changed = true;
         }
 
         // 1c. Drain live active session process & VRAM telemetry probes

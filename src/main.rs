@@ -7,6 +7,7 @@ mod steam;
 mod store;
 mod theme;
 mod ui;
+mod video;
 
 use model::{AppMode, AppState, DetailTab, ViewTier};
 use rune::{AppSpec, Key, KeyEvent, Tx, Waker};
@@ -49,6 +50,8 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     if s.store.view == store::StoreView::Search {
                         s.store_go_home();
                     }
+                } else if s.store.view == store::StoreView::Dossier && s.store.video_fullscreen {
+                    s.store.video_fullscreen = false;
                 } else if s.store.view == store::StoreView::Dossier
                     && s.store.active_media_idx.is_some()
                 {
@@ -63,12 +66,36 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.store.search_input.focused = true;
                 return true;
             }
+            Key::Text(ch)
+                if ch == " "
+                    && s.store.view == store::StoreView::Dossier
+                    && s.store.video_player.is_some() =>
+            {
+                s.store_toggle_trailer_pause();
+                return true;
+            }
+            Key::Text(ch)
+                if (ch == "m" || ch == "M")
+                    && s.store.view == store::StoreView::Dossier
+                    && s.store.video_player.is_some() =>
+            {
+                s.store_toggle_trailer_mute();
+                return true;
+            }
             Key::Left if s.store.view == store::StoreView::Landing => {
                 s.store_cycle_spotlight(-1);
                 return true;
             }
             Key::Right if s.store.view == store::StoreView::Landing => {
                 s.store_cycle_spotlight(1);
+                return true;
+            }
+            Key::Left if s.store.view == store::StoreView::Dossier && s.store.video_fullscreen => {
+                s.store_seek_trailer(-5.0);
+                return true;
+            }
+            Key::Right if s.store.view == store::StoreView::Dossier && s.store.video_fullscreen => {
+                s.store_seek_trailer(5.0);
                 return true;
             }
             Key::Left
@@ -164,6 +191,13 @@ fn configure_lean_allocator() {
 
 fn main() {
     configure_lean_allocator();
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--video-worker") {
+        let url = args.get(2).cloned().unwrap_or_default();
+        let start_muted = args.get(3).map(String::as_str) == Some("1");
+        video::run_video_worker_process(&url, start_muted);
+        return;
+    }
     let scenes: &[(&str, fn(&mut AppState))] = &[
         ("tier1", |_| {}),
         ("downloading", |s| {
@@ -930,6 +964,109 @@ mod tests {
         let hest = perf_est::estimate_rig_performance(&rig, Some(&hstats), &[], &[]);
         assert!(hest.deck_saturated);
         assert!(hest.headline.contains("Monitor Cap"));
+    }
+
+    #[test]
+    fn embedded_libmpv_plays_frame_and_unloads_cleanly() {
+        if !video::is_libmpv_available_on_disk() {
+            return;
+        }
+        let sample = std::path::Path::new(
+            "/home/john/1_Projects/rune/crates/rune/tests/fixtures/rgbw.mp4",
+        );
+        if !sample.is_file() {
+            return;
+        }
+        let waker = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let player = video::EmbeddedVideoPlayer::start(
+            2947440,
+            sample.to_string_lossy().into_owned(),
+            true,
+            waker,
+        )
+        .expect("libmpv EmbeddedVideoPlayer start");
+
+        let mut got_frame = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Some(rgba) = player.take_latest_frame() {
+                assert_eq!(rgba.len(), (video::VIDEO_W * video::VIDEO_H * 4) as usize);
+                assert!(rgba.iter().any(|&b| b != 0), "expected non-empty rendered RGBA frame");
+                got_frame = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(got_frame, "expected libmpv SW render frame within 5s");
+        player.toggle_pause();
+        player.toggle_mute();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(player.status().failed.is_none());
+        drop(player);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_steam_hls_trailer_ram_benchmark() {
+        fn read_pid_pss_kb(pid: &str) -> u64 {
+            let txt = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).unwrap_or_default();
+            for line in txt.lines() {
+                if let Some(rest) = line.strip_prefix("Pss:") {
+                    return rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                }
+            }
+            0
+        }
+        let extra = store::fetch_store_dossier(2947440, "SILENT HILL f", "CH");
+        let url = extra.trailer_url.expect("expected live Steam HLS/DASH trailer URL for SILENT HILL f");
+        println!("TRAILER_URL={url}");
+        let pss_before = read_pid_pss_kb("self");
+        let waker = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let player = video::EmbeddedVideoPlayer::start(2947440, url, true, waker)
+            .expect("libmpv live HLS worker start");
+        let child_pid = player.worker_pid().to_string();
+
+        let mut frames = 0usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut peak_parent = pss_before;
+        let mut peak_child = 0u64;
+        while std::time::Instant::now() < deadline && frames < 45 {
+            if let Some(rgba) = player.take_latest_frame() {
+                assert_eq!(rgba.len(), (video::VIDEO_W * video::VIDEO_H * 4) as usize);
+                frames += 1;
+                peak_parent = peak_parent.max(read_pid_pss_kb("self"));
+                peak_child = peak_child.max(read_pid_pss_kb(&child_pid));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let st = player.status();
+        drop(player);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let pss_after = read_pid_pss_kb("self");
+        let child_after = read_pid_pss_kb(&child_pid);
+        println!(
+            "RAM_BENCH frames={frames} time={:.1}s dur={:.1}s parent_before={:.1}MB parent_peak={:.1}MB child_peak={:.1}MB parent_after={:.1}MB child_after={:.1}MB",
+            st.time_pos,
+            st.duration,
+            pss_before as f64 / 1024.0,
+            peak_parent as f64 / 1024.0,
+            peak_child as f64 / 1024.0,
+            pss_after as f64 / 1024.0,
+            child_after as f64 / 1024.0
+        );
+        assert!(frames >= 5, "expected live Steam HLS trailer frames, got {frames}");
+        assert_eq!(child_after, 0, "video worker process must exit completely on drop");
+        assert!(
+            pss_after <= pss_before + 6 * 1024,
+            "parent PSS must return to baseline after drop (before={:.1}MB, after={:.1}MB)",
+            pss_before as f64 / 1024.0,
+            pss_after as f64 / 1024.0
+        );
+        assert!(
+            peak_child < 95 * 1024,
+            "isolated worker PSS must stay lean (< 95 MB standalone, ~75 MB shared with GUI), got {:.1} MB",
+            peak_child as f64 / 1024.0
+        );
     }
 
     #[test]
