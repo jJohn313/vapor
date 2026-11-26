@@ -1275,17 +1275,10 @@ fn wishlist_view(s: &AppState, gp: GamePalette) -> El {
     }
 
     let wl_scroll_y = s.store.wishlist_scroll_y.clone();
-    let mut body = col()
-        .key("store-wishlist-view")
+    let mut stage = col()
         .w_full()
-        .h_full()
-        .px(42.0)
-        .py(24.0)
+        .max_w(1360.0)
         .gap(14.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .on_scroll_offset(move |pos: ScrollPos| {
-            wl_scroll_y.store(pos.offset[1].to_bits(), Ordering::Relaxed);
-        })
         .child(
             row()
                 .w_full()
@@ -1323,7 +1316,7 @@ fn wishlist_view(s: &AppState, gp: GamePalette) -> El {
         );
 
     if s.store.wishlist_private {
-        body = body.child(
+        stage = stage.child(
             row()
                 .w_full()
                 .px(12.0)
@@ -1364,8 +1357,22 @@ fn wishlist_view(s: &AppState, gp: GamePalette) -> El {
         );
     }
 
-    body.child(el().w_full().h(1.0).fill(palette::HAIRLINE))
-        .child(list)
+    stage = stage
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE))
+        .child(list);
+
+    col()
+        .key("store-wishlist-view")
+        .w_full()
+        .h_full()
+        .px(42.0)
+        .py(24.0)
+        .items_center()
+        .scroll(ScrollSpec { stick_bottom: false })
+        .on_scroll_offset(move |pos: ScrollPos| {
+            wl_scroll_y.store(pos.offset[1].to_bits(), Ordering::Relaxed);
+        })
+        .child(stage)
 }
 
 fn store_thumb_el(s: &AppState, appid: u32) -> El {
@@ -1473,12 +1480,15 @@ fn store_ledger_row(
         )
         .child(
             row()
-                .gap(8.0)
+                .gap(10.0)
                 .center_y()
                 .child(if item.discount_pct > 0 {
-                    angled_discount_badge(item.discount_pct)
+                    text(format!("-{}%", item.discount_pct))
+                        .w(42.0)
+                        .font(typo::MONO_SM)
+                        .color(palette::PLAYABLE_GREEN)
                 } else {
-                    el()
+                    el().w(42.0)
                 })
                 .child(
                     text(item.display_price())
@@ -1502,9 +1512,17 @@ fn store_ledger_row(
         inner = inner.child(svg(&icons::CHEVRON_RIGHT, 13.0, gp.primary));
     }
 
+    // Subtle alpha-only zebra striping (0 extra GPU blur passes; translucent over live Aurora)
+    let zebra_fill = if idx % 2 == 1 {
+        rgba(255, 255, 255, 7)
+    } else {
+        rgba(0, 0, 0, 0)
+    };
+
     col()
         .key(format!("store-row-{idx}-{}", item.appid))
         .w_full()
+        .fill(zebra_fill)
         .hover(palette::HOVER_WHITE)
         .on_press(move |s: &mut AppState| s.store_open_dossier(item_click.clone()))
         .child(inner)
@@ -3050,26 +3068,6 @@ fn dossier_perf_and_specs_pillar(
     }
 
     out.child(specs_sec)
-}
-
-/// Subtly angled discount tag (-50%) combining slanted SVG parallelogram backdrop with level numerals.
-fn angled_discount_badge(pct: u8) -> El {
-    el().w(62.0)
-        .h(24.0)
-        .child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .center()
-                .child(svg(&icons::DISCOUNT_TAG, 58.0, palette::PLAYABLE_GREEN)),
-        )
-        .child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .center()
-                .child(
-                    text(format!("-{pct}%"))
-                        .font(typo::BADGE)
-                        .color(rgba(8, 14, 12, 255)),
-                ),
-        )
 }
 
 fn format_mmss(secs: f64) -> String {

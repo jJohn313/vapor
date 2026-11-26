@@ -755,18 +755,25 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                 .child(open_stat("APP ID", game.appid.to_string(), palette::TEXT_SECONDARY)),
         );
 
+    let lower_inner = row()
+        .w_full()
+        .max_w(1480.0)
+        .h_full()
+        .gap(32.0)
+        .child(narrative_col)
+        .child(el().w(1.0).h_full().fill(palette::HAIRLINE_SOFT))
+        .child(telemetry_col);
+
     let lower_deck = row()
         .key("tier1-lower-deck")
         .w_full()
         .grow(1.0)
         .px(28.0)
         .py(20.0)
-        .gap(28.0)
+        .justify_center()
         .fill(gp.bg_deep.alpha(0.32))
         .backdrop_blur(16.0)
-        .child(narrative_col)
-        .child(el().w(1.0).h_full().fill(palette::HAIRLINE_SOFT))
-        .child(telemetry_col);
+        .child(lower_inner);
 
     col()
         .key("right-pane")

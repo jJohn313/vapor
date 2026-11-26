@@ -122,28 +122,36 @@ pub fn view(s: &AppState) -> El {
         DetailTab::Achievements => achievements_tab(s, gp),
     };
 
-    let mut foreground = col()
+    let mut stage = col()
+        .w_full()
+        .max_w(1520.0)
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(14.0);
+
+    if let Some(strip) = top_strip(s) {
+        stage = stage.child(strip);
+    }
+
+    stage = stage
+        .child(nav_bar)
+        .child(hero_header)
+        .child(tabs_bar)
+        .child(tab_content);
+
+    let foreground = col()
         .key("tier2-fg")
         .w_full()
         .h_full()
         .px(28.0)
         .py(20.0)
-        .gap(14.0)
+        .items_center()
         .transition(
             Transition::scale(0.975)
                 .combined(Transition::offset(0.0, 14.0))
                 .springs(fg_springs),
-        );
-
-    if let Some(strip) = top_strip(s) {
-        foreground = foreground.child(strip);
-    }
-
-    foreground = foreground
-        .child(nav_bar)
-        .child(hero_header)
-        .child(tabs_bar)
-        .child(tab_content);
+        )
+        .child(stage);
 
     let mut out = el()
         .key("tier2-root")
@@ -1535,6 +1543,7 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                 .child(
                     list.scroll(ScrollSpec { stick_bottom: false })
                         .grow(1.15)
+                        .max_w(680.0)
                         .min_h(0.0),
                 )
                 .child(el().w(1.0).h_full().fill(palette::HAIRLINE))
@@ -2095,9 +2104,16 @@ fn achievements_tab(s: &AppState, gp: GamePalette) -> El {
                 ),
         );
 
-    let mut list = col().w_full().gap(9.0);
-    for a in &game.achievements {
-        list = list.child(achievement_card_full(a, gp));
+    let mut list = col().w_full().gap(10.0);
+    for pair in game.achievements.chunks(2) {
+        let mut r = row().w_full().gap(12.0);
+        for a in pair {
+            r = r.child(achievement_card_full(a, gp));
+        }
+        if pair.len() == 1 {
+            r = r.child(el().grow(1.0).min_w(0.0));
+        }
+        list = list.child(r);
     }
 
     col()
@@ -2204,7 +2220,7 @@ fn achievement_card_full(a: &Achievement, gp: GamePalette) -> El {
         )
         .child(emblem_inner);
 
-    let mut right_meta = col().gap(4.0);
+    let mut right_meta = col().gap(4.0).items_end();
     if let Some(badge) = tier.badge_text() {
         right_meta = right_meta.child(
             row()
@@ -2225,7 +2241,7 @@ fn achievement_card_full(a: &Achievement, gp: GamePalette) -> El {
     }
     right_meta = right_meta.child(
         text(format!(
-            "{}  ·  {:.1}% global",
+            "{}  ·  {:.1}%",
             if a.unlocked { "UNLOCKED" } else { "LOCKED" },
             a.rarity_pct
         ))
@@ -2239,13 +2255,14 @@ fn achievement_card_full(a: &Achievement, gp: GamePalette) -> El {
 
     let mut card = row()
         .key(format!("ach-full-{}", a.id))
-        .w_full()
-        .px(14.0)
-        .py(11.0)
-        .gap(14.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .px(13.0)
+        .py(10.0)
+        .gap(12.0)
         .center_y()
         .justify_between()
-        .radius(11.0);
+        .radius(10.0);
 
     card = match tier {
         RarityTier::MythicUnder10 => card
@@ -2300,13 +2317,14 @@ fn achievement_card_full(a: &Achievement, gp: GamePalette) -> El {
                                 palette::TEXT
                             } else {
                                 palette::TEXT_MUTED
-                            }),
+                            })
+                            .truncate(),
                     )
                     .child(
                         text(a.desc.clone())
                             .font(typo::BODY)
                             .color(palette::TEXT_SECONDARY)
-                            .truncate(),
+                            .wrap(),
                     ),
             ),
     )

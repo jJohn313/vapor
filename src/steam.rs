@@ -2619,13 +2619,7 @@ fn launch_via_native_shim(ctx: &LaunchContext) -> Result<u32, String> {
     } else {
         cleaned_launch_opts.trim()
     };
-    let shell_cmd = if eff_opts.is_empty() {
-        format!("exec {quoted_base}")
-    } else if eff_opts.contains("%command%") {
-        format!("exec {}", eff_opts.replace("%command%", &quoted_base))
-    } else {
-        format!("exec {quoted_base} {eff_opts}")
-    };
+    let shell_cmd = build_shim_shell_cmd(eff_opts, &quoted_base);
 
     let logs_dir = app_cache_dir().join("logs");
     let _ = fs::create_dir_all(&logs_dir);
@@ -2645,6 +2639,22 @@ fn launch_via_native_shim(ctx: &LaunchContext) -> Result<u32, String> {
     }
     let child = cmd.spawn().map_err(|e| e.to_string())?;
     Ok(child.id())
+}
+
+/// Build the POSIX `/bin/sh -c` command line for 0 MB Shim launches.
+/// Uses `exec env` when expanding `%command%` so leading `KEY=VAL` assignments
+/// (e.g. `PROTON_ENABLE_NVAPI=1 PROTON_ENABLE_NGX_UPDATER=1 gamescope ... -- %command%`)
+/// are applied to the environment rather than failing POSIX `exec` with `not found`.
+pub fn build_shim_shell_cmd(eff_opts: &str, quoted_base: &str) -> String {
+    let trimmed = eff_opts.trim();
+    if trimmed.is_empty() {
+        format!("exec {quoted_base}")
+    } else if trimmed.contains("%command%") {
+        let expanded = trimmed.replace("%command%", quoted_base);
+        format!("exec env {expanded}")
+    } else {
+        format!("exec {quoted_base} {trimmed}")
+    }
 }
 
 /// Check whether a spawned game session (either its launcher PID or the game process itself)

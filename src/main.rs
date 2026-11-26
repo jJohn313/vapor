@@ -642,6 +642,25 @@ mod tests {
     }
 
     #[test]
+    fn shim_shell_cmd_supports_leading_env_vars() {
+        let cmd = steam::build_shim_shell_cmd(
+            "PROTON_ENABLE_NVAPI=1 PROTON_ENABLE_NGX_UPDATER=1 %command%",
+            r#"sh -c 'printf "%s:%s" "$PROTON_ENABLE_NVAPI" "$PROTON_ENABLE_NGX_UPDATER"'"#,
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+            .expect("spawn /bin/sh");
+        assert!(
+            out.status.success(),
+            "expected /bin/sh to succeed, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "1:1");
+    }
+
+    #[test]
     fn goldberg_save_root_formats_linux_and_wine_paths() {
         let p = std::path::Path::new("/home/john/.local/share/Steam/userdata/384899101");
         assert_eq!(

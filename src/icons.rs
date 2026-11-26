@@ -153,9 +153,3 @@ pub static CHEVRON_RIGHT: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M5.8 3.4L10.4 8L5.8 12.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
-
-pub static DISCOUNT_TAG: Icon = Icon {
-    name: "discount-tag",
-    view: 24.0,
-    body: r#"<polygon points="4,2 24,2 20,22 0,22" fill="currentColor"/>"#,
-};
