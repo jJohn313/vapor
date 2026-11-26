@@ -331,13 +331,14 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
         .key("store-spot-diag-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .linear_gradient(
-            104.0,
+            90.0,
             [
-                (0.0, gp.bg_deep.alpha(0.74)),
-                (0.24, gp.bg_deep.alpha(0.46)),
-                (0.46, rgba(8, 10, 14, 18)),
-                (0.78, rgba(8, 10, 14, 14)),
-                (1.0, gp.bg_deep.alpha(0.48)),
+                (0.0, rgba(8, 10, 14, 232)),
+                (0.24, rgba(8, 10, 14, 212)),
+                (0.40, rgba(8, 10, 14, 156)),
+                (0.56, rgba(8, 10, 14, 44)),
+                (0.76, rgba(8, 10, 14, 14)),
+                (1.0, gp.bg_deep.alpha(0.54)),
             ],
         );
 
@@ -450,7 +451,7 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
                 .px(15.0)
                 .center_y()
                 .radius(999.0)
-                .fill(rgba(255, 255, 255, 16))
+                .fill(rgba(9, 11, 15, 172))
                 .border(1.0, palette::HAIRLINE)
                 .hover(palette::HOVER_WHITE)
                 .on_press(move |s: &mut AppState| s.store_open_dossier(item_for_dossier.clone()))
@@ -471,7 +472,7 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
                 .fill(if in_wl {
                     gp.accent_soft
                 } else {
-                    rgba(255, 255, 255, 10)
+                    rgba(9, 11, 15, 160)
                 })
                 .border(
                     1.0,
@@ -1189,28 +1190,7 @@ fn search_view(s: &AppState, gp: GamePalette) -> El {
 
 /// Dedicated Wishlist & Watchlist stage (merges public Steam Wishlist + local Watchlist).
 fn wishlist_view(s: &AppState, gp: GamePalette) -> El {
-    let mut items: Vec<StoreItem> = s
-        .store
-        .wishlist_items
-        .iter()
-        .filter(|i| !s.store.hide_owned || !s.is_owned_appid(i.appid))
-        .cloned()
-        .collect();
-    match s.store.wishlist_sort {
-        WishlistSort::Discount => {
-            items.sort_by(|a, b| {
-                b.discount_pct
-                    .cmp(&a.discount_pct)
-                    .then_with(|| a.final_cents.cmp(&b.final_cents))
-            });
-        }
-        WishlistSort::Price => {
-            items.sort_by(|a, b| a.final_cents.cmp(&b.final_cents));
-        }
-        WishlistSort::Title => {
-            items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        }
-    }
+    let items = s.store_visible_wishlist_sorted();
 
     let mut sort_bar = row().gap(6.0).center_y();
     for (srt, lbl) in [
@@ -1239,7 +1219,7 @@ fn wishlist_view(s: &AppState, gp: GamePalette) -> El {
                     },
                 )
                 .hover(palette::HOVER_WHITE)
-                .on_press(move |s: &mut AppState| s.store.wishlist_sort = srt)
+                .on_press(move |s: &mut AppState| s.store_set_wishlist_sort(srt))
                 .child(
                     text(lbl)
                         .font(typo::BADGE)

@@ -816,6 +816,36 @@ mod tests {
         let rdx = launch_opts::parse_renodx_mods_md(md);
         assert!(rdx.iter().any(|(k, s)| k == "cyberpunk 2077" && s == "RenoDX HDR"));
         assert!(rdx.iter().any(|(k, s)| k == "elden ring" && s == "RenoDX HDR (WIP)"));
+
+        // 5. PCGW HDR infobox variants & Gamescope custom-resolution pruning
+        let mut sys = launch_opts::SystemLaunchProfile::detect();
+        sys.hdr_capable = true;
+        let (_, c1) = launch_opts::parse_pcgw_wikitext_full("|hdr=true\n", &sys, false);
+        let (_, c2) =
+            launch_opts::parse_pcgw_wikitext_full("|High dynamic range (HDR) = yes\n", &sys, false);
+        let (_, c3) = launch_opts::parse_pcgw_wikitext_full("|hdr = false\n", &sys, false);
+        assert!(c1.native_hdr && c2.native_hdr && !c3.native_hdr);
+
+        let gs_draft = launch_opts::parse_launch_tokens(
+            "gamescope -W 3440 -H 1440 -r 175 --fullscreen -- %command% -force-vulkan",
+        );
+        let res_step = launch_opts::LaunchSuggestion {
+            id: "arg:-screen-width".into(),
+            label: "Custom Resolution".into(),
+            kind: launch_opts::TokenKind::GameArg,
+            default_token: "-screen-width 3440 -screen-height 1440".into(),
+            description: String::new(),
+            when_to_use: String::new(),
+            tradeoff: None,
+            source: "Detected Unity Engine".into(),
+            category: launch_opts::SuggestionCategory::Tweak,
+            exclusive_group: None,
+            goal_affinities: vec![launch_opts::GuideGoal::Balanced],
+            customizable: true,
+        };
+        let mut steps = vec![launch_opts::WizardStep::Single(res_step)];
+        launch_opts::prune_redundant_wizard_steps(&mut steps, &gs_draft);
+        assert!(steps.is_empty(), "Unity custom resolution must be pruned when Gamescope sets -W/-H");
     }
 
     #[test]

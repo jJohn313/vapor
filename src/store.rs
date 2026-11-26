@@ -297,6 +297,17 @@ pub fn fetch_store_image_cached(appid: u32, tag: &str, url: &str) -> Option<Vec<
     Some(bytes)
 }
 
+/// Read a cached Store image from disk if already fetched and valid (0 network I/O).
+pub fn read_cached_store_image(appid: u32, tag: &str) -> Option<Vec<u8>> {
+    let path = store_cache_dir().join(format!("{appid}_{tag}.img"));
+    let data = fs::read(&path).ok()?;
+    if data.len() >= 128 {
+        Some(data)
+    } else {
+        None
+    }
+}
+
 /// Batch-prefetch missing Store images onto disk in parallel via one `curl --parallel` process
 /// (0 extra Rust threads/glibc arenas, ~0.35s for 24 thumbnails instead of 5s serial fetches).
 pub fn prefetch_store_images_parallel(jobs: &[(u32, &str, String)]) {
@@ -339,7 +350,7 @@ pub fn prefetch_store_images_parallel(jobs: &[(u32, &str, String)]) {
             "--parallel-max",
             "8",
             "--max-time",
-            "6",
+            "4",
             "-A",
             "steam-rust/0.2",
             "-K",

@@ -13,13 +13,14 @@ use crate::store::{
     DossierTab, PulseFeed, SpecTier, StoreDossierExtra, StoreFrontpage, StoreItem, StoreView,
     StoreWishlistResult, WishlistSort, fetch_store_dossier, fetch_store_frontpage,
     fetch_store_image_cached, fetch_store_wishlist, load_local_watchlist,
-    prefetch_store_images_parallel, save_local_watchlist, search_store_items,
+    prefetch_store_images_parallel, read_cached_store_image, save_local_watchlist,
+    search_store_items,
 };
 use crate::launch_opts::{
     DeckCompatReport, ExclusiveGroup, GameLaunchIntel, GuideGoal, LaunchSuggestion, LaunchToggle,
     SystemLaunchProfile, TokenKind, WizardStep, apply_exclusive_group_to_toggles,
     build_wizard_steps, compose_launch_string, fetch_dynamic_launch_intel, infer_exclusive_group,
-    merge_toggles_preserving_disabled, parse_launch_tokens,
+    merge_toggles_preserving_disabled, parse_launch_tokens, prune_redundant_wizard_steps,
 };
 use crate::steam::{
     CachedStoreMeta, CloudStateRaw, CloudSyncReport, InstallDriveOption, LaunchContext,
@@ -313,7 +314,7 @@ const ART_LRU_CAP: usize = 6;
 const MAX_ACH_EMBLEM_SLOTS: usize = 32;
 pub const DEALS_PER_PAGE: usize = 5;
 pub const MAX_DEALS_TOTAL: usize = 10;
-pub const MAX_THUMB_SLOTS: usize = 24;
+pub const MAX_THUMB_SLOTS: usize = 64;
 
 /// Persistent network I/O jobs (replaces per-scroll / per-click `std::thread::spawn` storms).
 enum NetIoJob {
@@ -1181,6 +1182,43 @@ impl AppState {
             self.restore_store_spotlight_hero();
             self.enqueue_spotlight_prefetch();
             self.request_store_deals_plates_async();
+        } else if self.store.view == StoreView::Wishlist {
+            let sorted = self.store_visible_wishlist_sorted();
+            self.request_store_thumbs_async(&sorted);
+        }
+    }
+
+    pub fn store_visible_wishlist_sorted(&self) -> Vec<StoreItem> {
+        let mut items: Vec<StoreItem> = self
+            .store
+            .wishlist_items
+            .iter()
+            .filter(|i| !self.store.hide_owned || !self.is_owned_appid(i.appid))
+            .cloned()
+            .collect();
+        match self.store.wishlist_sort {
+            WishlistSort::Discount => {
+                items.sort_by(|a, b| {
+                    b.discount_pct
+                        .cmp(&a.discount_pct)
+                        .then_with(|| a.final_cents.cmp(&b.final_cents))
+                });
+            }
+            WishlistSort::Price => {
+                items.sort_by(|a, b| a.final_cents.cmp(&b.final_cents));
+            }
+            WishlistSort::Title => {
+                items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            }
+        }
+        items
+    }
+
+    pub fn store_set_wishlist_sort(&mut self, sort: WishlistSort) {
+        if self.store.wishlist_sort != sort {
+            self.store.wishlist_sort = sort;
+            let sorted = self.store_visible_wishlist_sorted();
+            self.request_store_thumbs_async(&sorted);
         }
     }
 
@@ -1472,7 +1510,15 @@ impl AppState {
                     make_store_placeholder_rgba(THUMB_W, THUMB_H, item.appid),
                 );
             }
-            batch.push((slot, item.appid, item.header_url.clone()));
+            let url = if item.header_url.is_empty() {
+                format!(
+                    "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{}/header.jpg",
+                    item.appid
+                )
+            } else {
+                item.header_url.clone()
+            };
+            batch.push((slot, item.appid, url));
         }
         if cfg!(test) || batch.is_empty() {
             return;
@@ -1828,6 +1874,10 @@ impl AppState {
     pub fn store_open_wishlist(&mut self) {
         self.store.view = StoreView::Wishlist;
         self.store.search_open = false;
+        if !self.store.wishlist_items.is_empty() {
+            let sorted = self.store_visible_wishlist_sorted();
+            self.request_store_thumbs_async(&sorted);
+        }
         self.refresh_store_wishlist_async();
     }
 
@@ -3133,6 +3183,7 @@ impl AppState {
             wiz.advisories = intel.advisories;
             wiz.raw_suggestions = intel.suggestions;
             wiz.steps = build_wizard_steps(&wiz.raw_suggestions, wiz.goal, &sys, wiz.is_native_linux);
+            prune_redundant_wizard_steps(&mut wiz.steps, &wiz.draft_toggles);
             wiz.utilities = sys.optional_utilities(wiz.is_native_linux, wiz.goal);
             wiz.step_idx = 0;
             if !wiz.steps.is_empty() {
@@ -3174,6 +3225,7 @@ impl AppState {
         if wiz.phase != WizardPhase::Loading {
             wiz.steps =
                 build_wizard_steps(&wiz.raw_suggestions, goal, &sys, wiz.is_native_linux);
+            prune_redundant_wizard_steps(&mut wiz.steps, &wiz.draft_toggles);
             if wiz.steps.is_empty() {
                 wiz.phase = WizardPhase::Utilities;
                 wiz.step_idx = 0;
@@ -3807,8 +3859,8 @@ impl AppState {
                     self.store.wishlist_steam_count = res.steam_count;
                     self.store.wishlist_private = res.profile_private;
                     self.store.wishlist_loading = false;
-                    let clone = self.store.wishlist_items.clone();
-                    self.request_store_thumbs_async(&clone);
+                    let sorted = self.store_visible_wishlist_sorted();
+                    self.request_store_thumbs_async(&sorted);
                 }
                 StoreNetMsg::Dossier(extra) => {
                     if self
@@ -5023,36 +5075,49 @@ fn spawn_store_art_worker(
                         }
                     }
                     StoreArtReq::ThumbBatch { seq, items } => {
-                        let to_fetch: Vec<(u32, &str, String)> = items
-                            .iter()
-                            .filter(|(_, appid, url)| {
-                                !url.is_empty()
-                                    && find_in_librarycache(*appid, &["header.jpg", "library_header.jpg"])
-                                        .is_none()
-                            })
-                            .map(|(_, appid, url)| (*appid, "hdr", url.clone()))
-                            .collect();
-                        prefetch_store_images_parallel(&to_fetch);
-                        for (slot, appid, header_url) in items {
+                        // Stream thumbnails in fast parallel waves of 8 so the top visible rows
+                        // paint within ~250 ms instead of stalling on the slowest fetch in the list.
+                        for wave in items.chunks(8) {
                             if let Ok(q) = worker.0.lock() {
                                 if !q.thumbs.is_empty() {
                                     break;
                                 }
                             }
-                            let local_bytes =
-                                find_in_librarycache(appid, &["header.jpg", "library_header.jpg"])
-                                    .and_then(|p| std::fs::read(p).ok());
-                            let bytes = local_bytes
-                                .or_else(|| fetch_store_image_cached(appid, "hdr", &header_url));
-                            if let Some(b) = bytes {
-                                if let Some(rgba) = decode_store_thumb_bytes(&b) {
-                                    let _ = tx.send(StoreArtMsg::Thumb {
-                                        seq,
-                                        slot,
-                                        appid,
-                                        rgba,
-                                    });
-                                    wake_ui();
+                            let to_fetch: Vec<(u32, &str, String)> = wave
+                                .iter()
+                                .filter(|(_, appid, url)| {
+                                    !url.is_empty()
+                                        && find_in_librarycache(
+                                            *appid,
+                                            &["header.jpg", "library_header.jpg"],
+                                        )
+                                        .is_none()
+                                })
+                                .map(|(_, appid, url)| (*appid, "hdr", url.clone()))
+                                .collect();
+                            prefetch_store_images_parallel(&to_fetch);
+                            for (slot, appid, _header_url) in wave {
+                                if let Ok(q) = worker.0.lock() {
+                                    if !q.thumbs.is_empty() {
+                                        break;
+                                    }
+                                }
+                                let bytes = find_in_librarycache(
+                                    *appid,
+                                    &["header.jpg", "library_header.jpg"],
+                                )
+                                .and_then(|p| std::fs::read(p).ok())
+                                .or_else(|| read_cached_store_image(*appid, "hdr"));
+                                if let Some(b) = bytes {
+                                    if let Some(rgba) = decode_store_thumb_bytes(&b) {
+                                        let _ = tx.send(StoreArtMsg::Thumb {
+                                            seq,
+                                            slot: *slot,
+                                            appid: *appid,
+                                            rgba,
+                                        });
+                                        wake_ui();
+                                    }
                                 }
                             }
                         }

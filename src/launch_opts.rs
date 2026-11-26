@@ -1967,6 +1967,28 @@ pub fn analyze_draft_diagnostics(
     notes
 }
 
+/// Prune engine steps that conflict with or duplicate already-active wrapper settings
+/// (e.g. skip Unity/Source custom resolution when Gamescope already sets `-W/-H/-w/-h`).
+pub fn prune_redundant_wizard_steps(steps: &mut Vec<WizardStep>, draft: &[LaunchToggle]) {
+    let gs_sets_res = draft.iter().any(|t| {
+        t.enabled
+            && t.id == "wrap:gamescope"
+            && (t.raw_token.contains("-W ")
+                || t.raw_token.contains("-H ")
+                || t.raw_token.contains("-w ")
+                || t.raw_token.contains("-h "))
+    });
+    if !gs_sets_res {
+        return;
+    }
+    let is_custom_res = |id: &str| matches!(id, "arg:-screen-width" | "arg:-ResX" | "arg:-w");
+    let already_enabled = |id: &str| draft.iter().any(|t| t.enabled && t.id == id);
+    steps.retain(|st| match st {
+        WizardStep::Single(s) => !is_custom_res(&s.id) || already_enabled(&s.id),
+        WizardStep::Choice { .. } => true,
+    });
+}
+
 /// Group flat discovered suggestions into conflict-free `WizardStep`s pivoted around `goal`.
 /// - Suggestions sharing an `ExclusiveGroup` (with >= 2 options) collapse into ONE `WizardStep::Choice` card
 ///   with a goal-aware recommendation instead of asking conflicting yes/no steps back-to-back.
@@ -2456,6 +2478,7 @@ pub struct LocalGameInspection {
     pub detected_engine: Option<String>,
     pub detected_middleware: Vec<String>,
     pub detected_mod_loaders: Vec<String>,
+    pub has_reshade_or_renodx: bool,
 }
 
 /// Dynamically discover launch options & quirks across 4 live sources (zero hardcoded games):
@@ -2478,11 +2501,13 @@ pub fn fetch_dynamic_launch_intel(
     // 1. Live local install inspection (never cached — reacts immediately to dropped mod DLLs!)
     let mut detected_engine = None;
     let mut has_dlss = false;
+    let mut has_local_reshade_or_renodx = false;
     if let Some(dir) = install_path {
         if dir.is_dir() {
             let local = inspect_local_game_quirks(dir, sys, is_native_linux);
             detected_engine = local.detected_engine;
             has_dlss = local.detected_middleware.iter().any(|m| m.contains("DLSS"));
+            has_local_reshade_or_renodx = local.has_reshade_or_renodx;
             intel.detected_middleware = local.detected_middleware;
             intel.detected_mod_loaders = local.detected_mod_loaders;
             for s in local.suggestions {
@@ -2600,33 +2625,6 @@ pub fn fetch_dynamic_launch_intel(
         }
     }
 
-    // 3d. Curated RenoDX community HDR mod database (weekly cached single-file lookup)
-    if !is_native_linux {
-        if let Some(status) = lookup_renodx_hdr(title) {
-            intel.renodx_hdr = Some(status.clone());
-            intel.advisories.push(format!(
-                "{status}: community ReShade add-on upgrades HDR tone-mapping (disable AutoHDR/RTX HDR to avoid double tonemapping)."
-            ));
-            if sys.hdr_capable && seen_ids.insert("env:DXVK_HDR".into()) {
-                let doc = lookup_token_doc(TokenKind::EnvVar, "DXVK_HDR=1");
-                intel.suggestions.push(LaunchSuggestion {
-                    id: "env:DXVK_HDR".into(),
-                    label: "HDR Output (DXVK_HDR=1 · RenoDX Supported)".into(),
-                    kind: TokenKind::EnvVar,
-                    default_token: "DXVK_HDR=1".into(),
-                    description: "This title has a verified RenoDX HDR mod and your display is HDR-capable. Enables DXVK/VKD3D HDR10 output.".into(),
-                    when_to_use: doc.when_to_use,
-                    tradeoff: doc.tradeoff,
-                    source: "RenoDX + Display".into(),
-                    category: SuggestionCategory::Recommended,
-                    exclusive_group: None,
-                    goal_affinities: vec![GuideGoal::VisualQuality, GuideGoal::Balanced],
-                    customizable: false,
-                });
-            }
-        }
-    }
-
     if pcgw_caps.native_hdr {
         intel.native_hdr_confirmed = true;
     }
@@ -2635,6 +2633,7 @@ pub fn fetch_dynamic_launch_intel(
         intel.detected_middleware.push("DLSS (PCGW)".into());
     }
 
+    // Apply upstream fixes & PCGamingWiki capabilities FIRST so confirmed Native HDR always takes priority.
     for s in upstream {
         // Filter out Proton-only cached items if user switched this game to Native Linux
         if is_native_linux
@@ -2648,6 +2647,45 @@ pub fn fetch_dynamic_launch_intel(
         }
         if seen_ids.insert(s.id.clone()) {
             intel.suggestions.push(s);
+        }
+    }
+
+    // 3d. Curated RenoDX community HDR mod database (weekly cached single-file lookup)
+    // Only propose `DXVK_HDR=1` for RenoDX when ReShade/RenoDX is actually detected locally;
+    // otherwise surface it strictly as an advisory so users aren't misled into expecting automatic HDR.
+    if !is_native_linux {
+        if let Some(status) = lookup_renodx_hdr(title) {
+            intel.renodx_hdr = Some(status.clone());
+            if pcgw_caps.native_hdr {
+                intel.advisories.push(format!(
+                    "{status}: optional community ReShade add-on can refine native HDR tone-mapping (disable AutoHDR/RTX HDR)."
+                ));
+            } else if has_local_reshade_or_renodx {
+                intel.advisories.push(format!(
+                    "{status}: ReShade/RenoDX detected in this game's folder (disable AutoHDR/RTX HDR to avoid double tonemapping)."
+                ));
+                if sys.hdr_capable && seen_ids.insert("env:DXVK_HDR".into()) {
+                    let doc = lookup_token_doc(TokenKind::EnvVar, "DXVK_HDR=1");
+                    intel.suggestions.push(LaunchSuggestion {
+                        id: "env:DXVK_HDR".into(),
+                        label: "RenoDX ReShade HDR (DXVK_HDR=1)".into(),
+                        kind: TokenKind::EnvVar,
+                        default_token: "DXVK_HDR=1".into(),
+                        description: "ReShade/RenoDX files detected locally and your display supports HDR. Enables DXVK/VKD3D HDR10 output for your installed RenoDX mod.".into(),
+                        when_to_use: "Enable when using your installed ReShade (Add-on edition) + RenoDX .addon64 mod on an HDR display.".into(),
+                        tradeoff: doc.tradeoff,
+                        source: "Local ReShade + RenoDX".into(),
+                        category: SuggestionCategory::Recommended,
+                        exclusive_group: None,
+                        goal_affinities: vec![GuideGoal::VisualQuality, GuideGoal::Balanced],
+                        customizable: false,
+                    });
+                }
+            } else {
+                intel.advisories.push(format!(
+                    "{status} mod available (not installed): requires manually installing ReShade (Add-on edition) + the RenoDX .addon64 in the game folder before enabling DXVK_HDR=1."
+                ));
+            }
         }
     }
 
@@ -2788,6 +2826,11 @@ pub fn inspect_local_game_quirks(
                     res.detected_engine = Some("Unreal Engine".into());
                 } else if low == "larilauncher" {
                     saw_larian_launcher = true;
+                } else if low == "reshade-shaders" {
+                    res.has_reshade_or_renodx = true;
+                    if !res.detected_mod_loaders.iter().any(|m| m == "ReShade") {
+                        res.detected_mod_loaders.push("ReShade".into());
+                    }
                 }
             } else {
                 // Engine signatures
@@ -2837,6 +2880,17 @@ pub fn inspect_local_game_quirks(
                 } else if low == "optiscaler.ini" || low == "nvngx.dll" {
                     if !res.detected_mod_loaders.iter().any(|m| m == "OptiScaler") {
                         res.detected_mod_loaders.push("OptiScaler".into());
+                    }
+                } else if low == "reshade.ini" || low == "reshade.log" {
+                    res.has_reshade_or_renodx = true;
+                    if !res.detected_mod_loaders.iter().any(|m| m == "ReShade") {
+                        res.detected_mod_loaders.push("ReShade".into());
+                    }
+                } else if low.ends_with(".addon64") || low.ends_with(".addon32") {
+                    res.has_reshade_or_renodx = true;
+                    let label = if low.contains("renodx") { "RenoDX" } else { "ReShade Add-on" };
+                    if !res.detected_mod_loaders.iter().any(|m| m == label) {
+                        res.detected_mod_loaders.push(label.into());
                     }
                 }
 
@@ -3578,8 +3632,16 @@ pub fn parse_pcgw_wikitext_full(
         }
 
         let low = line.to_lowercase();
-        if low.starts_with("|hdr") && low.contains("= true") {
-            caps.native_hdr = true;
+        if low.starts_with("|hdr") || low.starts_with("|high dynamic range") {
+            if let Some((_, rhs)) = low.split_once('=') {
+                let v = rhs.trim();
+                if (v.starts_with("true") || v.starts_with("yes") || v.contains("|true"))
+                    && !v.starts_with("false")
+                    && !v.contains("hackable")
+                {
+                    caps.native_hdr = true;
+                }
+            }
         }
         if (low.starts_with("|ultrawide") || low.starts_with("|ultra-widescreen"))
             && low.contains("= true")
