@@ -41,8 +41,15 @@ impl PulseFeed {
 pub enum DossierTab {
     #[default]
     Overview,
-    Reviews,
     System,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SpecTier {
+    #[default]
+    Min,
+    Rec,
+    Linux,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

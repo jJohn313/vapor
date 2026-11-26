@@ -1481,7 +1481,7 @@ pub fn load_owned_games_catalog_ext(
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
-            .map(|age| age.as_secs() > 6 * 3600)
+            .map(|age| age.as_secs() > 120)
             .unwrap_or(true);
 
     // 1. Check local JSON owned-game caches (steam-rust own cache or steam_tui shared cache)

@@ -9,7 +9,7 @@ use crate::art::{
     warm_fast_hero_cache_if_needed, write_fast_hero_cache,
 };
 use crate::store::{
-    DossierTab, PulseFeed, StoreDossierExtra, StoreFrontpage, StoreItem, StoreView,
+    DossierTab, PulseFeed, SpecTier, StoreDossierExtra, StoreFrontpage, StoreItem, StoreView,
     StoreWishlistResult, WishlistSort, fetch_store_dossier, fetch_store_frontpage,
     fetch_store_image_cached, fetch_store_wishlist, load_local_watchlist,
     prefetch_store_images_parallel, save_local_watchlist, search_store_items,
@@ -22,7 +22,8 @@ use crate::launch_opts::{
 };
 use crate::steam::{
     CachedStoreMeta, CloudStateRaw, CloudSyncReport, InstallDriveOption, LaunchContext,
-    LiveDownloadTelemetry, LocalModEntry, OrphanBloatEntry, SteamAccount, UserGameOverride,
+    LiveDownloadTelemetry, LocalModEntry, OrphanBloatEntry, OwnedGameStub, SteamAccount,
+    UserGameOverride,
     delete_local_mod_on_disk, delete_orphan_dir, discover_install_drives, discover_proton_runtimes,
     dispatch_real_download, dispatch_real_game_launch, dispatch_real_uninstall,
     ensure_steam_library_skeleton, fetch_live_steam_telemetry, format_relative_timestamp, home_dir,
@@ -336,6 +337,9 @@ enum NetIoJob {
         title: String,
         cc: String,
     },
+    LibrarySync {
+        steamid64: Option<u64>,
+    },
 }
 
 /// Persistent 1s/2s lightweight process, download, and disk-bloat probe jobs (zero UI stalls).
@@ -540,6 +544,7 @@ pub enum StoreNetMsg {
     Search { query: String, items: Vec<StoreItem> },
     Wishlist(StoreWishlistResult),
     Dossier(StoreDossierExtra),
+    LibrarySync(Vec<crate::steam::OwnedGameStub>),
 }
 
 pub struct StoreState {
@@ -572,6 +577,7 @@ pub struct StoreState {
     pub dossier_extra: Option<StoreDossierExtra>,
     pub dossier_loading: bool,
     pub dossier_tab: DossierTab,
+    pub spec_tier: SpecTier,
     pub active_media_idx: Option<usize>,
     pub active_palette: GamePalette,
     pub palette_cache: HashMap<u32, GamePalette>,
@@ -625,6 +631,7 @@ impl StoreState {
             dossier_extra: None,
             dossier_loading: false,
             dossier_tab: DossierTab::Overview,
+            spec_tier: SpecTier::Min,
             active_media_idx: None,
             active_palette: default_palette,
             palette_cache: HashMap::new(),
@@ -797,6 +804,8 @@ pub struct AppState {
     probe_io_tx: Sender<ProbeIoJob>,
     driver_pages_trimmed: bool,
     driver_trim_at_t: Option<f64>,
+    last_lib_sync_t: f64,
+    lib_sync_in_flight: bool,
     pub fetched_appids: HashSet<u32>,
 }
 
@@ -1013,6 +1022,8 @@ impl AppState {
             probe_io_tx,
             driver_pages_trimmed: false,
             driver_trim_at_t: None,
+            last_lib_sync_t: -100.0,
+            lib_sync_in_flight: false,
             fetched_appids: HashSet::new(),
         };
         s.enqueue_neighbor_prefetch(0);
@@ -1206,6 +1217,7 @@ impl AppState {
         }
         self.active_art_appid = 0;
         self.request_art_async(idx, false);
+        self.last_lib_sync_t = -100.0;
     }
 
     pub fn open_owned_game_from_store(&mut self, appid: u32) {
@@ -1704,6 +1716,7 @@ impl AppState {
         }
         self.store.view = StoreView::Dossier;
         self.store.dossier_tab = DossierTab::Overview;
+        self.store.spec_tier = SpecTier::Min;
         self.store.active_media_idx = None;
         self.store.dossier_extra = None;
         self.store.dossier_loading = true;
@@ -2655,12 +2668,58 @@ impl AppState {
     /// Force-refresh owned games catalog (e.g. after purchasing a game in browser) & disk installs.
     pub fn refresh_library(&mut self) {
         self.reload_library_for_active_account(true);
+        self.last_lib_sync_t = self.last_poll_t;
         let installed = self.games.iter().filter(|g| g.is_installed()).count();
         self.toast(format!(
             "Library refreshed — {} owned · {} installed",
             self.games.len(),
             installed
         ));
+    }
+
+    pub fn merge_synced_owned_games(&mut self, stubs: Vec<OwnedGameStub>) -> usize {
+        if stubs.is_empty() {
+            return 0;
+        }
+        let account_id32 = self.active_account().map(|a| a.account_id32);
+        let app_configs = load_local_app_configs(account_id32);
+        let default_proton = self
+            .available_runtimes
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Steam Default".to_string());
+        let prev_appid = self.games.get(self.selected_idx).map(|g| g.appid);
+        let existing: HashSet<u32> = self.games.iter().map(|g| g.appid).collect();
+        let mut added = 0usize;
+        for owned in stubs {
+            if existing.contains(&owned.appid) {
+                continue;
+            }
+            let seed = (self.games.len() + added + 1) as u32;
+            self.games.push(build_uninstalled_game_entry(
+                owned,
+                &app_configs,
+                &self.overrides,
+                &default_proton,
+                seed,
+            ));
+            added += 1;
+        }
+        if added > 0 {
+            let first_uninstalled = self
+                .games
+                .iter()
+                .position(|g| !g.is_installed())
+                .unwrap_or(self.games.len());
+            self.games[first_uninstalled..]
+                .sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+            if let Some(pid) = prev_appid {
+                if let Some(next_idx) = self.games.iter().position(|g| g.appid == pid) {
+                    self.selected_idx = next_idx;
+                }
+            }
+        }
+        added
     }
 
     fn reload_library_for_active_account(&mut self, force_owned_refresh: bool) {
@@ -3614,6 +3673,13 @@ impl AppState {
                         self.request_store_dossier_media_async(aid, &shots);
                     }
                 }
+                StoreNetMsg::LibrarySync(stubs) => {
+                    self.lib_sync_in_flight = false;
+                    let added = self.merge_synced_owned_games(stubs);
+                    if added > 0 {
+                        self.toast(format!("Synced {added} new Steam title(s) into Library"));
+                    }
+                }
             }
             changed = true;
         }
@@ -3927,6 +3993,17 @@ impl AppState {
             }
         }
 
+        // Background non-blocking Steam GetOwnedGames check (~1.2s after launch & every 60s)
+        // so newly bought Steam games populate automatically without manual restart.
+        if !self.lib_sync_in_flight && t >= 1.2 && (t - self.last_lib_sync_t) >= 60.0 && !cfg!(test)
+        {
+            self.last_lib_sync_t = t;
+            self.lib_sync_in_flight = true;
+            let _ = self.net_io_tx.send(NetIoJob::LibrarySync {
+                steamid64: self.active_account().map(|a| a.steamid64),
+            });
+        }
+
         if let Some(sess) = &mut self.active_session {
             if dt > 0.0 {
                 sess.elapsed_secs += dt;
@@ -4163,63 +4240,79 @@ fn build_real_library(
         if installed_ids.contains(&owned.appid) {
             continue;
         }
-        let appid = owned.appid;
-        let cfg = app_configs.get(&appid);
-        let ov = overrides.get(&appid);
-        let cached = fetch_cached_meta_only(appid);
-        let hltb_hours = fetch_cached_hltb_only(appid);
-        let mins = cfg
-            .map(|c| c.playtime_mins)
-            .filter(|&m| m > 0)
-            .unwrap_or(owned.playtime_mins);
-        let hours_played = mins as f32 / 60.0;
-
-        let runtime = ov
-            .and_then(|o| o.runtime.clone())
-            .or_else(|| cfg.and_then(|c| c.compat_tool.clone()))
-            .unwrap_or_else(|| default_proton.clone());
-        let launch_options = ov
-            .and_then(|o| o.launch_options.clone())
-            .or_else(|| cfg.map(|c| c.launch_options.clone()))
-            .unwrap_or_default();
-
         let seed = (entries.len() + u_idx + 1) as u32;
-        let palette = make_fallback_palette(default_seed_colors(seed));
-
-        entries.push(GameEntry {
-            appid,
-            title: owned.name,
-            developer: cached.developer,
-            release_year: cached.release_year,
-            is_native_linux: false,
-            install_state: InstallState::Uninstalled { install_mb: 0 },
-            storage_gb: 0.0,
-            last_played: "Not installed".into(),
-            hours_played,
-            cloud_status: CloudStatus::LocalOnly,
-            cloud_detail: "Not installed locally".into(),
-            runtime,
-            engine_mode: EngineMode::ShimZeroMb,
-            launch_toggles: parse_launch_tokens(&launch_options),
-            launch_options,
-            install_dir_name: String::new(),
-            game_path: "Not installed locally".into(),
-            saves_path: format!("~/.local/share/Steam/steamapps/compatdata/{appid}/pfx"),
-            mods_dir: format!("~/.local/share/steam-rust/mods/{appid}"),
-            description: cached.short_desc.unwrap_or_else(|| {
-                "Owned in your Steam library (not currently installed on disk). Select to sync live store synopsis and artwork.".into()
-            }),
-            live_players: cached.live_players.unwrap_or(0),
-            hltb_hours,
-            achievements: Vec::new(),
-            workshop_supported: cached.has_workshop.unwrap_or(false),
-            mods: Vec::new(),
-            local_mods: Vec::new(),
-            palette,
-        });
+        entries.push(build_uninstalled_game_entry(
+            owned,
+            &app_configs,
+            overrides,
+            &default_proton,
+            seed,
+        ));
     }
 
     entries
+}
+
+fn build_uninstalled_game_entry(
+    owned: OwnedGameStub,
+    app_configs: &HashMap<u32, crate::steam::LocalAppConfig>,
+    overrides: &HashMap<u32, UserGameOverride>,
+    default_proton: &str,
+    seed: u32,
+) -> GameEntry {
+    let appid = owned.appid;
+    let cfg = app_configs.get(&appid);
+    let ov = overrides.get(&appid);
+    let cached = fetch_cached_meta_only(appid);
+    let hltb_hours = fetch_cached_hltb_only(appid);
+    let mins = cfg
+        .map(|c| c.playtime_mins)
+        .filter(|&m| m > 0)
+        .unwrap_or(owned.playtime_mins);
+    let hours_played = mins as f32 / 60.0;
+
+    let runtime = ov
+        .and_then(|o| o.runtime.clone())
+        .or_else(|| cfg.and_then(|c| c.compat_tool.clone()))
+        .unwrap_or_else(|| default_proton.to_string());
+    let launch_options = ov
+        .and_then(|o| o.launch_options.clone())
+        .or_else(|| cfg.map(|c| c.launch_options.clone()))
+        .unwrap_or_default();
+
+    let palette = make_fallback_palette(default_seed_colors(seed));
+
+    GameEntry {
+        appid,
+        title: owned.name,
+        developer: cached.developer,
+        release_year: cached.release_year,
+        is_native_linux: false,
+        install_state: InstallState::Uninstalled { install_mb: 0 },
+        storage_gb: 0.0,
+        last_played: "Not installed".into(),
+        hours_played,
+        cloud_status: CloudStatus::LocalOnly,
+        cloud_detail: "Not installed locally".into(),
+        runtime,
+        engine_mode: EngineMode::ShimZeroMb,
+        launch_toggles: parse_launch_tokens(&launch_options),
+        launch_options,
+        install_dir_name: String::new(),
+        game_path: "Not installed locally".into(),
+        saves_path: format!("~/.local/share/Steam/steamapps/compatdata/{appid}/pfx"),
+        mods_dir: format!("~/.local/share/steam-rust/mods/{appid}"),
+        description: cached.short_desc.unwrap_or_else(|| {
+            "Owned in your Steam library (not currently installed on disk). Select to sync live store synopsis and artwork.".into()
+        }),
+        live_players: cached.live_players.unwrap_or(0),
+        hltb_hours,
+        achievements: Vec::new(),
+        workshop_supported: cached.has_workshop.unwrap_or(false),
+        mods: Vec::new(),
+        local_mods: Vec::new(),
+        palette,
+    }
 }
 
 fn fetch_cached_hltb_only(appid: u32) -> Option<f32> {
@@ -4922,6 +5015,11 @@ fn run_net_io_job(
         NetIoJob::StoreDossier { appid, title, cc } => {
             let extra = fetch_store_dossier(appid, &title, &cc);
             let _ = store_net_tx.send(StoreNetMsg::Dossier(extra));
+            wake_ui();
+        }
+        NetIoJob::LibrarySync { steamid64 } => {
+            let stubs = load_owned_games_catalog_ext(steamid64, true);
+            let _ = store_net_tx.send(StoreNetMsg::LibrarySync(stubs));
             wake_ui();
         }
     }
