@@ -776,6 +776,7 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 }
 
 /// Decode Store hero bytes (JPEG/PNG/WebP) into fixed `BANNER_W x BANNER_H` RGBA + 3-hue Matugen palette.
+/// Softly feathers left/right/bottom alpha edges so centered `SurfaceFit::Fit` melts cleanly into Aurora.
 pub fn decode_store_hero_bytes(
     bytes: &[u8],
     fallback_colors: [[u8; 3]; 3],
@@ -786,8 +787,35 @@ pub fn decode_store_hero_bytes(
     } else {
         img.resize_to_fill(BANNER_W, BANNER_H, image::imageops::FilterType::Triangle)
     };
-    let rgba = sized.to_rgba8();
+    let mut rgba = sized.to_rgba8();
     let palette = extract_matugen_palette_rgba(&rgba, fallback_colors);
+    let fade_x = 136u32;
+    let fade_b = 32u32;
+    let raw = rgba.as_mut();
+    for y in 0..BANNER_H {
+        let ay = if y >= BANNER_H - fade_b {
+            let t = (BANNER_H - 1 - y) as f32 / fade_b as f32;
+            0.5 - 0.5 * (t * std::f32::consts::PI).cos()
+        } else {
+            1.0
+        };
+        for x in 0..BANNER_W {
+            let ax = if x < fade_x {
+                let t = x as f32 / fade_x as f32;
+                0.5 - 0.5 * (t * std::f32::consts::PI).cos()
+            } else if x >= BANNER_W - fade_x {
+                let t = (BANNER_W - 1 - x) as f32 / fade_x as f32;
+                0.5 - 0.5 * (t * std::f32::consts::PI).cos()
+            } else {
+                1.0
+            };
+            let alpha = ax * ay;
+            if alpha < 0.999 {
+                let idx = ((y * BANNER_W + x) * 4 + 3) as usize;
+                raw[idx] = ((raw[idx] as f32) * alpha).round() as u8;
+            }
+        }
+    }
     Some((rgba.into_raw(), palette))
 }
 

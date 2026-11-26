@@ -47,7 +47,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 if s.store.search_open {
                     s.store.search_open = false;
                     if s.store.view == store::StoreView::Search {
-                        s.store.view = store::StoreView::Landing;
+                        s.store_go_home();
                     }
                 } else {
                     s.store_back();
@@ -127,7 +127,25 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
+fn configure_lean_allocator() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        unsafe extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        const M_TRIM_THRESHOLD: i32 = -1;
+        const M_MMAP_THRESHOLD: i32 = -3;
+        const M_ARENA_MAX: i32 = -8;
+        // Force allocations >= 128 KB (decoded images, HTTP JSON payloads) onto mmap so they return
+        // straight to Linux on drop(), and cap glibc arenas to prevent 64 MB per-thread retention.
+        let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+        let _ = mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+        let _ = mallopt(M_ARENA_MAX, 2);
+    }
+}
+
 fn main() {
+    configure_lean_allocator();
     let scenes: &[(&str, fn(&mut AppState))] = &[
         ("tier1", |_| {}),
         ("downloading", |s| {

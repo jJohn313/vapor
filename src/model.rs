@@ -11,8 +11,8 @@ use crate::art::{
 use crate::store::{
     DossierTab, PulseFeed, StoreDossierExtra, StoreFrontpage, StoreItem, StoreView,
     StoreWishlistResult, WishlistSort, fetch_store_dossier, fetch_store_frontpage,
-    fetch_store_image_cached, fetch_store_wishlist, load_local_watchlist, save_local_watchlist,
-    search_store_items,
+    fetch_store_image_cached, fetch_store_wishlist, load_local_watchlist,
+    prefetch_store_images_parallel, save_local_watchlist, search_store_items,
 };
 use crate::launch_opts::{
     DeckCompatReport, ExclusiveGroup, GameLaunchIntel, GuideGoal, LaunchSuggestion, LaunchToggle,
@@ -464,17 +464,28 @@ enum StoreArtReq {
         appid: u32,
         url: String,
     },
-    Thumb {
+    ThumbBatch {
         seq: u64,
-        slot: usize,
+        items: Vec<(usize, u32, String)>,
+    },
+    WarmHero {
         appid: u32,
+        hero_url: String,
+        logo_url: String,
         header_url: String,
+        fallback_colors: [[u8; 3]; 3],
     },
 }
 
 pub enum StoreArtMsg {
     Hero {
         seq: u64,
+        appid: u32,
+        banner_rgba: Vec<u8>,
+        logo_rgba: Option<Vec<u8>>,
+        palette: GamePalette,
+    },
+    HeroWarm {
         appid: u32,
         banner_rgba: Vec<u8>,
         logo_rgba: Option<Vec<u8>>,
@@ -504,6 +515,16 @@ pub enum StoreArtMsg {
     },
 }
 
+const SPOT_HERO_CACHE_CAP: usize = 4;
+
+#[derive(Clone)]
+pub struct CachedStoreHero {
+    pub appid: u32,
+    pub banner_rgba: Vec<u8>,
+    pub logo_rgba: Option<Vec<u8>>,
+    pub palette: GamePalette,
+}
+
 #[derive(Default)]
 struct StoreArtQueue {
     latest_hero: Option<StoreArtReq>,
@@ -511,6 +532,7 @@ struct StoreArtQueue {
     plates: VecDeque<StoreArtReq>,
     media: VecDeque<StoreArtReq>,
     thumbs: VecDeque<StoreArtReq>,
+    warm_heroes: VecDeque<StoreArtReq>,
 }
 
 pub enum StoreNetMsg {
@@ -553,6 +575,7 @@ pub struct StoreState {
     pub active_media_idx: Option<usize>,
     pub active_palette: GamePalette,
     pub palette_cache: HashMap<u32, GamePalette>,
+    pub spotlight_cache: VecDeque<CachedStoreHero>,
     pub active_backdrop_appid: u32,
     pub pending_backdrop: Option<(StoreItem, f64)>,
     pub hero_seq: u64,
@@ -605,6 +628,7 @@ impl StoreState {
             active_media_idx: None,
             active_palette: default_palette,
             palette_cache: HashMap::new(),
+            spotlight_cache: VecDeque::with_capacity(SPOT_HERO_CACHE_CAP),
             active_backdrop_appid: 0,
             pending_backdrop: None,
             hero_seq: 0,
@@ -772,6 +796,7 @@ pub struct AppState {
     net_io_tx: Sender<NetIoJob>,
     probe_io_tx: Sender<ProbeIoJob>,
     driver_pages_trimmed: bool,
+    driver_trim_at_t: Option<f64>,
     pub fetched_appids: HashSet<u32>,
 }
 
@@ -987,6 +1012,7 @@ impl AppState {
             net_io_tx,
             probe_io_tx,
             driver_pages_trimmed: false,
+            driver_trim_at_t: None,
             fetched_appids: HashSet::new(),
         };
         s.enqueue_neighbor_prefetch(0);
@@ -1027,7 +1053,7 @@ impl AppState {
             .iter()
             .filter(|i| !self.is_owned_appid(i.appid))
             .collect();
-        if out.is_empty() {
+        if out.len() < 4 {
             for item in self
                 .store
                 .frontpage
@@ -1115,9 +1141,8 @@ impl AppState {
         self.store.hovered_pulse_idx = None;
         self.store.pending_backdrop = None;
         if self.store.view == StoreView::Landing {
-            if let Some(first) = self.store_visible_spotlights().first().cloned() {
-                self.request_store_hero_async(&first);
-            }
+            self.restore_store_spotlight_hero();
+            self.enqueue_spotlight_prefetch();
             self.request_store_deals_plates_async();
         }
     }
@@ -1131,14 +1156,16 @@ impl AppState {
         // Evict Library decoded hero LRU (~11.1 MB) while browsing Store so PSS stays under budget
         self.art_lru.clear();
         release_freed_heap_to_os();
+        self.driver_trim_at_t = Some(self.last_poll_t + 2.5);
         self.store.ensure_plate_slots();
         if !self.store.frontpage_loaded && !self.store.frontpage_loading {
             self.store.frontpage_loading = true;
             if !cfg!(test) {
                 let _ = self.net_io_tx.send(NetIoJob::StoreFrontpage);
             }
-        } else if let Some(sp) = self.store_visible_spotlights().first().cloned() {
-            self.request_store_hero_async(&sp);
+        } else {
+            self.restore_store_spotlight_hero();
+            self.enqueue_spotlight_prefetch();
             self.request_store_deals_plates_async();
         }
         // Also fetch Wishlist count in background if not yet hydrated
@@ -1151,16 +1178,26 @@ impl AppState {
         self.app_mode = AppMode::Library;
         self.store.search_open = false;
         self.store.pending_backdrop = None;
-        // Reclaim transient Store metadata & pending art queues when returning to Library
+        // Reclaim transient Store metadata, decoded slots, & pending art queues when returning to Library
         self.store.dossier_extra = None;
+        self.store.active_media_idx = None;
+        self.store.media_slots = None;
+        self.store.thumb_slots = None;
+        self.store.thumb_appids.clear();
+        self.store.spotlight_cache.clear();
+        self.store.palette_cache.clear();
         self.store.search_results.clear();
         self.store.search_results.shrink_to_fit();
         if let Ok(mut q) = self.store_art_worker.0.lock() {
             q.latest_hero = None;
+            q.latest_palette = None;
             q.plates.clear();
             q.media.clear();
+            q.thumbs.clear();
+            q.warm_heroes.clear();
         }
         release_freed_heap_to_os();
+        self.driver_trim_at_t = Some(self.last_poll_t + 2.0);
         // Restore Library's active artwork & Matugen palette cleanly
         let idx = self.selected_idx;
         if let Some(g) = self.games.get(idx) {
@@ -1188,10 +1225,102 @@ impl AppState {
         self.store.deals_page = 0;
         self.store.hovered_deal_slot = None;
         self.store.hovered_pulse_idx = None;
-        if let Some(first) = self.store.frontpage.spotlights.first().cloned() {
+        self.store.spotlight_cache.clear();
+        if let Some(first) = self.store_visible_spotlights().first().cloned() {
             self.request_store_hero_async(&first);
         }
+        self.enqueue_spotlight_prefetch();
         self.request_store_deals_plates_async();
+        if matches!(
+            self.store.pulse_feed,
+            PulseFeed::TopSellers | PulseFeed::NewTrending
+        ) {
+            let items = self.store_visible_pulse();
+            self.request_store_thumbs_async(&items);
+        }
+    }
+
+    pub fn cache_store_spotlight_hero(
+        &mut self,
+        appid: u32,
+        banner_rgba: Vec<u8>,
+        logo_rgba: Option<Vec<u8>>,
+        palette: GamePalette,
+    ) {
+        if let Some(pos) = self
+            .store
+            .spotlight_cache
+            .iter()
+            .position(|c| c.appid == appid)
+        {
+            self.store.spotlight_cache.remove(pos);
+        } else if self.store.spotlight_cache.len() >= SPOT_HERO_CACHE_CAP {
+            self.store.spotlight_cache.pop_front();
+        }
+        self.store.spotlight_cache.push_back(CachedStoreHero {
+            appid,
+            banner_rgba,
+            logo_rgba,
+            palette,
+        });
+    }
+
+    pub fn enqueue_spotlight_prefetch(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let spots = self.store_visible_spotlights();
+        if let Ok(mut q) = self.store_art_worker.0.lock() {
+            q.warm_heroes.clear();
+            for sp in spots.into_iter().take(SPOT_HERO_CACHE_CAP) {
+                if !self.store.spotlight_cache.iter().any(|c| c.appid == sp.appid) {
+                    q.warm_heroes.push_back(StoreArtReq::WarmHero {
+                        appid: sp.appid,
+                        hero_url: sp.hero_url,
+                        logo_url: sp.logo_url,
+                        header_url: sp.header_url,
+                        fallback_colors: sp.fallback_colors,
+                    });
+                }
+            }
+            if !q.warm_heroes.is_empty() {
+                self.store_art_worker.1.notify_one();
+            }
+        }
+    }
+
+    pub fn restore_store_spotlight_hero(&mut self) {
+        let spots = self.store_visible_spotlights();
+        if spots.is_empty() {
+            return;
+        }
+        let idx = self.store.spotlight_idx.min(spots.len() - 1);
+        self.store.spotlight_idx = idx;
+        let sp = spots[idx].clone();
+        if self.store.active_backdrop_appid != sp.appid {
+            self.request_store_hero_async(&sp);
+        }
+    }
+
+    pub fn store_go_home(&mut self) {
+        self.store.view = StoreView::Landing;
+        self.store.search_open = false;
+        self.store.hovered_deal_slot = None;
+        self.store.hovered_pulse_idx = None;
+        self.store.dossier_extra = None;
+        self.store.active_media_idx = None;
+        self.store.media_slots = None;
+        release_freed_heap_to_os();
+        self.restore_store_spotlight_hero();
+    }
+
+    pub fn store_select_pulse_feed(&mut self, feed: PulseFeed) {
+        self.store.pulse_feed = feed;
+        self.store.hovered_pulse_idx = None;
+        if matches!(feed, PulseFeed::TopSellers | PulseFeed::NewTrending) {
+            let items = self.store_visible_pulse();
+            self.request_store_thumbs_async(&items);
+        }
     }
 
     pub fn request_store_hero_async(&mut self, item: &StoreItem) {
@@ -1201,6 +1330,30 @@ impl AppState {
         self.store.hero_seq = self.store.hero_seq.wrapping_add(1);
         let seq = self.store.hero_seq;
         self.store.active_backdrop_appid = item.appid;
+
+        // Instant zero-lag hit when switching Spotlight heroes already warmed in RAM cache
+        if let Some(pos) = self
+            .store
+            .spotlight_cache
+            .iter()
+            .position(|c| c.appid == item.appid)
+        {
+            if let Some(hit) = self.store.spotlight_cache.remove(pos) {
+                self.active_banner.set(BANNER_W, BANNER_H, hit.banner_rgba.clone());
+                if let Some(ref lrgba) = hit.logo_rgba {
+                    self.active_logo.set(LOGO_W, LOGO_H, lrgba.clone());
+                    self.active_logo_visible = true;
+                } else {
+                    self.active_logo_visible = false;
+                }
+                self.store.active_palette = hit.palette;
+                self.aurora_target_colors = hit.palette.aurora_rgb;
+                self.aurora_dirty = true;
+                self.store.spotlight_cache.push_back(hit);
+                return;
+            }
+        }
+
         let fallback_pal = self
             .store
             .palette_cache
@@ -1271,7 +1424,7 @@ impl AppState {
         let seq = self.store.thumb_seq;
         self.store.ensure_thumb_slots();
         self.store.thumb_appids.clear();
-        let mut reqs = Vec::new();
+        let mut batch = Vec::new();
         for (slot, item) in items.iter().take(MAX_THUMB_SLOTS).enumerate() {
             self.store.thumb_appids.insert(item.appid, slot);
             if let Some(ref slots) = self.store.thumb_slots {
@@ -1281,21 +1434,14 @@ impl AppState {
                     make_store_placeholder_rgba(THUMB_W, THUMB_H, item.appid),
                 );
             }
-            reqs.push(StoreArtReq::Thumb {
-                seq,
-                slot,
-                appid: item.appid,
-                header_url: item.header_url.clone(),
-            });
+            batch.push((slot, item.appid, item.header_url.clone()));
         }
-        if cfg!(test) || reqs.is_empty() {
+        if cfg!(test) || batch.is_empty() {
             return;
         }
         if let Ok(mut q) = self.store_art_worker.0.lock() {
             q.thumbs.clear();
-            for r in reqs {
-                q.thumbs.push_back(r);
-            }
+            q.thumbs.push_back(StoreArtReq::ThumbBatch { seq, items: batch });
             self.store_art_worker.1.notify_one();
         }
     }
@@ -1562,6 +1708,7 @@ impl AppState {
         self.store.dossier_extra = None;
         self.store.dossier_loading = true;
         self.store.media_loaded = [false; 4];
+        self.driver_trim_at_t = Some(self.last_poll_t + 2.5);
         let appid = item.appid;
         let title = item.name.clone();
         let cc = self.store.frontpage.country_code.clone();
@@ -1578,21 +1725,16 @@ impl AppState {
         match self.store.view {
             StoreView::Dossier => {
                 self.store.view = self.store.prev_view;
+                self.store.dossier_extra = None;
+                self.store.active_media_idx = None;
+                self.store.media_slots = None;
+                release_freed_heap_to_os();
                 if self.store.view == StoreView::Landing {
-                    if let Some(sp) = self
-                        .store
-                        .frontpage
-                        .spotlights
-                        .get(self.store.spotlight_idx)
-                        .cloned()
-                    {
-                        self.request_store_hero_async(&sp);
-                    }
+                    self.restore_store_spotlight_hero();
                 }
             }
             StoreView::Search | StoreView::Wishlist => {
-                self.store.view = StoreView::Landing;
-                self.store.search_open = false;
+                self.store_go_home();
             }
             StoreView::Landing => {
                 self.open_library();
@@ -1863,6 +2005,7 @@ impl AppState {
         self.select_game(idx);
         self.detail_tab = DetailTab::Overview;
         self.tier = ViewTier::Tier2;
+        self.driver_trim_at_t = Some(self.last_poll_t + 2.5);
         self.exe_picker_open = false;
         self.exe_candidates.clear();
         self.active_prefix_mb = 0.0;
@@ -3487,10 +3630,14 @@ impl AppState {
                     palette,
                 } => {
                     self.store.palette_cache.insert(appid, palette);
+                    let is_spot = self
+                        .store_visible_spotlights_refs()
+                        .iter()
+                        .any(|sp| sp.appid == appid);
                     if seq == self.store.hero_seq && appid == self.store.active_backdrop_appid {
-                        self.active_banner.set(BANNER_W, BANNER_H, banner_rgba);
-                        if let Some(lrgba) = logo_rgba {
-                            self.active_logo.set(LOGO_W, LOGO_H, lrgba);
+                        self.active_banner.set(BANNER_W, BANNER_H, banner_rgba.clone());
+                        if let Some(ref lrgba) = logo_rgba {
+                            self.active_logo.set(LOGO_W, LOGO_H, lrgba.clone());
                             self.active_logo_visible = true;
                         } else {
                             self.active_logo_visible = false;
@@ -3500,6 +3647,18 @@ impl AppState {
                         self.aurora_dirty = true;
                         changed = true;
                     }
+                    if is_spot {
+                        self.cache_store_spotlight_hero(appid, banner_rgba, logo_rgba, palette);
+                    }
+                }
+                StoreArtMsg::HeroWarm {
+                    appid,
+                    banner_rgba,
+                    logo_rgba,
+                    palette,
+                } => {
+                    self.store.palette_cache.insert(appid, palette);
+                    self.cache_store_spotlight_hero(appid, banner_rgba, logo_rgba, palette);
                 }
                 StoreArtMsg::Palette { appid, palette } => {
                     self.store.palette_cache.insert(appid, palette);
@@ -3759,6 +3918,13 @@ impl AppState {
             self.driver_pages_trimmed = true;
             drop_cold_driver_pages();
             release_freed_heap_to_os();
+        }
+        if let Some(due) = self.driver_trim_at_t {
+            if t >= due && !cfg!(test) {
+                self.driver_trim_at_t = None;
+                drop_cold_driver_pages();
+                release_freed_heap_to_os();
+            }
         }
 
         if let Some(sess) = &mut self.active_session {
@@ -4511,6 +4677,9 @@ fn spawn_store_art_worker(
                         if let Some(t) = q.thumbs.pop_front() {
                             break t;
                         }
+                        if let Some(w) = q.warm_heroes.pop_front() {
+                            break w;
+                        }
                         q = cvar.wait(q).unwrap();
                     }
                 };
@@ -4543,6 +4712,30 @@ fn spawn_store_art_worker(
                             }
                         }
                     }
+                    StoreArtReq::WarmHero {
+                        appid,
+                        hero_url,
+                        logo_url,
+                        header_url,
+                        fallback_colors,
+                    } => {
+                        let hero_bytes = fetch_store_image_cached(appid, "hero", &hero_url)
+                            .or_else(|| fetch_store_image_cached(appid, "hdr", &header_url));
+                        let logo_rgba = fetch_store_image_cached(appid, "logo", &logo_url)
+                            .and_then(|b| decode_store_logo_bytes(&b));
+                        if let Some(bytes) = hero_bytes {
+                            if let Some((banner_rgba, palette)) =
+                                decode_store_hero_bytes(&bytes, fallback_colors)
+                            {
+                                let _ = tx.send(StoreArtMsg::HeroWarm {
+                                    appid,
+                                    banner_rgba,
+                                    logo_rgba,
+                                    palette,
+                                });
+                            }
+                        }
+                    }
                     StoreArtReq::Palette {
                         appid,
                         hero_url,
@@ -4560,22 +4753,38 @@ fn spawn_store_art_worker(
                             }
                         }
                     }
-                    StoreArtReq::Thumb {
-                        seq,
-                        slot,
-                        appid,
-                        header_url,
-                    } => {
-                        let bytes = fetch_store_image_cached(appid, "hdr", &header_url);
-                        if let Some(b) = bytes {
-                            if let Some(rgba) = decode_store_thumb_bytes(&b) {
-                                let _ = tx.send(StoreArtMsg::Thumb {
-                                    seq,
-                                    slot,
-                                    appid,
-                                    rgba,
-                                });
-                                wake_ui();
+                    StoreArtReq::ThumbBatch { seq, items } => {
+                        let to_fetch: Vec<(u32, &str, String)> = items
+                            .iter()
+                            .filter(|(_, appid, url)| {
+                                !url.is_empty()
+                                    && find_in_librarycache(*appid, &["header.jpg", "library_header.jpg"])
+                                        .is_none()
+                            })
+                            .map(|(_, appid, url)| (*appid, "hdr", url.clone()))
+                            .collect();
+                        prefetch_store_images_parallel(&to_fetch);
+                        for (slot, appid, header_url) in items {
+                            if let Ok(q) = worker.0.lock() {
+                                if !q.thumbs.is_empty() {
+                                    break;
+                                }
+                            }
+                            let local_bytes =
+                                find_in_librarycache(appid, &["header.jpg", "library_header.jpg"])
+                                    .and_then(|p| std::fs::read(p).ok());
+                            let bytes = local_bytes
+                                .or_else(|| fetch_store_image_cached(appid, "hdr", &header_url));
+                            if let Some(b) = bytes {
+                                if let Some(rgba) = decode_store_thumb_bytes(&b) {
+                                    let _ = tx.send(StoreArtMsg::Thumb {
+                                        seq,
+                                        slot,
+                                        appid,
+                                        rgba,
+                                    });
+                                    wake_ui();
+                                }
                             }
                         }
                     }

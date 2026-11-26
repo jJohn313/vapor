@@ -61,10 +61,7 @@ fn store_top_frame(s: &AppState, gp: GamePalette) -> El {
                 .radius(5.0)
                 .fill(gp.accent_soft)
                 .border(1.0, gp.accent_border)
-                .on_press(|s: &mut AppState| {
-                    s.store.view = StoreView::Landing;
-                    s.store.search_open = false;
-                })
+                .on_press(|s: &mut AppState| s.store_go_home())
                 .child(
                     text("STORE")
                         .font(typo::STORE_STAGE_NUM)
@@ -104,7 +101,7 @@ fn store_top_frame(s: &AppState, gp: GamePalette) -> El {
                     .on_press(|s: &mut AppState| {
                         s.store.search_open = false;
                         if s.store.view == StoreView::Search {
-                            s.store.view = StoreView::Landing;
+                            s.store_go_home();
                         }
                     })
                     .child(svg(&icons::CLOSE, 11.0, palette::TEXT_MUTED)),
@@ -231,7 +228,7 @@ fn store_top_frame(s: &AppState, gp: GamePalette) -> El {
             .hover(palette::HOVER_WHITE)
             .on_press(|s: &mut AppState| {
                 if s.store.view == StoreView::Wishlist {
-                    s.store.view = StoreView::Landing;
+                    s.store_go_home();
                 } else {
                     s.store_open_wishlist();
                 }
@@ -280,7 +277,6 @@ fn store_top_frame(s: &AppState, gp: GamePalette) -> El {
 
 /// Smooth continuous editorial Landing canvas:
 /// 01 // SPOTLIGHT -> 02 // WEEKLY DEALS -> 03 // LIVE PULSE
-/// + clickable right-edge vertical index sentinel (01 / 02 / 03).
 fn landing_view(s: &AppState, gp: GamePalette) -> El {
     if s.store.frontpage_loading && !s.store.frontpage_loaded {
         return col()
@@ -301,7 +297,7 @@ fn landing_view(s: &AppState, gp: GamePalette) -> El {
             );
     }
 
-    let scroll_body = col()
+    col()
         .key("store-landing-scroll")
         .w_full()
         .h_full()
@@ -309,57 +305,10 @@ fn landing_view(s: &AppState, gp: GamePalette) -> El {
         .child(stage01_spotlight(s, gp))
         .child(stage02_weekly_deals(s, gp))
         .child(stage03_live_pulse(s, gp))
-        .child(el().w_full().h(36.0));
-
-    // Right-edge minimal vertical index sentinel: 01 / 02 / 03 (pin args: left, top, right, bottom)
-    let sentinel = col()
-        .key("store-scroll-sentinel")
-        .pin(None, Some(150.0), Some(12.0), None)
-        .px(5.0)
-        .py(8.0)
-        .gap(8.0)
-        .radius(999.0)
-        .fill(rgba(9, 11, 15, 145))
-        .border(1.0, palette::HAIRLINE_SOFT)
-        .center()
-        .child(sentinel_tick(0, "01", s.store.active_section == 0, gp))
-        .child(el().w(1.0).h(14.0).fill(palette::HAIRLINE))
-        .child(sentinel_tick(1, "02", s.store.active_section == 1, gp))
-        .child(el().w(1.0).h(14.0).fill(palette::HAIRLINE))
-        .child(sentinel_tick(2, "03", s.store.active_section == 2, gp));
-
-    el().w_full()
-        .h_full()
-        .child(scroll_body)
-        .child(sentinel)
+        .child(el().w_full().h(36.0))
 }
 
-fn sentinel_tick(sec: u8, label: &'static str, active: bool, gp: GamePalette) -> El {
-    row()
-        .key(format!("sentinel-{label}"))
-        .px(6.0)
-        .py(3.0)
-        .radius(4.0)
-        .fill(if active {
-            gp.accent_soft
-        } else {
-            rgba(0, 0, 0, 0)
-        })
-        .hover(palette::HOVER_WHITE)
-        .on_press(move |s: &mut AppState| s.store_jump_section(sec))
-        .child(
-            text(label)
-                .font(typo::STORE_STAGE_NUM)
-                .color(if active {
-                    palette::TEXT
-                } else {
-                    rgba(244, 246, 250, 72)
-                }),
-        )
-}
-
-/// Stage 01: Asymmetric Spotlight Feature (~476px tall so Stage 02 peeks cleanly at bottom of 780px viewport)
-/// Right ~66% hero art with soft horizontal `.clip_fade(230.0)` + diagonal 108° scrim.
+/// Stage 01: Centered Uncropped Spotlight Showcase with edge-centered carousel arrows.
 fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
     let spots = s.store_visible_spotlights_refs();
     let Some(item) = spots.get(s.store.spotlight_idx).or_else(|| spots.first()).copied() else {
@@ -370,23 +319,23 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
     let owned = s.is_owned_appid(item.appid);
     let in_wl = s.store_in_watchlist(item.appid);
 
-    // Full-bleed Spotlight hero visual + smooth diagonal Aurora-tinted gradient scrim (no vertical seam)
-    let hero_right = el()
+    // Centered sharp uncropped 3.09:1 Spotlight art (edges pre-feathered cleanly into Aurora)
+    let hero_center = el()
         .key("store-spot-hero-bg")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .pixels_fit(&s.active_banner, SurfaceFit::Fill);
+        .pixels_fit(&s.active_banner, SurfaceFit::Fit);
 
     let diagonal_scrim = el()
         .key("store-spot-diag-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .linear_gradient(
-            108.0,
+            104.0,
             [
-                (0.0, gp.bg_deep.alpha(0.76)),
-                (0.28, gp.bg_deep.alpha(0.54)),
-                (0.54, rgba(8, 10, 14, 48)),
-                (0.82, rgba(8, 10, 14, 18)),
-                (1.0, rgba(8, 10, 14, 88)),
+                (0.0, gp.bg_deep.alpha(0.74)),
+                (0.24, gp.bg_deep.alpha(0.46)),
+                (0.46, rgba(8, 10, 14, 18)),
+                (0.78, rgba(8, 10, 14, 14)),
+                (1.0, gp.bg_deep.alpha(0.48)),
             ],
         );
 
@@ -560,51 +509,23 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
 
     let left_identity = col()
         .key(format!("spot-copy-{}", item.appid))
-        .w(660.0)
+        .w(580.0)
         .gap(12.0)
         .child(
             row()
-                .gap(12.0)
+                .gap(8.0)
                 .center_y()
+                .child(text("01").font(typo::STORE_STAGE_NUM).color(gp.primary))
+                .child(svg(&icons::SLASH, 12.0, gp.primary.alpha(0.65)))
                 .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(text("01").font(typo::STORE_STAGE_NUM).color(gp.primary))
-                        .child(svg(&icons::SLASH, 12.0, gp.primary.alpha(0.65)))
-                        .child(
-                            text("SPOTLIGHT RELEASE")
-                                .font(typo::STORE_STAGE_NUM)
-                                .color(palette::TEXT_SECONDARY),
-                        ),
+                    text("SPOTLIGHT RELEASE")
+                        .font(typo::STORE_STAGE_NUM)
+                        .color(palette::TEXT_SECONDARY),
                 )
                 .child(
-                    row()
-                        .gap(4.0)
-                        .center_y()
-                        .child(
-                            row()
-                                .key("spot-prev")
-                                .padding(4.0)
-                                .radius(4.0)
-                                .hover(palette::HOVER_WHITE)
-                                .on_press(|s: &mut AppState| s.store_cycle_spotlight(-1))
-                                .child(svg(&icons::CHEVRON_LEFT, 12.0, palette::TEXT_SECONDARY)),
-                        )
-                        .child(
-                            text(format!("{} / {}", s.store.spotlight_idx + 1, spot_count))
-                                .font(typo::MONO_SM)
-                                .color(palette::TEXT_MUTED),
-                        )
-                        .child(
-                            row()
-                                .key("spot-next")
-                                .padding(4.0)
-                                .radius(4.0)
-                                .hover(palette::HOVER_WHITE)
-                                .on_press(|s: &mut AppState| s.store_cycle_spotlight(1))
-                                .child(svg(&icons::CHEVRON_RIGHT, 12.0, palette::TEXT_SECONDARY)),
-                        ),
+                    text(format!("·  {} / {}", s.store.spotlight_idx + 1, spot_count))
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT_MUTED),
                 ),
         )
         .child(title_block)
@@ -647,22 +568,49 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
                 .child(el().w(18.0).h(1.0).fill(palette::HAIRLINE)),
         );
 
+    let left_arrow = el()
+        .key("spot-prev")
+        .pin(Some(18.0), Some(232.0), None, None)
+        .size(40.0, 40.0)
+        .radius(999.0)
+        .fill(rgba(9, 11, 15, 156))
+        .border(1.0, palette::HAIRLINE)
+        .hover(gp.accent_soft)
+        .center()
+        .on_press(|s: &mut AppState| s.store_cycle_spotlight(-1))
+        .child(svg(&icons::CHEVRON_LEFT, 16.0, palette::TEXT));
+
+    let right_arrow = el()
+        .key("spot-next")
+        .pin(None, Some(232.0), Some(18.0), None)
+        .size(40.0, 40.0)
+        .radius(999.0)
+        .fill(rgba(9, 11, 15, 156))
+        .border(1.0, palette::HAIRLINE)
+        .hover(gp.accent_soft)
+        .center()
+        .on_press(|s: &mut AppState| s.store_cycle_spotlight(1))
+        .child(svg(&icons::CHEVRON_RIGHT, 16.0, palette::TEXT));
+
     el().key("store-stage-01")
         .w_full()
-        .h(476.0)
-        .child(hero_right)
+        .h(504.0)
+        .child(hero_center)
         .child(diagonal_scrim)
         .child(
             col()
                 .w_full()
                 .h_full()
-                .px(42.0)
-                .pt(30.0)
-                .pb(12.0)
+                .pl(78.0)
+                .pr(78.0)
+                .pt(36.0)
+                .pb(14.0)
                 .justify_between()
                 .child(left_identity)
                 .child(scroll_cue),
         )
+        .child(left_arrow)
+        .child(right_arrow)
 }
 
 /// Stage 02: Weekly Deals Panorama (2 pages of 5 uncropped 2:3 plates centered on the exhibition floor).
@@ -949,10 +897,7 @@ fn stage03_live_pulse(s: &AppState, gp: GamePalette) -> El {
                     },
                 )
                 .hover(palette::HOVER_WHITE)
-                .on_press(move |s: &mut AppState| {
-                    s.store.pulse_feed = feed;
-                    s.store.hovered_pulse_idx = None;
-                })
+                .on_press(move |s: &mut AppState| s.store_select_pulse_feed(feed))
                 .child(
                     text(feed.label())
                         .font(typo::BADGE)
@@ -1002,6 +947,11 @@ fn stage03_live_pulse(s: &AppState, gp: GamePalette) -> El {
                 .wrap(),
         );
 
+    let show_pulse_thumbs = matches!(
+        s.store.pulse_feed,
+        PulseFeed::TopSellers | PulseFeed::NewTrending
+    );
+
     let mut rows_col = col().grow(1.0).min_w(0.0);
     for (idx, item) in list.iter().take(10).enumerate() {
         let hovered = s.store.hovered_pulse_idx == Some(idx);
@@ -1022,6 +972,90 @@ fn stage03_live_pulse(s: &AppState, gp: GamePalette) -> El {
             item.developer.to_uppercase()
         };
 
+        let mut pulse_inner = row()
+            .w_full()
+            .h(if show_pulse_thumbs { 58.0 } else { 45.0 })
+            .px(12.0)
+            .gap(14.0)
+            .center_y()
+            .child(
+                text(format!("{:02}", idx + 1))
+                    .w(26.0)
+                    .font(typo::STORE_STAGE_NUM)
+                    .color(if hovered {
+                        gp.primary
+                    } else {
+                        palette::TEXT_MUTED
+                    }),
+            );
+        if show_pulse_thumbs {
+            pulse_inner = pulse_inner.child(store_thumb_el(s, item.appid));
+        }
+        pulse_inner = pulse_inner
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(item.name.to_uppercase())
+                            .font(typo::ROW_TITLE_ACTIVE)
+                            .color(palette::TEXT)
+                            .truncate(),
+                    )
+                    .child(if owned {
+                        row()
+                            .px(6.0)
+                            .py(1.5)
+                            .radius(4.0)
+                            .fill(palette::PLAYABLE_GREEN_BG)
+                            .child(
+                                text("OWNED")
+                                    .font(typo::BADGE)
+                                    .color(palette::PLAYABLE_GREEN),
+                            )
+                    } else {
+                        el()
+                    }),
+            )
+            .child(
+                text(metric)
+                    .w(150.0)
+                    .font(typo::MONO_SM)
+                    .color(if item.peak_players > 0 {
+                        palette::PLAYABLE_GREEN
+                    } else {
+                        palette::TEXT_SECONDARY
+                    }),
+            )
+            .child(
+                text(dev_short)
+                    .w(135.0)
+                    .font(typo::MONO_SM)
+                    .color(palette::TEXT_MUTED)
+                    .truncate(),
+            )
+            .child(
+                row()
+                    .w(146.0)
+                    .justify_end()
+                    .gap(7.0)
+                    .center_y()
+                    .child(if item.discount_pct > 0 {
+                        text(format!("-{}%", item.discount_pct))
+                            .font(typo::BADGE)
+                            .color(palette::PLAYABLE_GREEN)
+                    } else {
+                        el()
+                    })
+                    .child(
+                        text(item.display_price())
+                            .font(typo::STORE_PRICE_SM)
+                            .color(palette::TEXT),
+                    ),
+            );
+
         let r = col()
             .key(format!("pulse-row-{idx}"))
             .w_full()
@@ -1039,87 +1073,7 @@ fn stage03_live_pulse(s: &AppState, gp: GamePalette) -> El {
                 }
             })
             .on_press(move |s: &mut AppState| s.store_open_dossier(item_click.clone()))
-            .child(
-                row()
-                    .w_full()
-                    .h(45.0)
-                    .px(12.0)
-                    .gap(14.0)
-                    .center_y()
-                    .child(
-                        text(format!("{:02}", idx + 1))
-                            .w(26.0)
-                            .font(typo::STORE_STAGE_NUM)
-                            .color(if hovered {
-                                gp.primary
-                            } else {
-                                palette::TEXT_MUTED
-                            }),
-                    )
-                    .child(
-                        row()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text(item.name.to_uppercase())
-                                    .font(typo::ROW_TITLE_ACTIVE)
-                                    .color(palette::TEXT)
-                                    .truncate(),
-                            )
-                            .child(if owned {
-                                row()
-                                    .px(6.0)
-                                    .py(1.5)
-                                    .radius(4.0)
-                                    .fill(palette::PLAYABLE_GREEN_BG)
-                                    .child(
-                                        text("OWNED")
-                                            .font(typo::BADGE)
-                                            .color(palette::PLAYABLE_GREEN),
-                                    )
-                            } else {
-                                el()
-                            }),
-                    )
-                    .child(
-                        text(metric)
-                            .w(150.0)
-                            .font(typo::MONO_SM)
-                            .color(if item.peak_players > 0 {
-                                palette::PLAYABLE_GREEN
-                            } else {
-                                palette::TEXT_SECONDARY
-                            }),
-                    )
-                    .child(
-                        text(dev_short)
-                            .w(135.0)
-                            .font(typo::MONO_SM)
-                            .color(palette::TEXT_MUTED)
-                            .truncate(),
-                    )
-                    .child(
-                        row()
-                            .w(146.0)
-                            .justify_end()
-                            .gap(7.0)
-                            .center_y()
-                            .child(if item.discount_pct > 0 {
-                                text(format!("-{}%", item.discount_pct))
-                                    .font(typo::BADGE)
-                                    .color(palette::PLAYABLE_GREEN)
-                            } else {
-                                el()
-                            })
-                            .child(
-                                text(item.display_price())
-                                    .font(typo::STORE_PRICE_SM)
-                                    .color(palette::TEXT),
-                            ),
-                    ),
-            )
+            .child(pulse_inner)
             .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT));
         rows_col = rows_col.child(r);
     }
@@ -1418,6 +1372,29 @@ fn wishlist_view(s: &AppState, gp: GamePalette) -> El {
         .child(list)
 }
 
+fn store_thumb_el(s: &AppState, appid: u32) -> El {
+    if let (Some(slots), Some(&slot)) = (
+        s.store.thumb_slots.as_ref(),
+        s.store.thumb_appids.get(&appid),
+    ) {
+        if slot < slots.len() {
+            return el()
+                .w(108.0)
+                .h(50.0)
+                .radius(5.0)
+                .clip_rounded(5.0)
+                .fill(rgba(16, 20, 28, 190))
+                .border(1.0, palette::HAIRLINE_SOFT)
+                .pixels_fit(&slots[slot], SurfaceFit::Fit);
+        }
+    }
+    el().w(108.0)
+        .h(50.0)
+        .radius(5.0)
+        .fill(rgba(16, 20, 28, 150))
+        .border(1.0, palette::HAIRLINE_SOFT)
+}
+
 fn store_ledger_row(
     s: &AppState,
     item: &StoreItem,
@@ -1431,32 +1408,7 @@ fn store_ledger_row(
     let appid = item.appid;
     let name_rm = item.name.clone();
 
-    let thumb_el = if let (Some(slots), Some(&slot)) = (
-        s.store.thumb_slots.as_ref(),
-        s.store.thumb_appids.get(&item.appid),
-    ) {
-        if slot < slots.len() {
-            el().w(108.0)
-                .h(50.0)
-                .radius(5.0)
-                .clip_rounded(5.0)
-                .fill(rgba(16, 20, 28, 190))
-                .border(1.0, palette::HAIRLINE_SOFT)
-                .pixels_fit(&slots[slot], SurfaceFit::Fit)
-        } else {
-            el().w(108.0)
-                .h(50.0)
-                .radius(5.0)
-                .fill(rgba(16, 20, 28, 150))
-                .border(1.0, palette::HAIRLINE_SOFT)
-        }
-    } else {
-        el().w(108.0)
-            .h(50.0)
-            .radius(5.0)
-            .fill(rgba(16, 20, 28, 150))
-            .border(1.0, palette::HAIRLINE_SOFT)
-    };
+    let thumb_el = store_thumb_el(s, item.appid);
 
     let mut inner = row()
         .w_full()
@@ -1876,29 +1828,26 @@ fn dossier_view(s: &AppState, gp: GamePalette) -> El {
     }
 
     let overview_sec = dossier_overview_section(s, &item, extra, gp);
-    let media_sec = dossier_media_section(s, &item, extra, gp);
+    let media_pillar = dossier_media_pillar(s, &item, extra, gp);
     let perf_sec = dossier_perf_section(&item, extra, gp);
     let reviews_sec = dossier_reviews_section(&item, extra, gp);
     let specs_sec = dossier_specs_section(extra, gp);
 
-    let mut stack = col().w(900.0).gap(22.0);
-    stack = match s.store.dossier_tab {
-        DossierTab::Overview => stack
+    let mut left_pillar = col().w(680.0).gap(20.0);
+    left_pillar = match s.store.dossier_tab {
+        DossierTab::Overview => left_pillar
             .child(overview_sec)
-            .child(media_sec)
             .child(perf_sec)
             .child(reviews_sec)
             .child(specs_sec),
-        DossierTab::System => stack
+        DossierTab::System => left_pillar
             .child(perf_sec)
             .child(specs_sec)
             .child(overview_sec)
-            .child(media_sec)
             .child(reviews_sec),
-        DossierTab::Reviews => stack
+        DossierTab::Reviews => left_pillar
             .child(reviews_sec)
             .child(overview_sec)
-            .child(media_sec)
             .child(perf_sec)
             .child(specs_sec),
     };
@@ -1913,19 +1862,25 @@ fn dossier_view(s: &AppState, gp: GamePalette) -> El {
                 .key("dossier-scroll")
                 .w_full()
                 .h_full()
-                .px(32.0)
+                .px(28.0)
                 .py(22.0)
                 .scroll(ScrollSpec { stick_bottom: false })
                 .child(
                     col()
-                        .w(900.0)
+                        .w(1184.0)
                         .gap(16.0)
                         .child(top_row)
                         .child(title_el)
                         .child(action_row)
                         .child(focus_row)
                         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
-                        .child(stack)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(24.0)
+                                .child(left_pillar)
+                                .child(media_pillar),
+                        )
                         .child(el().w_full().h(28.0)),
                 ),
         )
@@ -1955,64 +1910,73 @@ fn dossier_overview_section(
             .child(text(val).font(typo::MONO_SM).color(accent))
     };
 
-    let decision_row = row()
+    let decision_row = col()
         .w_full()
         .gap(8.0)
-        .scroll_x()
-        .child(pill(
-            "REVIEWS",
-            if !item.review_label.is_empty() {
-                format!("{} ({}%)", item.review_label, item.review_pct)
-            } else {
-                "Pending".into()
-            },
-            if item.review_pct >= 80 {
-                palette::PLAYABLE_GREEN
-            } else {
-                palette::TEXT
-            },
-        ))
-        .child(pill(
-            "LINUX / PROTON",
-            if item.linux_native {
-                "Native Linux".into()
-            } else if let Some(ref t) = extra.and_then(|e| e.protondb_tier.clone()) {
-                format!("ProtonDB {t}")
-            } else if let Some(d) = extra
-                .and_then(|e| e.deck_compat.as_ref().and_then(|dc| dc.badge()))
-                .or_else(|| item.deck_badge())
-            {
-                d.to_string()
-            } else if s.store.dossier_loading {
-                "Scanning…".into()
-            } else {
-                "Proton (Unrated)".into()
-            },
-            gp.primary,
-        ))
-        .child(pill(
-            "HLTB",
-            extra
-                .and_then(|e| e.hltb_hours)
-                .map(|h| format!("{h:.1} hrs"))
-                .unwrap_or_else(|| "—".into()),
-            palette::TEXT,
-        ))
-        .child(pill(
-            "ANTI-CHEAT",
-            extra
-                .and_then(|e| e.anticheat_note.clone())
-                .unwrap_or_else(|| "None / Unlisted".into()),
-            if extra.is_some_and(|e| e.anticheat_broken) {
-                palette::DANGER_RED
-            } else if extra.is_some_and(|e| e.anticheat_supported) {
-                palette::PLAYABLE_GREEN
-            } else if extra.and_then(|e| e.anticheat_note.as_ref()).is_some() {
-                palette::UPDATE_AMBER
-            } else {
-                palette::PLAYABLE_GREEN
-            },
-        ));
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(pill(
+                    "REVIEWS",
+                    if !item.review_label.is_empty() {
+                        format!("{} ({}%)", item.review_label, item.review_pct)
+                    } else {
+                        "Pending".into()
+                    },
+                    if item.review_pct >= 80 {
+                        palette::PLAYABLE_GREEN
+                    } else {
+                        palette::TEXT
+                    },
+                ))
+                .child(pill(
+                    "LINUX / PROTON",
+                    if item.linux_native {
+                        "Native Linux".into()
+                    } else if let Some(ref t) = extra.and_then(|e| e.protondb_tier.clone()) {
+                        format!("ProtonDB {t}")
+                    } else if let Some(d) = extra
+                        .and_then(|e| e.deck_compat.as_ref().and_then(|dc| dc.badge()))
+                        .or_else(|| item.deck_badge())
+                    {
+                        d.to_string()
+                    } else if s.store.dossier_loading {
+                        "Scanning…".into()
+                    } else {
+                        "Proton (Unrated)".into()
+                    },
+                    gp.primary,
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(pill(
+                    "HLTB",
+                    extra
+                        .and_then(|e| e.hltb_hours)
+                        .map(|h| format!("{h:.1} hrs"))
+                        .unwrap_or_else(|| "—".into()),
+                    palette::TEXT,
+                ))
+                .child(pill(
+                    "ANTI-CHEAT",
+                    extra
+                        .and_then(|e| e.anticheat_note.clone())
+                        .unwrap_or_else(|| "None / Unlisted".into()),
+                    if extra.is_some_and(|e| e.anticheat_broken) {
+                        palette::DANGER_RED
+                    } else if extra.is_some_and(|e| e.anticheat_supported) {
+                        palette::PLAYABLE_GREEN
+                    } else if extra.and_then(|e| e.anticheat_note.as_ref()).is_some() {
+                        palette::UPDATE_AMBER
+                    } else {
+                        palette::PLAYABLE_GREEN
+                    },
+                )),
+        );
 
     let mut intel_chips = row().gap(8.0).center_y();
     let mut has_intel = false;
@@ -2175,12 +2139,61 @@ fn dossier_overview_section(
     ov_col
 }
 
-fn dossier_media_section(
+fn dossier_media_pillar(
     s: &AppState,
     item: &StoreItem,
     extra: Option<&crate::store::StoreDossierExtra>,
     gp: GamePalette,
 ) -> El {
+    let tr_url = extra
+        .and_then(|e| e.trailer_url.clone())
+        .unwrap_or_else(|| item.store_url());
+    let t_name = item.name.clone();
+
+    let trailer_card = el()
+        .key("dossier-trailer-handoff")
+        .w(480.0)
+        .h(206.0)
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .border(1.0, gp.accent_border)
+        .hover(gp.accent_soft)
+        .on_press(move |s: &mut AppState| {
+            s.open_target(&tr_url, &format!("{t_name} trailer"));
+        })
+        .child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .pixels_fit(&s.active_banner, SurfaceFit::Fill),
+        )
+        .child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(rgba(7, 9, 13, 142)),
+        )
+        .child(
+            col()
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .gap(8.0)
+                .child(
+                    el().size(48.0, 48.0)
+                        .radius(999.0)
+                        .fill(gp.accent_soft)
+                        .border(1.0, gp.primary)
+                        .center()
+                        .child(svg(&icons::PLAY, 20.0, gp.primary)),
+                )
+                .child(
+                    text("WATCH TRAILER ↗")
+                        .font(typo::BUTTON)
+                        .color(palette::TEXT),
+                )
+                .child(
+                    text("Opens externally · 0 MB inline video RAM")
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT_SECONDARY),
+                ),
+        );
+
     let lightbox = s.store.active_media_idx.and_then(|idx| {
         let slots = s.store.media_slots.as_ref()?;
         let shot_count = extra.map(|e| e.screenshots.len().min(4)).unwrap_or(0);
@@ -2190,9 +2203,9 @@ fn dossier_media_section(
         Some(
             col()
                 .key("dossier-shot-lightbox")
-                .w_full()
+                .w(480.0)
                 .gap(8.0)
-                .padding(12.0)
+                .padding(10.0)
                 .radius(10.0)
                 .fill(rgba(0, 0, 0, 145))
                 .border(1.0, gp.accent_border)
@@ -2259,7 +2272,7 @@ fn dossier_media_section(
                 )
                 .child(
                     el().w_full()
-                        .h(420.0)
+                        .h(260.0)
                         .radius(8.0)
                         .clip_rounded(8.0)
                         .pixels_fit(&slots[idx], SurfaceFit::Fit),
@@ -2267,17 +2280,16 @@ fn dossier_media_section(
         )
     });
 
-    let mut media_slit = row().gap(12.0).center_y();
     let shot_count = extra.map(|e| e.screenshots.len().min(4)).unwrap_or(0);
-    for slot in 0..shot_count {
+    let make_shot = |slot: usize| -> El {
         let loaded = s.store.media_loaded[slot];
         let is_selected = s.store.active_media_idx == Some(slot);
         let mut shot_el = el()
             .key(format!("dossier-shot-{slot}"))
-            .w(214.0)
-            .h(120.0)
-            .radius(6.0)
-            .clip_rounded(6.0)
+            .w(234.0)
+            .h(132.0)
+            .radius(7.0)
+            .clip_rounded(7.0)
             .fill(rgba(16, 20, 28, 210))
             .border(
                 if is_selected { 2.0 } else { 1.0 },
@@ -2299,63 +2311,38 @@ fn dossier_media_section(
         if let Some(ref slots) = s.store.media_slots {
             shot_el = shot_el.pixels_fit(&slots[slot], SurfaceFit::Fit);
         }
-        media_slit = media_slit.child(shot_el);
-    }
+        shot_el
+    };
 
-    let tr_url = extra
-        .and_then(|e| e.trailer_url.clone())
-        .unwrap_or_else(|| item.store_url());
-    let t_name = item.name.clone();
+    let mut pillar = col()
+        .key("dossier-media-pillar")
+        .w(480.0)
+        .gap(12.0)
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(svg(&icons::SLASH, 11.0, gp.primary))
+                .child(
+                    text("TRAILER & MEDIA CAPTURES")
+                        .font(typo::STORE_STAGE_NUM)
+                        .color(palette::TEXT_MUTED),
+                ),
+        )
+        .child(trailer_card);
 
-    let mut out = col().w_full().gap(10.0);
-    out = out.child(
-        row()
-            .w_full()
-            .justify_between()
-            .center_y()
-            .child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(svg(&icons::SLASH, 11.0, gp.primary))
-                    .child(
-                        text("MEDIA CAPTURES · CLICK TO EXPAND")
-                            .font(typo::STORE_STAGE_NUM)
-                            .color(palette::TEXT_MUTED),
-                    ),
-            )
-            .child(
-                row()
-                    .key("dossier-trailer-handoff")
-                    .px(10.0)
-                    .py(5.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(6.0)
-                    .fill(rgba(0, 0, 0, 96))
-                    .border(1.0, gp.accent_border)
-                    .hover(gp.accent_soft)
-                    .on_press(move |s: &mut AppState| {
-                        s.open_target(&tr_url, &format!("{t_name} trailer"));
-                    })
-                    .child(svg(&icons::PLAY, 11.0, gp.primary))
-                    .child(
-                        text("WATCH TRAILER ↗")
-                            .font(typo::BADGE)
-                            .color(gp.primary),
-                    ),
-            ),
-    );
     if let Some(lb) = lightbox {
-        out = out.child(lb);
+        pillar = pillar.child(lb);
     }
-    out.child(
-        el().key("dossier-media-slit-scroll")
-            .w_full()
-            .scroll_x()
-            .scroll_edge_fade(20.0)
-            .child(media_slit),
-    )
+
+    for pair in (0..shot_count).collect::<Vec<_>>().chunks(2) {
+        let mut r = row().w(480.0).gap(12.0);
+        for &slot in pair {
+            r = r.child(make_shot(slot));
+        }
+        pillar = pillar.child(r);
+    }
+    pillar
 }
 
 fn dossier_perf_section(
@@ -2480,12 +2467,12 @@ fn dossier_perf_section(
                 .fill(rgba(0, 0, 0, 90))
                 .border(1.0, gp.accent_border)
                 .child(
-                    row()
+                    col()
                         .w_full()
-                        .justify_between()
-                        .center_y()
+                        .gap(4.0)
                         .child(
                             row()
+                                .w_full()
                                 .gap(8.0)
                                 .center_y()
                                 .child(svg(&icons::SLASH, 12.0, gp.primary))
@@ -2498,7 +2485,8 @@ fn dossier_perf_section(
                         .child(
                             text(est.rig_summary.clone())
                                 .font(typo::MONO_SM)
-                                .color(palette::TEXT_MUTED),
+                                .color(palette::TEXT_MUTED)
+                                .truncate(),
                         ),
                 )
                 .child(
@@ -2562,17 +2550,24 @@ fn dossier_perf_section(
                 .w_full()
                 .px(14.0)
                 .py(10.0)
+                .gap(14.0)
                 .radius(8.0)
-                .justify_between()
                 .center_y()
                 .fill(gp.accent_soft)
                 .border(1.0, gp.accent_border)
                 .child(
-                    text("ESTIMATED LAUNCH COMPATIBILITY")
+                    text("SHIM COMPATIBILITY")
                         .font(typo::BADGE)
                         .color(gp.primary),
                 )
-                .child(text(shim_note).font(typo::MONO_SM).color(palette::TEXT)),
+                .child(
+                    text(shim_note)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT)
+                        .wrap(),
+                ),
         );
     }
     out
