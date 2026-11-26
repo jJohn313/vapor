@@ -452,6 +452,7 @@ pub struct StoreState {
     pub frontpage: StoreFrontpage,
     pub frontpage_loaded: bool,
     pub frontpage_loading: bool,
+    pub hide_owned: bool,
     pub spotlight_idx: usize,
     pub deals_page: usize,
     pub hovered_deal_slot: Option<usize>,
@@ -513,6 +514,7 @@ impl StoreState {
             frontpage: StoreFrontpage::default(),
             frontpage_loaded: false,
             frontpage_loading: false,
+            hide_owned: false,
             spotlight_idx: 0,
             deals_page: 0,
             hovered_deal_slot: None,
@@ -563,16 +565,6 @@ impl StoreState {
             PulseFeed::TopSellers => &self.frontpage.top_sellers,
             PulseFeed::NewTrending => &self.frontpage.new_trending,
         }
-    }
-
-    pub fn current_deals_slice(&self) -> &[StoreItem] {
-        let total = self.frontpage.weekly_deals.len();
-        if total == 0 {
-            return &[];
-        }
-        let start = (self.deals_page * 4).min(total.saturating_sub(1) / 4 * 4);
-        let end = (start + 4).min(total);
-        &self.frontpage.weekly_deals[start..end]
     }
 }
 
@@ -860,6 +852,93 @@ impl AppState {
         appid > 0 && self.games.iter().any(|g| g.appid == appid)
     }
 
+    /// Pure visual filter helpers (zero API changes): hide games already in the user's library when `hide_owned` is on.
+    pub fn store_visible_spotlights(&self) -> Vec<StoreItem> {
+        if !self.store.hide_owned {
+            return self.store.frontpage.spotlights.clone();
+        }
+        let mut out: Vec<StoreItem> = self
+            .store
+            .frontpage
+            .spotlights
+            .iter()
+            .filter(|i| !self.is_owned_appid(i.appid))
+            .cloned()
+            .collect();
+        // If all 4 default spotlights are owned, promote unowned weekly deals / top sellers visually so Stage 01 stays rich
+        if out.is_empty() {
+            for item in self
+                .store
+                .frontpage
+                .weekly_deals
+                .iter()
+                .chain(self.store.frontpage.top_sellers.iter())
+                .chain(self.store.frontpage.new_trending.iter())
+            {
+                if !self.is_owned_appid(item.appid)
+                    && !item.short_desc.is_empty()
+                    && !out.iter().any(|x| x.appid == item.appid)
+                {
+                    out.push(item.clone());
+                    if out.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn store_visible_deals(&self) -> Vec<StoreItem> {
+        if !self.store.hide_owned {
+            return self.store.frontpage.weekly_deals.clone();
+        }
+        self.store
+            .frontpage
+            .weekly_deals
+            .iter()
+            .filter(|i| !self.is_owned_appid(i.appid))
+            .cloned()
+            .collect()
+    }
+
+    pub fn store_visible_deals_page(&self) -> Vec<StoreItem> {
+        let all = self.store_visible_deals();
+        let total = all.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let start = (self.store.deals_page * 4).min(total.saturating_sub(1) / 4 * 4);
+        let end = (start + 4).min(total);
+        all[start..end].to_vec()
+    }
+
+    pub fn store_visible_pulse(&self) -> Vec<StoreItem> {
+        let raw = self.store.current_pulse_list();
+        if !self.store.hide_owned {
+            return raw.to_vec();
+        }
+        raw.iter()
+            .filter(|i| !self.is_owned_appid(i.appid))
+            .cloned()
+            .collect()
+    }
+
+    pub fn store_toggle_hide_owned(&mut self) {
+        self.store.hide_owned = !self.store.hide_owned;
+        self.store.spotlight_idx = 0;
+        self.store.deals_page = 0;
+        self.store.hovered_deal_slot = None;
+        self.store.hovered_pulse_idx = None;
+        self.store.pending_backdrop = None;
+        if self.store.view == StoreView::Landing {
+            if let Some(first) = self.store_visible_spotlights().first().cloned() {
+                self.request_store_hero_async(&first);
+            }
+            self.request_store_deals_plates_async();
+        }
+    }
+
     pub fn open_store(&mut self) {
         self.app_mode = AppMode::Store;
         self.launch_wizard = None;
@@ -957,7 +1036,7 @@ impl AppState {
     pub fn request_store_deals_plates_async(&mut self) {
         self.store.plate_seq = self.store.plate_seq.wrapping_add(1);
         let seq = self.store.plate_seq;
-        let slice: Vec<StoreItem> = self.store.current_deals_slice().to_vec();
+        let slice: Vec<StoreItem> = self.store_visible_deals_page();
         for slot in 0..4 {
             if let Some(item) = slice.get(slot) {
                 if self.store.plate_appids[slot] != item.appid {
@@ -1021,14 +1100,10 @@ impl AppState {
 
     /// Synchronously decode active hero/logo + current 4 deal plates + media (used by `--snap` headless scenes).
     pub fn hydrate_store_art_sync(&mut self) {
+        let spots = self.store_visible_spotlights();
         if let Some(item) = match self.store.view {
             StoreView::Dossier => self.store.dossier_item.clone(),
-            _ => self
-                .store
-                .frontpage
-                .spotlights
-                .get(self.store.spotlight_idx)
-                .cloned(),
+            _ => spots.get(self.store.spotlight_idx).cloned(),
         } {
             let hero_bytes = fetch_store_image_cached(item.appid, "hero", &item.hero_url)
                 .or_else(|| fetch_store_image_cached(item.appid, "hdr", &item.header_url));
@@ -1061,7 +1136,7 @@ impl AppState {
             }
         }
         if self.store.view == StoreView::Landing {
-            let slice: Vec<StoreItem> = self.store.current_deals_slice().to_vec();
+            let slice: Vec<StoreItem> = self.store_visible_deals_page();
             for (slot, item) in slice.iter().take(4).enumerate() {
                 self.store.plate_appids[slot] = item.appid;
                 let pbytes = fetch_store_image_cached(item.appid, "cap23", &item.capsule_2x3_url)
@@ -1090,19 +1165,20 @@ impl AppState {
     }
 
     pub fn store_cycle_spotlight(&mut self, delta: isize) {
-        let len = self.store.frontpage.spotlights.len();
+        let spots = self.store_visible_spotlights();
+        let len = spots.len();
         if len == 0 {
             return;
         }
         let next = ((self.store.spotlight_idx as isize + delta).rem_euclid(len as isize)) as usize;
         self.store.spotlight_idx = next;
-        if let Some(item) = self.store.frontpage.spotlights.get(next).cloned() {
+        if let Some(item) = spots.get(next).cloned() {
             self.request_store_hero_async(&item);
         }
     }
 
     pub fn store_cycle_deals_page(&mut self, delta: isize) {
-        let total = self.store.frontpage.weekly_deals.len();
+        let total = self.store_visible_deals().len();
         if total <= 4 {
             return;
         }
@@ -1116,7 +1192,7 @@ impl AppState {
     pub fn store_hover_deal_slot(&mut self, slot: Option<usize>) {
         self.store.hovered_deal_slot = slot;
         if let Some(i) = slot {
-            if let Some(item) = self.store.current_deals_slice().get(i).cloned() {
+            if let Some(item) = self.store_visible_deals_page().get(i).cloned() {
                 self.store.pending_backdrop = Some((item, self.last_poll_t + 0.14));
             }
         }
@@ -1125,7 +1201,7 @@ impl AppState {
     pub fn store_hover_pulse_row(&mut self, row_idx: Option<usize>) {
         self.store.hovered_pulse_idx = row_idx;
         if let Some(i) = row_idx {
-            if let Some(item) = self.store.current_pulse_list().get(i).cloned() {
+            if let Some(item) = self.store_visible_pulse().get(i).cloned() {
                 self.store.pending_backdrop = Some((item, self.last_poll_t + 0.14));
             }
         }

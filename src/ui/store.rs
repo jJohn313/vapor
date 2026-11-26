@@ -154,8 +154,8 @@ fn store_top_frame(s: &AppState, gp: GamePalette) -> El {
             .child(el().w_full().h(1.0).fill(palette::HAIRLINE))
     };
 
-    // Right: Ambient network pulse + WISHLIST [ N ]
-    let mut right_bar = row().gap(12.0).center_y();
+    // Right: Ambient network pulse + HIDE OWNED + WISHLIST [ N ]
+    let mut right_bar = row().gap(9.0).center_y();
     if pulse_total > 0 {
         right_bar = right_bar.child(
             row()
@@ -169,6 +169,49 @@ fn store_top_frame(s: &AppState, gp: GamePalette) -> El {
                 ),
         );
     }
+    let hide_on = s.store.hide_owned;
+    right_bar = right_bar.child(
+        row()
+            .key("store-hide-owned-btn")
+            .px(9.0)
+            .py(5.0)
+            .gap(5.0)
+            .center_y()
+            .radius(6.0)
+            .fill(if hide_on {
+                gp.accent_soft
+            } else {
+                rgba(255, 255, 255, 10)
+            })
+            .border(
+                1.0,
+                if hide_on {
+                    gp.accent_border
+                } else {
+                    palette::HAIRLINE_SOFT
+                },
+            )
+            .hover(palette::HOVER_WHITE)
+            .on_press(|s: &mut AppState| s.store_toggle_hide_owned())
+            .child(svg(
+                if hide_on { &icons::CHECK } else { &icons::DOT },
+                10.0,
+                if hide_on {
+                    gp.primary
+                } else {
+                    palette::TEXT_MUTED
+                },
+            ))
+            .child(
+                text("HIDE OWNED")
+                    .font(typo::BADGE)
+                    .color(if hide_on {
+                        gp.primary
+                    } else {
+                        palette::TEXT_SECONDARY
+                    }),
+            ),
+    );
     right_bar = right_bar.child(
         row()
             .key("store-wishlist-btn")
@@ -323,17 +366,12 @@ fn sentinel_tick(sec: u8, label: &'static str, active: bool, gp: GamePalette) ->
 /// Stage 01: Asymmetric Spotlight Feature (~476px tall so Stage 02 peeks cleanly at bottom of 780px viewport)
 /// Right ~66% hero art with soft horizontal `.clip_fade(230.0)` + diagonal 108° scrim.
 fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
-    let Some(item) = s
-        .store
-        .frontpage
-        .spotlights
-        .get(s.store.spotlight_idx)
-        .cloned()
-    else {
+    let spots = s.store_visible_spotlights();
+    let Some(item) = spots.get(s.store.spotlight_idx).or_else(|| spots.first()).cloned() else {
         return el().w_full().h(120.0);
     };
 
-    let spot_count = s.store.frontpage.spotlights.len().max(1);
+    let spot_count = spots.len().max(1);
     let owned = s.is_owned_appid(item.appid);
     let in_wl = s.store_in_watchlist(item.appid);
 
@@ -642,8 +680,9 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
 /// Features subtle gallery vertical stagger + whisper ±0.65° micro-tilt that springs flat to 0° on hover,
 /// dimming unfocused plates to 0.42 opacity while keeping all text level and razor-sharp.
 fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
-    let slice = s.store.current_deals_slice();
-    let total_deals = s.store.frontpage.weekly_deals.len();
+    let all_deals = s.store_visible_deals();
+    let slice = s.store_visible_deals_page();
+    let total_deals = all_deals.len();
     let start_num = if total_deals == 0 {
         0
     } else {
@@ -878,7 +917,7 @@ fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
 /// Stage 03: Live Activity Pulse — Asymmetric Giant Concurrent Counter + Hairline Leaderboard.
 /// Text-only rows consume 0 extra GPU atlas slots; hovering swaps the ambient Aurora + hero backdrop.
 fn stage03_live_pulse(s: &AppState, gp: GamePalette) -> El {
-    let list = s.store.current_pulse_list();
+    let list = s.store_visible_pulse();
 
     let header = row()
         .w_full()
@@ -1120,6 +1159,12 @@ fn stage03_live_pulse(s: &AppState, gp: GamePalette) -> El {
 
 /// Dedicated Store Search Results stage (activated via `/` or Search submit).
 fn search_view(s: &AppState, gp: GamePalette) -> El {
+    let visible: Vec<&StoreItem> = s
+        .store
+        .search_results
+        .iter()
+        .filter(|i| !s.store.hide_owned || !s.is_owned_appid(i.appid))
+        .collect();
     let mut list = col().w_full();
     if s.store.searching {
         list = list.child(
@@ -1132,16 +1177,21 @@ fn search_view(s: &AppState, gp: GamePalette) -> El {
                 .color(palette::TEXT_SECONDARY),
             ),
         );
-    } else if s.store.search_results.is_empty() {
+    } else if visible.is_empty() {
         list = list.child(
             el().w_full().py(40.0).center().child(
-                text(format!("No matches found for \"{}\".", s.store.last_search_query))
-                    .font(typo::BODY)
-                    .color(palette::TEXT_MUTED),
+                text(if s.store.hide_owned && !s.store.search_results.is_empty() {
+                    "All matching titles are already in your library (toggle HIDE OWNED off to show)."
+                        .to_string()
+                } else {
+                    format!("No matches found for \"{}\".", s.store.last_search_query)
+                })
+                .font(typo::BODY)
+                .color(palette::TEXT_MUTED),
             ),
         );
     } else {
-        for (i, item) in s.store.search_results.iter().enumerate() {
+        for (i, item) in visible.iter().enumerate() {
             list = list.child(store_ledger_row(s, item, i, gp, false));
         }
     }
@@ -1193,7 +1243,13 @@ fn search_view(s: &AppState, gp: GamePalette) -> El {
 
 /// Dedicated Wishlist & Watchlist stage (merges public Steam Wishlist + local Watchlist).
 fn wishlist_view(s: &AppState, gp: GamePalette) -> El {
-    let mut items = s.store.wishlist_items.clone();
+    let mut items: Vec<StoreItem> = s
+        .store
+        .wishlist_items
+        .iter()
+        .filter(|i| !s.store.hide_owned || !s.is_owned_appid(i.appid))
+        .cloned()
+        .collect();
     match s.store.wishlist_sort {
         WishlistSort::Discount => {
             items.sort_by(|a, b| {

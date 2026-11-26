@@ -394,6 +394,13 @@ fn main() {
             s.hydrate_store_frontpage_sync(fp);
             s.hydrate_store_art_sync();
         }),
+        ("store-hide-owned", |s| {
+            s.app_mode = AppMode::Store;
+            let fp = store::fetch_store_frontpage();
+            s.hydrate_store_frontpage_sync(fp);
+            s.store_toggle_hide_owned();
+            s.hydrate_store_art_sync();
+        }),
         ("store-deals", |s| {
             s.app_mode = AppMode::Store;
             let fp = store::fetch_store_frontpage();
