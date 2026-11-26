@@ -1643,8 +1643,8 @@ impl AppState {
         self.store.active_section = sec;
         let y = match sec {
             0 => 0.0,
-            1 => 495.0,
-            _ => 980.0,
+            1 => 652.0,
+            _ => 1287.0,
         };
         self.store.pending_scroll_y = Some(y);
     }

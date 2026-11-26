@@ -303,9 +303,11 @@ fn landing_view(s: &AppState, gp: GamePalette) -> El {
         .h_full()
         .scroll(ScrollSpec { stick_bottom: false })
         .child(stage01_spotlight(s, gp))
+        .child(el().w_full().h(92.0))
         .child(stage02_weekly_deals(s, gp))
+        .child(el().w_full().h(96.0))
         .child(stage03_live_pulse(s, gp))
-        .child(el().w_full().h(36.0))
+        .child(el().w_full().h(84.0))
 }
 
 /// Stage 01: Centered Uncropped Spotlight Showcase with edge-centered carousel arrows.
@@ -510,7 +512,7 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
     let left_identity = col()
         .key(format!("spot-copy-{}", item.appid))
         .w(580.0)
-        .gap(12.0)
+        .gap(14.0)
         .child(
             row()
                 .gap(8.0)
@@ -570,7 +572,7 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
 
     let left_arrow = el()
         .key("spot-prev")
-        .pin(Some(18.0), Some(232.0), None, None)
+        .pin(Some(18.0), Some(260.0), None, None)
         .size(40.0, 40.0)
         .radius(999.0)
         .fill(rgba(9, 11, 15, 156))
@@ -582,7 +584,7 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
 
     let right_arrow = el()
         .key("spot-next")
-        .pin(None, Some(232.0), Some(18.0), None)
+        .pin(None, Some(260.0), Some(18.0), None)
         .size(40.0, 40.0)
         .radius(999.0)
         .fill(rgba(9, 11, 15, 156))
@@ -594,7 +596,7 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
 
     el().key("store-stage-01")
         .w_full()
-        .h(504.0)
+        .h(560.0)
         .child(hero_center)
         .child(diagonal_scrim)
         .child(
@@ -603,8 +605,8 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
                 .h_full()
                 .pl(78.0)
                 .pr(78.0)
-                .pt(36.0)
-                .pb(14.0)
+                .pt(46.0)
+                .pb(20.0)
                 .justify_between()
                 .child(left_identity)
                 .child(scroll_cue),
@@ -679,7 +681,7 @@ fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
         );
 
     let any_hovered = s.store.hovered_deal_slot.is_some();
-    let mut plates_row = row().w_full().justify_center().gap(26.0);
+    let mut plates_row = row().w_full().justify_center().gap(28.0);
 
     for (slot, item) in slice.iter().enumerate() {
         let is_hovered = s.store.hovered_deal_slot == Some(slot);
@@ -698,8 +700,8 @@ fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
 
         let mut art_plate = el()
             .key(format!("deal-plate-art-{slot}"))
-            .w(216.0)
-            .h(324.0)
+            .w(224.0)
+            .h(336.0)
             .radius(6.0)
             .clip_rounded(6.0)
             .rotate(tilt_rad)
@@ -817,7 +819,7 @@ fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
 
         let plate_col = col()
             .key(format!("deal-plate-col-{slot}"))
-            .w(216.0)
+            .w(224.0)
             .offset(0.0, y_stagger)
             .opacity(plate_opacity)
             .opacity_motion(Spring::new(0.24, 0.0))
@@ -843,10 +845,11 @@ fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
             col()
                 .w_full()
                 .px(42.0)
-                .py(28.0)
-                .gap(22.0)
+                .py(38.0)
+                .gap(26.0)
                 .child(header)
-                .child(plates_row),
+                .child(plates_row)
+                .child(el().w_full().h(10.0)),
         )
 }
 
@@ -974,7 +977,7 @@ fn stage03_live_pulse(s: &AppState, gp: GamePalette) -> El {
 
         let mut pulse_inner = row()
             .w_full()
-            .h(if show_pulse_thumbs { 58.0 } else { 45.0 })
+            .h(if show_pulse_thumbs { 60.0 } else { 48.0 })
             .px(12.0)
             .gap(14.0)
             .center_y()
@@ -1086,8 +1089,8 @@ fn stage03_live_pulse(s: &AppState, gp: GamePalette) -> El {
             col()
                 .w_full()
                 .px(42.0)
-                .py(30.0)
-                .gap(20.0)
+                .py(38.0)
+                .gap(22.0)
                 .child(header)
                 .child(
                     row()
