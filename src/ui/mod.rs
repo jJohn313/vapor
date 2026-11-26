@@ -4,7 +4,9 @@ pub mod top_bar;
 
 use crate::art::get_aurora_surface;
 use crate::icons::{self, svg};
-use crate::launch_opts::compose_launch_string;
+use crate::launch_opts::{
+    GuideGoal, SuggestionCategory, WizardStep, analyze_draft_diagnostics, compose_launch_string,
+};
 use crate::model::{AppState, ViewTier, WizardPhase};
 use crate::theme::{GamePalette, palette, rgba, typo};
 use rune::{Cx, El, ScrollSpec, SurfaceFit, col, el, row, spacer, text, text_input};
@@ -695,6 +697,21 @@ fn install_location_modal(s: &AppState, gp: GamePalette) -> El {
 ///          with plain-English explanations and live editable values.
 /// Phase 2: Offers optional system utilities discovered from live hardware/installed wrappers
 ///          (`gamescope`, `gamemoderun`, `mangohud`, HDR WSI, NVIDIA NVAPI, Wayland) + live preview.
+fn category_badge_el(cat: SuggestionCategory, gp: GamePalette) -> El {
+    let (bg, fg) = match cat {
+        SuggestionCategory::Fix => (palette::UPDATE_AMBER_BG, palette::UPDATE_AMBER),
+        SuggestionCategory::Recommended => (gp.accent_soft, gp.primary),
+        SuggestionCategory::Tweak => (rgba(255, 255, 255, 14), palette::TEXT_SECONDARY),
+        SuggestionCategory::Troubleshoot => (palette::DANGER_RED_BG, palette::DANGER_RED),
+    };
+    row()
+        .px(7.0)
+        .py(2.5)
+        .radius(5.0)
+        .fill(bg)
+        .child(text(cat.badge()).font(typo::BADGE).color(fg))
+}
+
 fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
     let Some(wiz) = &s.launch_wizard else {
         return el();
@@ -709,6 +726,51 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
         }
     };
 
+    let diagnostics =
+        analyze_draft_diagnostics(&wiz.draft_toggles, &s.sys_launch_profile, wiz.is_native_linux);
+
+    // Interactive Guide Focus selector: pivots ordering, choice recommendations & explanations
+    // without auto-dumping opaque command packs or hiding orthogonal options like HDR.
+    let mut goal_bar = row().w_full().gap(6.0).center_y();
+    for &g in GuideGoal::ALL {
+        let active = wiz.goal == g;
+        goal_bar = goal_bar.child(
+            row()
+                .key(format!("wiz-goal-{:?}", g))
+                .px(10.0)
+                .py(5.0)
+                .radius(999.0)
+                .fill(if active {
+                    gp.primary
+                } else {
+                    rgba(255, 255, 255, 12)
+                })
+                .border(
+                    1.0,
+                    if active {
+                        gp.primary
+                    } else {
+                        palette::HAIRLINE_SOFT
+                    },
+                )
+                .hover(if active {
+                    gp.primary.alpha(0.9)
+                } else {
+                    palette::HOVER_WHITE
+                })
+                .on_press(move |s: &mut AppState| s.wizard_set_goal(g))
+                .child(
+                    text(g.label())
+                        .font(typo::BADGE)
+                        .color(if active {
+                            gp.accent_ink
+                        } else {
+                            palette::TEXT_SECONDARY
+                        }),
+                ),
+        );
+    }
+
     let body = match wiz.phase {
         WizardPhase::Loading => col()
             .w_full()
@@ -716,105 +778,36 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
             .gap(10.0)
             .center()
             .child(
-                text("Scanning live community quirks, local mod DLLs & engine metadata…")
+                text("Scanning live community quirks, local mod DLLs, API support & engine metadata…")
                     .font(typo::ROW_TITLE_ACTIVE)
                     .color(palette::TEXT),
             )
             .child(
-                text("Local Install Scan · umu-protonfixes · PCGamingWiki · ProtonDB")
+                text("Local Install Scan · umu-protonfixes · PCGamingWiki API/Video · ProtonDB")
                     .font(typo::MONO_SM)
                     .color(palette::TEXT_MUTED),
             ),
         WizardPhase::Quirks => {
-            if let Some(q) = wiz.quirks.get(wiz.step_idx) {
-                let already_on = wiz
-                    .draft_toggles
-                    .iter()
-                    .any(|t| t.id == q.id && t.enabled);
-                col()
-                    .w_full()
-                    .gap(12.0)
-                    .child(
-                        row()
+            if let Some(step) = wiz.steps.get(wiz.step_idx) {
+                let total_steps = wiz.steps.len();
+                match step {
+                    WizardStep::Single(q) => {
+                        let already_on = wiz
+                            .draft_toggles
+                            .iter()
+                            .any(|t| t.id == q.id && t.enabled);
+                        let goal_aligned = q.goal_affinities.contains(&wiz.goal);
+
+                        let mut card = col()
                             .w_full()
-                            .center_y()
-                            .justify_between()
-                            .child(
-                                row()
-                                    .gap(8.0)
-                                    .center_y()
-                                    .child(
-                                        row()
-                                            .px(8.0)
-                                            .py(3.0)
-                                            .radius(5.0)
-                                            .fill(gp.accent_soft)
-                                            .border(1.0, gp.accent_border)
-                                            .child(
-                                                text(format!(
-                                                    "STEP {} OF {}",
-                                                    wiz.step_idx + 1,
-                                                    wiz.quirks.len()
-                                                ))
-                                                .font(typo::BADGE)
-                                                .color(gp.primary),
-                                            ),
-                                    )
-                                    .child(
-                                        row()
-                                            .px(7.0)
-                                            .py(3.0)
-                                            .radius(5.0)
-                                            .fill(rgba(255, 255, 255, 16))
-                                            .child(
-                                                text(q.kind.badge())
-                                                    .font(typo::BADGE)
-                                                    .color(palette::TEXT_SECONDARY),
-                                            ),
-                                    )
-                                    .child(
-                                        row()
-                                            .px(7.0)
-                                            .py(3.0)
-                                            .radius(5.0)
-                                            .fill(palette::PLAYABLE_GREEN_BG)
-                                            .child(
-                                                text(q.source.clone())
-                                                    .font(typo::BADGE)
-                                                    .color(palette::PLAYABLE_GREEN),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                row()
-                                    .key("btn-wiz-skip-to-utils")
-                                    .px(9.0)
-                                    .py(4.0)
-                                    .radius(6.0)
-                                    .hover(palette::HOVER_WHITE)
-                                    .on_press(|s: &mut AppState| {
-                                        if let Some(w) = &mut s.launch_wizard {
-                                            w.phase = WizardPhase::Utilities;
-                                        }
-                                    })
-                                    .child(
-                                        text("Jump to Utilities →")
-                                            .font(typo::MONO_SM)
-                                            .color(palette::TEXT_SECONDARY),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        col()
-                            .w_full()
-                            .padding(16.0)
-                            .gap(10.0)
+                            .padding(15.0)
+                            .gap(9.0)
                             .radius(10.0)
                             .fill(rgba(0, 0, 0, 62))
                             .border(1.0, palette::HAIRLINE_SOFT)
                             .child(
                                 text(q.label.clone())
-                                    .font(typo::STAT_BIG)
+                                    .font(typo::STAT_MED)
                                     .color(palette::TEXT),
                             )
                             .child(
@@ -822,119 +815,518 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                                     .font(typo::BODY)
                                     .color(palette::TEXT_SECONDARY)
                                     .wrap(),
-                            )
-                            .child(
-                                col()
+                            );
+
+                        if !q.when_to_use.is_empty() {
+                            card = card.child(
+                                row()
                                     .w_full()
-                                    .gap(5.0)
+                                    .px(10.0)
+                                    .py(6.0)
+                                    .gap(6.0)
+                                    .radius(6.0)
+                                    .fill(gp.accent_soft)
                                     .child(
-                                        text(if q.customizable {
-                                            "CUSTOMIZE VALUE (pre-filled from your rig telemetry — edit freely)"
-                                        } else {
-                                            "COMMAND TOKEN (editable)"
-                                        })
-                                        .font(typo::BADGE)
-                                        .color(gp.primary),
-                                    )
-                                    .child(
-                                        row()
+                                        text(format!("Why: {}", q.when_to_use))
                                             .w_full()
-                                            .h(36.0)
-                                            .px(12.0)
-                                            .center_y()
-                                            .radius(7.0)
-                                            .fill(rgba(0, 0, 0, 96))
-                                            .border(1.0, gp.accent_border)
-                                            .child(
-                                                text_input(&wiz.step_input, typo::MONO)
-                                                    .key("wiz-step-input")
-                                                    .single_line()
-                                                    .w_full()
-                                                    .color(palette::TEXT)
-                                                    .on_edit(|s: &mut AppState| {
-                                                        &mut s
-                                                            .launch_wizard
-                                                            .as_mut()
-                                                            .unwrap()
-                                                            .step_input
-                                                    })
-                                                    .on_submit(|s: &mut AppState, _| {
-                                                        s.wizard_enable_current_and_next()
-                                                    }),
-                                            ),
+                                            .font(typo::MONO_SM)
+                                            .color(palette::TEXT)
+                                            .wrap(),
                                     ),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_between()
+                            );
+                        }
+                        if let Some(ref trade) = q.tradeoff {
+                            card = card.child(
+                                row()
+                                    .w_full()
+                                    .px(10.0)
+                                    .py(5.0)
+                                    .radius(6.0)
+                                    .fill(palette::UPDATE_AMBER_BG)
+                                    .child(
+                                        text(format!("Trade-off: {trade}"))
+                                            .w_full()
+                                            .font(typo::MONO_SM)
+                                            .color(palette::UPDATE_AMBER)
+                                            .wrap(),
+                                    ),
+                            );
+                        }
+
+                        card = card.child(
+                            col()
+                                .w_full()
+                                .gap(4.0)
+                                .child(
+                                    text(if q.customizable {
+                                        "CUSTOMIZE VALUE (pre-filled from your rig telemetry — edit freely)"
+                                    } else {
+                                        "COMMAND TOKEN (editable)"
+                                    })
+                                    .font(typo::BADGE)
+                                    .color(gp.primary),
+                                )
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .h(34.0)
+                                        .px(11.0)
+                                        .center_y()
+                                        .radius(7.0)
+                                        .fill(rgba(0, 0, 0, 96))
+                                        .border(1.0, gp.accent_border)
+                                        .child(
+                                            text_input(&wiz.step_input, typo::MONO)
+                                                .key("wiz-step-input")
+                                                .single_line()
+                                                .w_full()
+                                                .color(palette::TEXT)
+                                                .on_edit(|s: &mut AppState| {
+                                                    &mut s
+                                                        .launch_wizard
+                                                        .as_mut()
+                                                        .unwrap()
+                                                        .step_input
+                                                })
+                                                .on_submit(|s: &mut AppState, _| {
+                                                    s.wizard_enable_current_and_next()
+                                                }),
+                                        ),
+                                ),
+                        );
+
+                        let mut badges = row()
+                            .gap(6.0)
                             .center_y()
                             .child(
                                 row()
-                                    .key("btn-wiz-back")
-                                    .h(34.0)
-                                    .px(12.0)
-                                    .center_y()
-                                    .radius(7.0)
-                                    .hover(palette::HOVER_WHITE)
-                                    .on_press(|s: &mut AppState| s.wizard_prev_step())
+                                    .px(8.0)
+                                    .py(2.5)
+                                    .radius(5.0)
+                                    .fill(gp.accent_soft)
+                                    .border(1.0, gp.accent_border)
                                     .child(
-                                        text("← Back")
-                                            .font(typo::BUTTON)
-                                            .color(if wiz.step_idx > 0 {
-                                                palette::TEXT_SECONDARY
-                                            } else {
-                                                palette::TEXT_MUTED
-                                            }),
+                                        text(format!("STEP {} OF {}", wiz.step_idx + 1, total_steps))
+                                            .font(typo::BADGE)
+                                            .color(gp.primary),
+                                    ),
+                            )
+                            .child(category_badge_el(q.category, gp))
+                            .child(
+                                row()
+                                    .px(7.0)
+                                    .py(2.5)
+                                    .radius(5.0)
+                                    .fill(rgba(255, 255, 255, 14))
+                                    .child(
+                                        text(q.kind.badge())
+                                            .font(typo::BADGE)
+                                            .color(palette::TEXT_SECONDARY),
                                     ),
                             )
                             .child(
                                 row()
-                                    .gap(8.0)
+                                    .px(7.0)
+                                    .py(2.5)
+                                    .radius(5.0)
+                                    .fill(palette::PLAYABLE_GREEN_BG)
+                                    .child(
+                                        text(q.source.clone())
+                                            .font(typo::BADGE)
+                                            .color(palette::PLAYABLE_GREEN),
+                                    ),
+                            );
+                        if goal_aligned && wiz.goal != GuideGoal::Balanced {
+                            badges = badges.child(
+                                row()
+                                    .px(7.0)
+                                    .py(2.5)
+                                    .radius(5.0)
+                                    .fill(gp.primary.alpha(0.24))
+                                    .child(
+                                        text(format!("FITS {}", wiz.goal.label().to_uppercase()))
+                                            .font(typo::BADGE)
+                                            .color(gp.primary),
+                                    ),
+                            );
+                        }
+
+                        col()
+                            .w_full()
+                            .gap(10.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .center_y()
+                                    .justify_between()
+                                    .child(badges)
                                     .child(
                                         row()
-                                            .key("btn-wiz-skip")
-                                            .h(34.0)
-                                            .px(14.0)
-                                            .center_y()
-                                            .radius(7.0)
-                                            .fill(rgba(255, 255, 255, 14))
-                                            .border(1.0, palette::HAIRLINE_SOFT)
+                                            .key("btn-wiz-skip-to-utils")
+                                            .px(9.0)
+                                            .py(4.0)
+                                            .radius(6.0)
                                             .hover(palette::HOVER_WHITE)
-                                            .on_press(|s: &mut AppState| s.wizard_skip_current())
+                                            .on_press(|s: &mut AppState| {
+                                                if let Some(w) = &mut s.launch_wizard {
+                                                    w.phase = WizardPhase::Utilities;
+                                                }
+                                            })
                                             .child(
-                                                text("Skip")
-                                                    .font(typo::BUTTON)
+                                                text("Jump to Utilities →")
+                                                    .font(typo::MONO_SM)
                                                     .color(palette::TEXT_SECONDARY),
+                                            ),
+                                    ),
+                            )
+                            .child(card)
+                            .child(wizard_step_nav_row(wiz.step_idx, already_on, false, gp))
+                    }
+                    WizardStep::Choice {
+                        group,
+                        title,
+                        subtitle,
+                        options,
+                        recommended_idx,
+                        goal_reason,
+                    } => {
+                        let is_default_sel = wiz.choice_selected.is_none();
+                        let mut choice_list = col().w_full().gap(7.0);
+
+                        // First radio choice: Keep Default (no override)
+                        choice_list = choice_list.child(
+                            col()
+                                .key("wiz-choice-default")
+                                .w_full()
+                                .px(12.0)
+                                .py(8.0)
+                                .gap(3.0)
+                                .radius(8.0)
+                                .fill(if is_default_sel {
+                                    gp.accent_soft
+                                } else {
+                                    rgba(0, 0, 0, 48)
+                                })
+                                .border(
+                                    1.0,
+                                    if is_default_sel {
+                                        gp.primary
+                                    } else {
+                                        palette::HAIRLINE_SOFT
+                                    },
+                                )
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(|s: &mut AppState| s.wizard_select_choice(None))
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .center_y()
+                                        .justify_between()
+                                        .child(
+                                            row()
+                                                .gap(8.0)
+                                                .center_y()
+                                                .child(svg(
+                                                    if is_default_sel {
+                                                        &icons::CHECK
+                                                    } else {
+                                                        &icons::DOT
+                                                    },
+                                                    11.0,
+                                                    if is_default_sel {
+                                                        gp.primary
+                                                    } else {
+                                                        palette::TEXT_MUTED
+                                                    },
+                                                ))
+                                                .child(
+                                                    text("Keep Default (No override)")
+                                                        .font(typo::ROW_TITLE_ACTIVE)
+                                                        .color(palette::TEXT),
+                                                ),
+                                        )
+                                        .child(if recommended_idx.is_none() {
+                                            row()
+                                                .px(7.0)
+                                                .py(2.0)
+                                                .radius(4.0)
+                                                .fill(palette::PLAYABLE_GREEN_BG)
+                                                .child(
+                                                    text("SAFE DEFAULT")
+                                                        .font(typo::BADGE)
+                                                        .color(palette::PLAYABLE_GREEN),
+                                                )
+                                        } else {
+                                            el()
+                                        }),
+                                )
+                                .child(
+                                    text("Let the game choose its default behavior without forcing conflicting flags.")
+                                        .font(typo::MONO_SM)
+                                        .color(palette::TEXT_MUTED)
+                                        .wrap(),
+                                ),
+                        );
+
+                        for (oi, opt) in options.iter().enumerate() {
+                            let selected = wiz.choice_selected == Some(oi);
+                            let is_rec = *recommended_idx == Some(oi);
+                            let mut opt_card = col()
+                                .key(format!("wiz-choice-{oi}"))
+                                .w_full()
+                                .px(12.0)
+                                .py(8.0)
+                                .gap(4.0)
+                                .radius(8.0)
+                                .fill(if selected {
+                                    gp.accent_soft
+                                } else {
+                                    rgba(0, 0, 0, 54)
+                                })
+                                .border(
+                                    1.0,
+                                    if selected {
+                                        gp.primary
+                                    } else if is_rec {
+                                        gp.accent_border
+                                    } else {
+                                        palette::HAIRLINE_SOFT
+                                    },
+                                )
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(move |s: &mut AppState| s.wizard_select_choice(Some(oi)))
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .center_y()
+                                        .justify_between()
+                                        .gap(6.0)
+                                        .child(
+                                            row()
+                                                .gap(8.0)
+                                                .center_y()
+                                                .child(svg(
+                                                    if selected { &icons::CHECK } else { &icons::DOT },
+                                                    11.0,
+                                                    if selected {
+                                                        gp.primary
+                                                    } else {
+                                                        palette::TEXT_MUTED
+                                                    },
+                                                ))
+                                                .child(
+                                                    text(opt.label.clone())
+                                                        .font(typo::ROW_TITLE_ACTIVE)
+                                                        .color(palette::TEXT),
+                                                ),
+                                        )
+                                        .child({
+                                            let mut r = row().gap(5.0).center_y();
+                                            if is_rec {
+                                                r = r.child(
+                                                    row()
+                                                        .px(7.0)
+                                                        .py(2.0)
+                                                        .radius(4.0)
+                                                        .fill(gp.primary.alpha(0.26))
+                                                        .child(
+                                                            text(format!(
+                                                                "RECOMMENDED · {}",
+                                                                wiz.goal.label().to_uppercase()
+                                                            ))
+                                                            .font(typo::BADGE)
+                                                            .color(gp.primary),
+                                                        ),
+                                                );
+                                            }
+                                            r.child(
+                                                row()
+                                                    .px(6.0)
+                                                    .py(2.0)
+                                                    .radius(4.0)
+                                                    .fill(rgba(255, 255, 255, 12))
+                                                    .child(
+                                                        text(opt.source.clone())
+                                                            .font(typo::BADGE)
+                                                            .color(palette::TEXT_MUTED),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    text(opt.description.clone())
+                                        .font(typo::MONO_SM)
+                                        .color(palette::TEXT_SECONDARY)
+                                        .wrap(),
+                                );
+
+                            if !opt.when_to_use.is_empty() {
+                                opt_card = opt_card.child(
+                                    text(format!("Why: {}", opt.when_to_use))
+                                        .font(typo::MONO_SM)
+                                        .color(palette::TEXT)
+                                        .wrap(),
+                                );
+                            }
+                            if let Some(ref trade) = opt.tradeoff {
+                                opt_card = opt_card.child(
+                                    text(format!("Trade-off: {trade}"))
+                                        .font(typo::MONO_SM)
+                                        .color(palette::UPDATE_AMBER)
+                                        .wrap(),
+                                );
+                            }
+                            choice_list = choice_list.child(opt_card);
+                        }
+
+                        let mut card = col()
+                            .w_full()
+                            .padding(14.0)
+                            .gap(8.0)
+                            .radius(10.0)
+                            .fill(rgba(0, 0, 0, 56))
+                            .border(1.0, palette::HAIRLINE_SOFT)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .center_y()
+                                    .justify_between()
+                                    .child(
+                                        text(title.clone())
+                                            .font(typo::STAT_MED)
+                                            .color(palette::TEXT),
+                                    )
+                                    .child(
+                                        text("Pick 1 (mutually exclusive)")
+                                            .font(typo::BADGE)
+                                            .color(palette::TEXT_MUTED),
+                                    ),
+                            )
+                            .child(
+                                text(subtitle.clone())
+                                    .font(typo::MONO_SM)
+                                    .color(palette::TEXT_SECONDARY)
+                                    .wrap(),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .px(10.0)
+                                    .py(5.0)
+                                    .radius(6.0)
+                                    .fill(gp.accent_soft)
+                                    .child(
+                                        text(goal_reason.clone())
+                                            .w_full()
+                                            .font(typo::MONO_SM)
+                                            .color(gp.primary)
+                                            .wrap(),
+                                    ),
+                            )
+                            .child(
+                                choice_list
+                                    .max_h(188.0)
+                                    .scroll(ScrollSpec { stick_bottom: false }),
+                            );
+
+                        // If the selected option is customizable, show editable token bar
+                        if let Some(sel_i) = wiz.choice_selected {
+                            if options.get(sel_i).is_some_and(|o| o.customizable) {
+                                card = card.child(
+                                    row()
+                                        .w_full()
+                                        .h(32.0)
+                                        .px(10.0)
+                                        .center_y()
+                                        .radius(6.0)
+                                        .fill(rgba(0, 0, 0, 96))
+                                        .border(1.0, gp.accent_border)
+                                        .child(
+                                            text_input(&wiz.step_input, typo::MONO_SM)
+                                                .key("wiz-choice-input")
+                                                .single_line()
+                                                .w_full()
+                                                .color(palette::TEXT)
+                                                .on_edit(|s: &mut AppState| {
+                                                    &mut s
+                                                        .launch_wizard
+                                                        .as_mut()
+                                                        .unwrap()
+                                                        .step_input
+                                                })
+                                                .on_submit(|s: &mut AppState, _| {
+                                                    s.wizard_enable_current_and_next()
+                                                }),
+                                        ),
+                                );
+                            }
+                        }
+
+                        col()
+                            .w_full()
+                            .gap(10.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .center_y()
+                                    .justify_between()
+                                    .child(
+                                        row()
+                                            .gap(6.0)
+                                            .center_y()
+                                            .child(
+                                                row()
+                                                    .px(8.0)
+                                                    .py(2.5)
+                                                    .radius(5.0)
+                                                    .fill(gp.accent_soft)
+                                                    .border(1.0, gp.accent_border)
+                                                    .child(
+                                                        text(format!(
+                                                            "STEP {} OF {}",
+                                                            wiz.step_idx + 1,
+                                                            total_steps
+                                                        ))
+                                                        .font(typo::BADGE)
+                                                        .color(gp.primary),
+                                                    ),
+                                            )
+                                            .child(
+                                                row()
+                                                    .px(7.0)
+                                                    .py(2.5)
+                                                    .radius(5.0)
+                                                    .fill(palette::PLAYABLE_GREEN_BG)
+                                                    .child(
+                                                        text(group.badge())
+                                                            .font(typo::BADGE)
+                                                            .color(palette::PLAYABLE_GREEN),
+                                                    ),
                                             ),
                                     )
                                     .child(
                                         row()
-                                            .key("btn-wiz-enable")
-                                            .h(34.0)
-                                            .px(16.0)
-                                            .gap(6.0)
-                                            .center_y()
-                                            .radius(7.0)
-                                            .fill(gp.primary)
-                                            .hover(gp.primary.alpha(0.86))
+                                            .key("btn-wiz-skip-to-utils")
+                                            .px(9.0)
+                                            .py(4.0)
+                                            .radius(6.0)
+                                            .hover(palette::HOVER_WHITE)
                                             .on_press(|s: &mut AppState| {
-                                                s.wizard_enable_current_and_next()
+                                                if let Some(w) = &mut s.launch_wizard {
+                                                    w.phase = WizardPhase::Utilities;
+                                                }
                                             })
-                                            .child(svg(&icons::CHECK, 12.0, gp.accent_ink))
                                             .child(
-                                                text(if already_on {
-                                                    "Keep & Next →"
-                                                } else {
-                                                    "Enable & Next →"
-                                                })
-                                                .font(typo::BUTTON)
-                                                .color(gp.accent_ink),
+                                                text("Jump to Utilities →")
+                                                    .font(typo::MONO_SM)
+                                                    .color(palette::TEXT_SECONDARY),
                                             ),
                                     ),
-                            ),
-                    )
+                            )
+                            .child(card)
+                            .child(wizard_step_nav_row(wiz.step_idx, true, true, gp))
+                    }
+                }
             } else {
                 col()
             }
@@ -946,12 +1338,15 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                     .draft_toggles
                     .iter()
                     .any(|t| t.id == u.id && t.enabled);
+                let fits_goal = u.goal_affinities.contains(&wiz.goal)
+                    && wiz.goal != GuideGoal::Balanced;
+
                 let mut item = col()
                     .key(format!("wiz-util-{ui}"))
                     .w_full()
                     .px(13.0)
-                    .py(10.0)
-                    .gap(6.0)
+                    .py(9.0)
+                    .gap(5.0)
                     .radius(9.0)
                     .fill(if active {
                         gp.accent_soft
@@ -962,6 +1357,8 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                         1.0,
                         if active {
                             gp.primary
+                        } else if fits_goal {
+                            gp.accent_border
                         } else {
                             palette::HAIRLINE_SOFT
                         },
@@ -992,10 +1389,23 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                                             .color(palette::TEXT),
                                     ),
                             )
-                            .child(
-                                row()
-                                    .gap(6.0)
-                                    .center_y()
+                            .child({
+                                let mut badges = row().gap(5.0).center_y();
+                                if fits_goal {
+                                    badges = badges.child(
+                                        row()
+                                            .px(6.0)
+                                            .py(2.0)
+                                            .radius(4.0)
+                                            .fill(gp.primary.alpha(0.24))
+                                            .child(
+                                                text(wiz.goal.label().to_uppercase())
+                                                    .font(typo::BADGE)
+                                                    .color(gp.primary),
+                                            ),
+                                    );
+                                }
+                                badges
                                     .child(
                                         row()
                                             .px(6.0)
@@ -1027,8 +1437,8 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                                                         palette::TEXT_MUTED
                                                     }),
                                             ),
-                                    ),
-                            ),
+                                    )
+                            }),
                     )
                     .child(
                         text(u.description.clone())
@@ -1037,7 +1447,23 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                             .wrap(),
                     );
 
-                // Inline editable Gamescope command box so custom CS2 / stretched resolutions are effortless
+                if !u.when_to_use.is_empty() {
+                    item = item.child(
+                        text(format!("Why: {}", u.when_to_use))
+                            .font(typo::MONO_SM)
+                            .color(palette::TEXT)
+                            .wrap(),
+                    );
+                }
+                if let Some(ref trade) = u.tradeoff {
+                    item = item.child(
+                        text(format!("Trade-off: {trade}"))
+                            .font(typo::MONO_SM)
+                            .color(palette::UPDATE_AMBER)
+                            .wrap(),
+                    );
+                }
+
                 if u.id == "wrap:gamescope" && active {
                     item = item.child(
                         row()
@@ -1068,22 +1494,22 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
 
             col()
                 .w_full()
-                .gap(10.0)
+                .gap(9.0)
                 .child(
                     row()
                         .w_full()
                         .center_y()
                         .justify_between()
                         .child(
-                            text(if wiz.quirks.is_empty() {
+                            text(if wiz.steps.is_empty() {
                                 "NO SPECIAL ENGINE QUIRKS FOUND · OPTIONAL SYSTEM UTILITIES"
                             } else {
-                                "FINAL STEP · OPTIONAL SYSTEM UTILITIES"
+                                "FINAL STEP · OPTIONAL SYSTEM UTILITIES (ORDERED FOR YOUR GOAL)"
                             })
                             .font(typo::LABEL)
                             .color(gp.primary),
                         )
-                        .child(if !wiz.quirks.is_empty() {
+                        .child(if !wiz.steps.is_empty() {
                             row()
                                 .key("btn-wiz-back-quirks")
                                 .px(8.0)
@@ -1092,7 +1518,7 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                                 .hover(palette::HOVER_WHITE)
                                 .on_press(|s: &mut AppState| s.wizard_prev_step())
                                 .child(
-                                    text("← Review Quirks")
+                                    text("← Review Game Options")
                                         .font(typo::MONO_SM)
                                         .color(palette::TEXT_SECONDARY),
                                 )
@@ -1102,17 +1528,60 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                 )
                 .child(
                     ulist
-                        .max_h(320.0)
+                        .max_h(245.0)
                         .scroll(ScrollSpec { stick_bottom: false }),
                 )
         }
     };
 
+    let mut preview_block = col().w_full().gap(5.0);
+    if !diagnostics.is_empty() {
+        let mut dcol = col()
+            .w_full()
+            .px(11.0)
+            .py(6.0)
+            .gap(3.0)
+            .radius(7.0)
+            .fill(palette::UPDATE_AMBER_BG)
+            .border(1.0, palette::UPDATE_AMBER.alpha(0.45));
+        for note in diagnostics {
+            dcol = dcol.child(
+                text(note)
+                    .w_full()
+                    .font(typo::MONO_SM)
+                    .color(palette::UPDATE_AMBER)
+                    .wrap(),
+            );
+        }
+        preview_block = preview_block.child(dcol);
+    }
+    preview_block = preview_block
+        .child(
+            text("LIVE LAUNCH COMMAND PREVIEW")
+                .font(typo::BADGE)
+                .color(palette::TEXT_MUTED),
+        )
+        .child(
+            el().w_full()
+                .px(12.0)
+                .py(7.0)
+                .radius(7.0)
+                .fill(rgba(0, 0, 0, 72))
+                .clip_rounded(7.0)
+                .child(
+                    text(composed_preview)
+                        .w_full()
+                        .font(typo::MONO_SM)
+                        .color(gp.primary)
+                        .wrap(),
+                ),
+        );
+
     let modal = col()
         .key("launch-wizard-card")
-        .w(660.0)
-        .padding(22.0)
-        .gap(13.0)
+        .w(740.0)
+        .padding(16.0)
+        .gap(9.0)
         .radius(14.0)
         .fill(gp.glass_strong)
         .border_gradient(1.5, gp.primary.alpha(0.75), gp.secondary.alpha(0.45))
@@ -1150,17 +1619,29 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                 .justify_between()
                 .gap(8.0)
                 .child(
-                    text(format!("Detected rig: {}", s.sys_launch_profile.summary_line()))
+                    text(format!("Rig: {}", s.sys_launch_profile.summary_line()))
                         .font(typo::MONO_SM)
                         .color(palette::TEXT_MUTED)
                         .truncate(),
                 )
                 .child({
-                    let mut tags = row().gap(6.0).center_y();
+                    let mut tags = row().gap(5.0).center_y();
+                    tags = tags.child(
+                        row()
+                            .px(6.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(rgba(255, 255, 255, 14))
+                            .child(
+                                text(if wiz.is_native_linux { "Native" } else { "Proton" })
+                                    .font(typo::BADGE)
+                                    .color(palette::TEXT_SECONDARY),
+                            ),
+                    );
                     if let Some(ref tier) = wiz.protondb_tier {
                         tags = tags.child(
                             row()
-                                .px(7.0)
+                                .px(6.0)
                                 .py(2.0)
                                 .radius(4.0)
                                 .fill(palette::PLAYABLE_GREEN_BG)
@@ -1171,47 +1652,111 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                                 ),
                         );
                     }
+                    if let Some(badge) = wiz.deck_compat.as_ref().and_then(|d| d.badge()) {
+                        let (bg, fg) = match wiz.deck_compat.as_ref().map(|d| d.category).unwrap_or(0) {
+                            3 => (palette::PLAYABLE_GREEN_BG, palette::PLAYABLE_GREEN),
+                            2 => (palette::UPDATE_AMBER_BG, palette::UPDATE_AMBER),
+                            _ => (palette::DANGER_RED_BG, palette::DANGER_RED),
+                        };
+                        tags = tags.child(
+                            row()
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(bg)
+                                .child(text(badge).font(typo::BADGE).color(fg)),
+                        );
+                    }
+                    if let Some(ref rdx) = wiz.renodx_hdr {
+                        tags = tags.child(
+                            row()
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(palette::RARITY_EPIC_BG)
+                                .child(
+                                    text(rdx.clone())
+                                        .font(typo::BADGE)
+                                        .color(palette::RARITY_EPIC_VIOLET),
+                                ),
+                        );
+                    }
                     if let Some(ref eng) = wiz.detected_engine {
                         tags = tags.child(
                             row()
-                                .px(7.0)
+                                .px(6.0)
                                 .py(2.0)
                                 .radius(4.0)
                                 .fill(gp.accent_soft)
                                 .child(text(eng.clone()).font(typo::BADGE).color(gp.primary)),
                         );
                     }
+                    for mw in wiz.detected_middleware.iter().take(2) {
+                        tags = tags.child(
+                            row()
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(palette::RARITY_RARE_BG)
+                                .child(
+                                    text(mw.clone())
+                                        .font(typo::BADGE)
+                                        .color(palette::RARITY_RARE_CYAN),
+                                ),
+                        );
+                    }
                     tags
                 }),
+        )
+        .child(if !wiz.advisories.is_empty() && wiz.phase != WizardPhase::Loading {
+            let mut acol = col()
+                .w_full()
+                .px(10.0)
+                .py(5.0)
+                .gap(2.0)
+                .radius(6.0)
+                .fill(rgba(255, 255, 255, 10))
+                .border(1.0, palette::HAIRLINE_SOFT);
+            for adv in wiz.advisories.iter().take(2) {
+                acol = acol.child(
+                    text(format!("• {adv}"))
+                        .w_full()
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT_SECONDARY)
+                        .wrap(),
+                );
+            }
+            acol
+        } else {
+            el()
+        })
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            text("GUIDE FOCUS")
+                                .font(typo::BADGE)
+                                .color(palette::TEXT_MUTED),
+                        )
+                        .child(goal_bar),
+                )
+                .child(
+                    text(wiz.goal.short_hint())
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT_MUTED)
+                        .wrap(),
+                ),
         )
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
         .child(body)
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
-        .child(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(
-                    text("LIVE LAUNCH COMMAND PREVIEW")
-                        .font(typo::BADGE)
-                        .color(palette::TEXT_MUTED),
-                )
-                .child(
-                    el().w_full()
-                        .px(12.0)
-                        .py(8.0)
-                        .radius(7.0)
-                        .fill(rgba(0, 0, 0, 72))
-                        .clip_rounded(7.0)
-                        .child(
-                            text(composed_preview)
-                                .w_full()
-                                .font(typo::MONO_SM)
-                                .color(gp.primary)
-                                .wrap(),
-                        ),
-                ),
-        )
+        .child(preview_block)
         .child(
             row()
                 .w_full()
@@ -1221,7 +1766,7 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                 .child(
                     row()
                         .key("btn-wiz-cancel")
-                        .h(36.0)
+                        .h(35.0)
                         .px(14.0)
                         .center_y()
                         .radius(7.0)
@@ -1238,7 +1783,7 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                 .child(
                     row()
                         .key("btn-wiz-apply")
-                        .h(36.0)
+                        .h(35.0)
                         .px(18.0)
                         .gap(7.0)
                         .center_y()
@@ -1260,4 +1805,76 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
         .fill(rgba(5, 7, 11, 182))
         .center()
         .child(modal)
+}
+
+fn wizard_step_nav_row(step_idx: usize, already_on: bool, is_choice: bool, gp: GamePalette) -> El {
+    let mut right = row().gap(8.0);
+    if !is_choice {
+        right = right.child(
+            row()
+                .key("btn-wiz-skip")
+                .h(34.0)
+                .px(14.0)
+                .center_y()
+                .radius(7.0)
+                .fill(rgba(255, 255, 255, 14))
+                .border(1.0, palette::HAIRLINE_SOFT)
+                .hover(palette::HOVER_WHITE)
+                .on_press(|s: &mut AppState| s.wizard_skip_current())
+                .child(
+                    text("Skip")
+                        .font(typo::BUTTON)
+                        .color(palette::TEXT_SECONDARY),
+                ),
+        );
+    }
+    right = right.child(
+        row()
+            .key("btn-wiz-enable")
+            .h(34.0)
+            .px(16.0)
+            .gap(6.0)
+            .center_y()
+            .radius(7.0)
+            .fill(gp.primary)
+            .hover(gp.primary.alpha(0.86))
+            .on_press(|s: &mut AppState| s.wizard_enable_current_and_next())
+            .child(svg(&icons::CHECK, 12.0, gp.accent_ink))
+            .child(
+                text(if is_choice {
+                    "Continue →"
+                } else if already_on {
+                    "Keep & Next →"
+                } else {
+                    "Enable & Next →"
+                })
+                .font(typo::BUTTON)
+                .color(gp.accent_ink),
+            ),
+    );
+
+    row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .child(
+            row()
+                .key("btn-wiz-back")
+                .h(34.0)
+                .px(12.0)
+                .center_y()
+                .radius(7.0)
+                .hover(palette::HOVER_WHITE)
+                .on_press(|s: &mut AppState| s.wizard_prev_step())
+                .child(
+                    text("← Back")
+                        .font(typo::BUTTON)
+                        .color(if step_idx > 0 {
+                            palette::TEXT_SECONDARY
+                        } else {
+                            palette::TEXT_MUTED
+                        }),
+                ),
+        )
+        .child(right)
 }

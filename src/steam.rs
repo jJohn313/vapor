@@ -143,6 +143,7 @@ pub struct CachedStoreMeta {
     pub live_players: Option<u32>,
     pub hltb_hours: Option<f32>,
     pub has_workshop: Option<bool>,
+    pub deck_compat: Option<crate::launch_opts::DeckCompatReport>,
     pub global_rarities: Vec<(String, f32)>,
     pub api_achievements: Vec<RawAchievement>,
     pub workshop_items: Vec<WorkshopItemMeta>,
@@ -3105,6 +3106,9 @@ pub fn fetch_live_steam_telemetry(
 
     // 3. HowLongToBeat Main Story completion hours (cached on disk)
     meta.hltb_hours = fetch_hltb_hours(appid, title);
+
+    // 3b. Valve Steam Deck Compatibility Report (14d cached on disk — refines 0 MB Shim vs Full Steam default)
+    meta.deck_compat = crate::launch_opts::fetch_deck_compat_report(appid);
 
     // 4. Global Achievement Rarity Percentages (No API key required)
     if let Some(json) = curl_get(&format!(

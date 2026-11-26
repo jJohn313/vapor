@@ -6,9 +6,10 @@ use crate::art::{
     write_fast_hero_cache,
 };
 use crate::launch_opts::{
-    GameLaunchIntel, LaunchSuggestion, LaunchToggle, SystemLaunchProfile, TokenKind,
-    compose_launch_string, fetch_dynamic_launch_intel, merge_toggles_preserving_disabled,
-    parse_launch_tokens,
+    DeckCompatReport, ExclusiveGroup, GameLaunchIntel, GuideGoal, LaunchSuggestion, LaunchToggle,
+    SystemLaunchProfile, TokenKind, WizardStep, apply_exclusive_group_to_toggles,
+    build_wizard_steps, compose_launch_string, fetch_dynamic_launch_intel, infer_exclusive_group,
+    merge_toggles_preserving_disabled, parse_launch_tokens,
 };
 use crate::steam::{
     CachedStoreMeta, CloudStateRaw, CloudSyncReport, InstallDriveOption, LaunchContext,
@@ -298,11 +299,20 @@ pub struct LaunchWizardState {
     pub idx: usize,
     pub appid: u32,
     pub title: String,
+    pub is_native_linux: bool,
+    pub goal: GuideGoal,
     pub phase: WizardPhase,
     pub protondb_tier: Option<String>,
+    pub deck_compat: Option<DeckCompatReport>,
+    pub renodx_hdr: Option<String>,
     pub detected_engine: Option<String>,
-    pub quirks: Vec<LaunchSuggestion>,
+    pub detected_middleware: Vec<String>,
+    pub detected_mod_loaders: Vec<String>,
+    pub advisories: Vec<String>,
+    pub raw_suggestions: Vec<LaunchSuggestion>,
+    pub steps: Vec<WizardStep>,
     pub step_idx: usize,
+    pub choice_selected: Option<usize>,
     pub step_input: TextEdit,
     pub utilities: Vec<LaunchSuggestion>,
     pub gamescope_input: TextEdit,
@@ -1432,12 +1442,46 @@ impl AppState {
     }
 
     /// 1-click toggle for any parsed or wizard-configured launch chip in Tier 2.
+    /// Automatically disables mutually exclusive siblings (e.g. toggling `-dx12` on turns `-dx11` off).
     pub fn toggle_launch_chip(&mut self, chip_idx: usize) {
         let idx = self.selected_idx;
         let uid = self.active_account().map(|a| a.account_id32);
+        let mut auto_disabled_notice: Option<String> = None;
         if let Some(game) = self.games.get_mut(idx) {
             if let Some(chip) = game.launch_toggles.get_mut(chip_idx) {
                 chip.enabled = !chip.enabled;
+                let now_enabled = chip.enabled;
+                let active_id = chip.id.clone();
+                let group = chip
+                    .exclusive_group
+                    .or_else(|| infer_exclusive_group(chip.kind, &chip.id, &chip.raw_token));
+                if now_enabled {
+                    if let Some(g) = group {
+                        let before_on: Vec<String> = game
+                            .launch_toggles
+                            .iter()
+                            .filter(|t| t.enabled && t.id != active_id)
+                            .filter(|t| {
+                                t.exclusive_group
+                                    .or_else(|| infer_exclusive_group(t.kind, &t.id, &t.raw_token))
+                                    == Some(g)
+                            })
+                            .map(|t| t.label.clone())
+                            .collect();
+                        if !before_on.is_empty() {
+                            apply_exclusive_group_to_toggles(
+                                &mut game.launch_toggles,
+                                &active_id,
+                                g,
+                            );
+                            auto_disabled_notice = Some(format!(
+                                "Disabled conflicting {} option: {}",
+                                g.title(),
+                                before_on.join(", ")
+                            ));
+                        }
+                    }
+                }
                 let composed = compose_launch_string(&game.launch_toggles);
                 game.launch_options = composed.clone();
                 let appid = game.appid;
@@ -1449,6 +1493,9 @@ impl AppState {
                 }
             }
         }
+        if let Some(msg) = auto_disabled_notice {
+            self.toast(msg);
+        }
     }
 
     /// Launch the dynamic step-by-step Launch Options Walkthrough for the active game.
@@ -1459,12 +1506,16 @@ impl AppState {
         };
         let appid = game.appid;
         let title = game.title.clone();
+        let is_native_linux = game.is_native_linux && game.runtime == "Native Linux";
+        let goal = GuideGoal::Balanced;
         let draft_toggles = if game.launch_toggles.is_empty() && !game.launch_options.is_empty() {
             parse_launch_tokens(&game.launch_options)
         } else {
             game.launch_toggles.clone()
         };
-        let utilities = self.sys_launch_profile.optional_utilities();
+        let utilities = self
+            .sys_launch_profile
+            .optional_utilities(is_native_linux, goal);
         let existing_gs = draft_toggles
             .iter()
             .find(|t| t.id == "wrap:gamescope")
@@ -1488,11 +1539,20 @@ impl AppState {
             idx,
             appid,
             title: title.clone(),
+            is_native_linux,
+            goal,
             phase: WizardPhase::Loading,
             protondb_tier: None,
+            deck_compat: None,
+            renodx_hdr: None,
             detected_engine: None,
-            quirks: Vec::new(),
+            detected_middleware: Vec::new(),
+            detected_mod_loaders: Vec::new(),
+            advisories: Vec::new(),
+            raw_suggestions: Vec::new(),
+            steps: Vec::new(),
             step_idx: 0,
+            choice_selected: None,
             step_input: TextEdit::new(""),
             utilities,
             gamescope_input: TextEdit::new(&existing_gs),
@@ -1504,7 +1564,13 @@ impl AppState {
         let waker = self.waker.clone();
         if !cfg!(test) {
             std::thread::spawn(move || {
-                let intel = fetch_dynamic_launch_intel(appid, &title, install_dir.as_deref(), &sys);
+                let intel = fetch_dynamic_launch_intel(
+                    appid,
+                    &title,
+                    install_dir.as_deref(),
+                    &sys,
+                    is_native_linux,
+                );
                 let _ = tx.send((appid, intel));
                 if let Some(w) = waker {
                     w();
@@ -1513,37 +1579,206 @@ impl AppState {
         }
     }
 
+    /// Refine default 0 MB Shim vs Full Steam routing using Valve's official Deck Compatibility Report.
+    /// Never overrides hard binary SteamStub detections, and upgrades `ShimZeroMb` when Valve confirms
+    /// mandatory online auth/external launcher (Full Steam) or anti-cheat restrictions (Offline SP Shim / Steam).
+    pub fn apply_deck_compat_to_game(game: &mut GameEntry, dc: &DeckCompatReport) {
+        if matches!(game.engine_mode, EngineMode::ShimZeroMb) {
+            if let Some(reason) = dc.shim_block_reason() {
+                game.engine_mode = EngineMode::SteamStubRequired { reason };
+            } else if dc.has_anticheat_issue {
+                game.engine_mode = EngineMode::AntiCheatOptionalOffline {
+                    reason: "Anti-Cheat (Valve Deck Report)".into(),
+                };
+            }
+        }
+    }
+
     /// Synchronously hydrate walkthrough suggestions (used for headless `--snap` verification & async recv).
     pub fn hydrate_launch_wizard_sync(&mut self, intel: GameLaunchIntel) {
+        let sys = self.sys_launch_profile.clone();
+        let mut deck_update: Option<(usize, DeckCompatReport)> = None;
         if let Some(wiz) = &mut self.launch_wizard {
+            if let Some(ref dc) = intel.deck_compat {
+                if wiz.appid != 0 {
+                    deck_update = Some((wiz.idx, dc.clone()));
+                }
+            }
             wiz.protondb_tier = intel.protondb_tier;
+            wiz.deck_compat = intel.deck_compat;
+            wiz.renodx_hdr = intel.renodx_hdr;
             wiz.detected_engine = intel.detected_engine;
-            wiz.quirks = intel.suggestions;
+            wiz.detected_middleware = intel.detected_middleware;
+            wiz.detected_mod_loaders = intel.detected_mod_loaders;
+            wiz.advisories = intel.advisories;
+            wiz.raw_suggestions = intel.suggestions;
+            wiz.steps = build_wizard_steps(&wiz.raw_suggestions, wiz.goal, &sys, wiz.is_native_linux);
+            wiz.utilities = sys.optional_utilities(wiz.is_native_linux, wiz.goal);
             wiz.step_idx = 0;
-            if let Some(first) = wiz.quirks.first() {
-                let initial = wiz
-                    .draft_toggles
-                    .iter()
-                    .find(|t| t.id == first.id)
-                    .map(|t| t.raw_token.clone())
-                    .unwrap_or_else(|| first.default_token.clone());
-                wiz.step_input = TextEdit::new(&initial);
+            if !wiz.steps.is_empty() {
+                Self::sync_wizard_step_input(wiz);
                 wiz.phase = WizardPhase::Quirks;
             } else {
                 wiz.phase = WizardPhase::Utilities;
             }
         }
+        if let Some((idx, dc)) = deck_update {
+            if let Some(g) = self.games.get_mut(idx) {
+                Self::apply_deck_compat_to_game(g, &dc);
+            }
+        }
+    }
+
+    /// Live-pivot the Guided Setup walkthrough toward a chosen goal (e.g. Max FPS, Visuals & HDR, Low Power, Stability)
+    /// without discarding any draft toggles the user has already chosen and without hiding orthogonal options like HDR.
+    pub fn wizard_set_goal(&mut self, goal: GuideGoal) {
+        let sys = self.sys_launch_profile.clone();
+        let Some(wiz) = &mut self.launch_wizard else {
+            return;
+        };
+        if wiz.goal == goal {
+            return;
+        }
+        wiz.goal = goal;
+        wiz.utilities = sys.optional_utilities(wiz.is_native_linux, goal);
+        // Update default gamescope suggestion only if gamescope isn't already enabled by the user
+        let gs_active = wiz
+            .draft_toggles
+            .iter()
+            .any(|t| t.id == "wrap:gamescope" && t.enabled);
+        if !gs_active {
+            if let Some(u) = wiz.utilities.iter().find(|u| u.id == "wrap:gamescope") {
+                wiz.gamescope_input = TextEdit::new(&u.default_token);
+            }
+        }
+        if wiz.phase != WizardPhase::Loading {
+            wiz.steps =
+                build_wizard_steps(&wiz.raw_suggestions, goal, &sys, wiz.is_native_linux);
+            if wiz.steps.is_empty() {
+                wiz.phase = WizardPhase::Utilities;
+                wiz.step_idx = 0;
+            } else {
+                if wiz.step_idx >= wiz.steps.len() {
+                    wiz.step_idx = 0;
+                }
+                Self::sync_wizard_step_input(wiz);
+            }
+        }
     }
 
     fn sync_wizard_step_input(wiz: &mut LaunchWizardState) {
-        if let Some(q) = wiz.quirks.get(wiz.step_idx) {
-            let val = wiz
-                .draft_toggles
-                .iter()
-                .find(|t| t.id == q.id)
-                .map(|t| t.raw_token.clone())
-                .unwrap_or_else(|| q.default_token.clone());
-            wiz.step_input = TextEdit::new(&val);
+        let Some(step) = wiz.steps.get(wiz.step_idx) else {
+            return;
+        };
+        match step {
+            WizardStep::Single(q) => {
+                wiz.choice_selected = None;
+                let val = wiz
+                    .draft_toggles
+                    .iter()
+                    .find(|t| t.id == q.id)
+                    .map(|t| t.raw_token.clone())
+                    .unwrap_or_else(|| q.default_token.clone());
+                wiz.step_input = TextEdit::new(&val);
+            }
+            WizardStep::Choice { options, .. } => {
+                let active_idx = options.iter().position(|opt| {
+                    wiz.draft_toggles
+                        .iter()
+                        .any(|t| t.id == opt.id && t.enabled)
+                });
+                wiz.choice_selected = active_idx;
+                let val = active_idx
+                    .and_then(|i| options.get(i))
+                    .map(|opt| {
+                        wiz.draft_toggles
+                            .iter()
+                            .find(|t| t.id == opt.id)
+                            .map(|t| t.raw_token.clone())
+                            .unwrap_or_else(|| opt.default_token.clone())
+                    })
+                    .unwrap_or_default();
+                wiz.step_input = TextEdit::new(&val);
+            }
+        }
+    }
+
+    fn upsert_suggestion_in_draft(
+        draft: &mut Vec<LaunchToggle>,
+        q: &LaunchSuggestion,
+        final_tok: String,
+        group_override: Option<ExclusiveGroup>,
+    ) {
+        let eg = group_override.or(q.exclusive_group).or_else(|| {
+            infer_exclusive_group(q.kind, &q.id, &final_tok)
+        });
+        if let Some(g) = eg {
+            apply_exclusive_group_to_toggles(draft, &q.id, g);
+        }
+        if let Some(existing) = draft.iter_mut().find(|t| t.id == q.id) {
+            existing.raw_token = final_tok.clone();
+            existing.label = if q.kind == TokenKind::GameArg {
+                final_tok
+            } else {
+                q.label.clone()
+            };
+            existing.description = q.description.clone();
+            existing.when_to_use = q.when_to_use.clone();
+            existing.tradeoff = q.tradeoff.clone();
+            existing.exclusive_group = eg;
+            existing.enabled = true;
+        } else {
+            draft.push(LaunchToggle {
+                id: q.id.clone(),
+                label: if q.kind == TokenKind::GameArg {
+                    final_tok.clone()
+                } else {
+                    q.label.clone()
+                },
+                kind: q.kind,
+                raw_token: final_tok,
+                description: q.description.clone(),
+                when_to_use: q.when_to_use.clone(),
+                tradeoff: q.tradeoff.clone(),
+                exclusive_group: eg,
+                enabled: true,
+            });
+        }
+    }
+
+    /// Select an option (or `None` for Keep Default) on a `WizardStep::Choice` card, immediately updating the live preview.
+    pub fn wizard_select_choice(&mut self, opt_idx: Option<usize>) {
+        let Some(wiz) = &mut self.launch_wizard else {
+            return;
+        };
+        let Some(WizardStep::Choice { group, options, .. }) = wiz.steps.get(wiz.step_idx).cloned()
+        else {
+            return;
+        };
+        wiz.choice_selected = opt_idx;
+        match opt_idx {
+            None => {
+                // Disable every option belonging to this exclusive group
+                apply_exclusive_group_to_toggles(&mut wiz.draft_toggles, "__none__", group);
+                wiz.step_input = TextEdit::new("");
+            }
+            Some(i) => {
+                if let Some(opt) = options.get(i) {
+                    let tok = wiz
+                        .draft_toggles
+                        .iter()
+                        .find(|t| t.id == opt.id)
+                        .map(|t| t.raw_token.clone())
+                        .unwrap_or_else(|| opt.default_token.clone());
+                    wiz.step_input = TextEdit::new(&tok);
+                    Self::upsert_suggestion_in_draft(
+                        &mut wiz.draft_toggles,
+                        opt,
+                        tok,
+                        Some(group),
+                    );
+                }
+            }
         }
     }
 
@@ -1551,37 +1786,47 @@ impl AppState {
         let Some(wiz) = &mut self.launch_wizard else {
             return;
         };
-        if let Some(q) = wiz.quirks.get(wiz.step_idx).cloned() {
-            let chosen = wiz.step_input.text.trim().to_string();
-            let final_tok = if chosen.is_empty() {
-                q.default_token.clone()
-            } else {
-                chosen
-            };
-            if let Some(existing) = wiz.draft_toggles.iter_mut().find(|t| t.id == q.id) {
-                existing.raw_token = final_tok.clone();
-                existing.label = if q.kind == TokenKind::GameArg {
-                    final_tok
-                } else {
-                    q.label.clone()
-                };
-                existing.enabled = true;
-            } else {
-                wiz.draft_toggles.push(LaunchToggle {
-                    id: q.id.clone(),
-                    label: if q.kind == TokenKind::GameArg {
-                        final_tok.clone()
+        if let Some(step) = wiz.steps.get(wiz.step_idx).cloned() {
+            match step {
+                WizardStep::Single(q) => {
+                    let chosen = wiz.step_input.text.trim().to_string();
+                    let final_tok = if chosen.is_empty() {
+                        q.default_token.clone()
                     } else {
-                        q.label.clone()
-                    },
-                    kind: q.kind,
-                    raw_token: final_tok,
-                    description: q.description.clone(),
-                    enabled: true,
-                });
+                        chosen
+                    };
+                    Self::upsert_suggestion_in_draft(&mut wiz.draft_toggles, &q, final_tok, None);
+                }
+                WizardStep::Choice { group, options, .. } => {
+                    match wiz.choice_selected {
+                        None => {
+                            apply_exclusive_group_to_toggles(
+                                &mut wiz.draft_toggles,
+                                "__none__",
+                                group,
+                            );
+                        }
+                        Some(i) => {
+                            if let Some(opt) = options.get(i) {
+                                let chosen = wiz.step_input.text.trim().to_string();
+                                let final_tok = if chosen.is_empty() {
+                                    opt.default_token.clone()
+                                } else {
+                                    chosen
+                                };
+                                Self::upsert_suggestion_in_draft(
+                                    &mut wiz.draft_toggles,
+                                    opt,
+                                    final_tok,
+                                    Some(group),
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
-        if wiz.step_idx + 1 < wiz.quirks.len() {
+        if wiz.step_idx + 1 < wiz.steps.len() {
             wiz.step_idx += 1;
             Self::sync_wizard_step_input(wiz);
         } else {
@@ -1593,7 +1838,7 @@ impl AppState {
         let Some(wiz) = &mut self.launch_wizard else {
             return;
         };
-        if wiz.step_idx + 1 < wiz.quirks.len() {
+        if wiz.step_idx + 1 < wiz.steps.len() {
             wiz.step_idx += 1;
             Self::sync_wizard_step_input(wiz);
         } else {
@@ -1606,9 +1851,9 @@ impl AppState {
             return;
         };
         if wiz.phase == WizardPhase::Utilities {
-            if !wiz.quirks.is_empty() {
+            if !wiz.steps.is_empty() {
                 wiz.phase = WizardPhase::Quirks;
-                wiz.step_idx = wiz.quirks.len() - 1;
+                wiz.step_idx = wiz.steps.len() - 1;
                 Self::sync_wizard_step_input(wiz);
             }
         } else if wiz.step_idx > 0 {
@@ -1629,20 +1874,33 @@ impl AppState {
         } else {
             u.default_token.clone()
         };
+        let mut enabling = true;
         if let Some(existing) = wiz.draft_toggles.iter_mut().find(|t| t.id == u.id) {
             existing.enabled = !existing.enabled;
+            enabling = existing.enabled;
             if existing.enabled && u.id == "wrap:gamescope" {
-                existing.raw_token = tok;
+                existing.raw_token = tok.clone();
             }
         } else {
             wiz.draft_toggles.push(LaunchToggle {
-                id: u.id,
-                label: u.label,
+                id: u.id.clone(),
+                label: u.label.clone(),
                 kind: u.kind,
-                raw_token: tok,
-                description: u.description,
+                raw_token: tok.clone(),
+                description: u.description.clone(),
+                when_to_use: u.when_to_use.clone(),
+                tradeoff: u.tradeoff.clone(),
+                exclusive_group: u.exclusive_group,
                 enabled: true,
             });
+        }
+        if enabling {
+            let eg = u
+                .exclusive_group
+                .or_else(|| infer_exclusive_group(u.kind, &u.id, &tok));
+            if let Some(g) = eg {
+                apply_exclusive_group_to_toggles(&mut wiz.draft_toggles, &u.id, g);
+            }
         }
     }
 
@@ -1860,6 +2118,9 @@ impl AppState {
                 }
                 if let Some(ws) = upd.meta.has_workshop {
                     g.workshop_supported = ws;
+                }
+                if let Some(ref dc) = upd.meta.deck_compat {
+                    Self::apply_deck_compat_to_game(g, dc);
                 }
                 if !upd.meta.workshop_items.is_empty() {
                     for wm in &upd.meta.workshop_items {
@@ -2476,6 +2737,7 @@ fn fetch_cached_meta_only(appid: u32) -> CachedStoreMeta {
         live_players: None,
         hltb_hours: None,
         has_workshop,
+        deck_compat: None,
         global_rarities: Vec::new(),
         api_achievements: Vec::new(),
         workshop_items: Vec::new(),

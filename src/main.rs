@@ -263,13 +263,94 @@ fn main() {
             s.load_active_art(idx);
             s.open_launch_wizard();
             let dir = std::path::PathBuf::from(&s.games[idx].game_path);
+            let is_native = s.games[idx].is_native_linux && s.games[idx].runtime == "Native Linux";
             let intel = launch_opts::fetch_dynamic_launch_intel(
                 s.games[idx].appid,
                 &s.games[idx].title,
                 if dir.is_dir() { Some(dir.as_path()) } else { None },
                 &s.sys_launch_profile,
+                is_native,
             );
             s.hydrate_launch_wizard_sync(intel);
+        }),
+        ("launch-wizard-choice", |s| {
+            let idx = s
+                .games
+                .iter()
+                .position(|g| g.appid == 814380)
+                .unwrap_or(0);
+            s.open_tier2(idx);
+            s.load_active_art(idx);
+            s.open_launch_wizard();
+            let wiki = "|engine = Unreal Engine 5\n|hdr = true\n|direct3d versions = 11, 12\n|vulkan versions = 1.3\n|upscaling = DLSS\n===Skip intro videos===\n* {{code|-novid}} skips startup logos.\n";
+            let (mut sugs, caps) =
+                launch_opts::parse_pcgw_wikitext_full(wiki, &s.sys_launch_profile, false);
+            // Add Unreal engine DX11/DX12/Vulkan choice options via synthetic intel
+            let fake_intel = launch_opts::GameLaunchIntel {
+                suggestions: {
+                    let mut all = launch_opts::parse_umu_protonfixes_py(
+                        "# Fix Unreal DX12 VRAM spikes\nutil.set_dxvk_option('dxgi.maxFrameRate', '120')\n",
+                    );
+                    all.append(&mut sugs);
+                    for tok in ["-dx11", "-dx12", "-vulkan"] {
+                        let parsed = launch_opts::parse_launch_tokens(tok);
+                        if let Some(t) = parsed.into_iter().next() {
+                            all.push(launch_opts::LaunchSuggestion {
+                                id: t.id,
+                                label: format!("Force {} ({})", tok.trim_start_matches('-').to_uppercase(), tok),
+                                kind: t.kind,
+                                default_token: t.raw_token,
+                                description: t.description,
+                                when_to_use: t.when_to_use,
+                                tradeoff: t.tradeoff,
+                                source: "Detected Unreal + PCGW".into(),
+                                category: launch_opts::SuggestionCategory::Tweak,
+                                exclusive_group: t.exclusive_group,
+                                goal_affinities: if tok == "-dx12" {
+                                    vec![launch_opts::GuideGoal::VisualQuality]
+                                } else {
+                                    vec![launch_opts::GuideGoal::FpsLatency, launch_opts::GuideGoal::LowPower]
+                                },
+                                customizable: false,
+                            });
+                        }
+                    }
+                    all
+                },
+                protondb_tier: Some("Gold".into()),
+                deck_compat: Some(launch_opts::DeckCompatReport {
+                    category: 3,
+                    requires_launcher: false,
+                    requires_online: false,
+                    has_anticheat_issue: false,
+                    needs_manual_gfx: false,
+                    small_text: false,
+                }),
+                renodx_hdr: Some("RenoDX HDR".into()),
+                detected_engine: caps.engine,
+                detected_middleware: vec!["DLSS".into()],
+                detected_mod_loaders: vec![],
+                advisories: vec![
+                    "RenoDX HDR: community ReShade add-on upgrades HDR tone-mapping (disable AutoHDR/RTX HDR).".into(),
+                ],
+                native_hdr_confirmed: true,
+            };
+            if let Some(wiz) = &mut s.launch_wizard {
+                // Prevent async Sekiro fetch from clobbering this synthetic Unreal Choice snapshot
+                wiz.appid = 0;
+            }
+            s.hydrate_launch_wizard_sync(fake_intel);
+            s.wizard_set_goal(launch_opts::GuideGoal::VisualQuality);
+            if let Some(wiz) = &mut s.launch_wizard {
+                if let Some(pos) = wiz
+                    .steps
+                    .iter()
+                    .position(|st| matches!(st, launch_opts::WizardStep::Choice { .. }))
+                {
+                    wiz.step_idx = pos;
+                }
+            }
+            s.wizard_select_choice(Some(0));
         }),
     ];
 
@@ -384,6 +465,9 @@ mod tests {
             refresh_hz: 175,
             hdr_capable: true,
             vrr_capable: true,
+            is_wayland: true,
+            is_hybrid_gpu: false,
+            is_battery_device: false,
             gpu_vendor: "NVIDIA".into(),
             has_gamescope: true,
             has_gamemode: true,
@@ -393,9 +477,12 @@ mod tests {
             has_strangle: false,
             vulkan_layers: launch_opts::discover_vulkan_layers(),
         };
-        let wiki = "|engine = Unreal Engine 5\n|hdr = true\n===Launch===\n* {{code|--skip-launcher}} skips launcher.\n* <code>SDL_VIDEODRIVER=wayland %command%</code> uses native Wayland.\n";
-        let (pcgw, eng) = launch_opts::parse_pcgw_wikitext_full(wiki, &sys);
-        assert_eq!(eng.as_deref(), Some("Unreal Engine 5"));
+        let wiki = "|engine = Unreal Engine 5\n|hdr = true\n|direct3d versions = 11, 12\n|vulkan versions = false\n===Launch===\n* {{code|--skip-launcher}} skips launcher.\n* <code>SDL_VIDEODRIVER=wayland %command%</code> uses native Wayland.\n";
+        let (pcgw, caps) = launch_opts::parse_pcgw_wikitext_full(wiki, &sys, false);
+        assert_eq!(caps.engine.as_deref(), Some("Unreal Engine 5"));
+        assert_eq!(caps.supports_d3d11, Some(true));
+        assert_eq!(caps.supports_d3d12, Some(true));
+        assert_eq!(caps.supports_vulkan, Some(false));
         assert!(pcgw.iter().any(|s| s.default_token == "--skip-launcher"));
         assert!(pcgw.iter().any(|s| s.id == "env:SDL_VIDEODRIVER"));
         assert!(pcgw.iter().any(|s| s.id == "env:DXVK_HDR"));
@@ -404,6 +491,144 @@ mod tests {
         let parsed = launch_opts::parse_vulkan_layer_manifest(layer_json).expect("layer");
         assert_eq!(parsed.env_key, "ENABLE_VKBASALT");
         assert_eq!(parsed.env_val, "1");
+    }
+
+    #[test]
+    fn guided_setup_groups_conflicting_apis_and_pivots_by_goal_without_dropping_hdr() {
+        let sys = launch_opts::SystemLaunchProfile {
+            monitor_w: 2560,
+            monitor_h: 1440,
+            refresh_hz: 165,
+            hdr_capable: true,
+            vrr_capable: true,
+            is_wayland: true,
+            is_hybrid_gpu: false,
+            is_battery_device: true,
+            gpu_vendor: "AMD".into(),
+            has_gamescope: true,
+            has_gamemode: true,
+            has_mangohud: true,
+            has_obs_vkcapture: false,
+            has_prime_run: false,
+            has_strangle: false,
+            vulkan_layers: Vec::new(),
+        };
+        let wiki = "|engine = Unreal Engine 5\n|hdr = true\n|direct3d versions = 11, 12\n===Launch===\n* {{code|-dx11}} uses DX11.\n* {{code|-dx12}} uses DX12.\n* {{code|-novid}} skips intro.\n";
+        let (sugs, _caps) = launch_opts::parse_pcgw_wikitext_full(wiki, &sys, false);
+
+        // 1. Conflicting -dx11 and -dx12 collapse into ONE Choice step (never two sequential yes/no steps!)
+        let steps_fps = launch_opts::build_wizard_steps(&sugs, launch_opts::GuideGoal::FpsLatency, &sys, false);
+        let api_choices_fps: Vec<_> = steps_fps
+            .iter()
+            .filter_map(|st| match st {
+                launch_opts::WizardStep::Choice { group, options, recommended_idx, .. }
+                    if *group == launch_opts::ExclusiveGroup::GraphicsApi =>
+                {
+                    Some((options, *recommended_idx))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(api_choices_fps.len(), 1, "DX11 and DX12 must collapse into a single GraphicsApi Choice step");
+        let (opts_fps, rec_fps) = api_choices_fps[0];
+        assert_eq!(opts_fps.len(), 2);
+        assert_eq!(opts_fps[rec_fps.expect("fps recommendation")].default_token, "-dx11");
+        // HDR must STILL remain in the guide even under Max FPS goal!
+        assert!(
+            steps_fps.iter().any(|st| matches!(st, launch_opts::WizardStep::Single(s) if s.id == "env:DXVK_HDR")),
+            "HDR must not be sacrificed when pivoting to Max FPS"
+        );
+
+        // 2. Pivoting to Visuals & HDR switches the recommendation to -dx12!
+        let steps_vis = launch_opts::build_wizard_steps(&sugs, launch_opts::GuideGoal::VisualQuality, &sys, false);
+        let (opts_vis, rec_vis) = steps_vis
+            .iter()
+            .find_map(|st| match st {
+                launch_opts::WizardStep::Choice { group, options, recommended_idx, .. }
+                    if *group == launch_opts::ExclusiveGroup::GraphicsApi =>
+                {
+                    Some((options, *recommended_idx))
+                }
+                _ => None,
+            })
+            .expect("GraphicsApi choice");
+        assert_eq!(opts_vis[rec_vis.expect("visuals recommendation")].default_token, "-dx12");
+
+        // 3. Pivoting to Low Power adds an opt-in frame rate cap step while still keeping HDR
+        let steps_lp = launch_opts::build_wizard_steps(&sugs, launch_opts::GuideGoal::LowPower, &sys, false);
+        assert!(steps_lp.iter().any(|st| matches!(st, launch_opts::WizardStep::Single(s) if s.id == "env:DXVK_FRAME_RATE")));
+        assert!(steps_lp.iter().any(|st| matches!(st, launch_opts::WizardStep::Single(s) if s.id == "env:DXVK_HDR")));
+
+        // 4. Mutual exclusion in toggles: enabling -dx12 disables -dx11
+        let mut toggles = launch_opts::parse_launch_tokens("%command% -dx11 -dx12 -novid");
+        launch_opts::apply_exclusive_group_to_toggles(
+            &mut toggles,
+            "arg:-dx12",
+            launch_opts::ExclusiveGroup::GraphicsApi,
+        );
+        let composed = launch_opts::compose_launch_string(&toggles);
+        assert!(composed.contains("-dx12"));
+        assert!(composed.contains("-novid"));
+        assert!(!composed.contains("-dx11"));
+
+        // 5. Draft diagnostics catch Wayland HDR dependency & Gamescope+Wayland conflict
+        let hdr_only = launch_opts::parse_launch_tokens("DXVK_HDR=1 %command%");
+        let diag = launch_opts::analyze_draft_diagnostics(&hdr_only, &sys, false);
+        assert!(diag.iter().any(|d| d.contains("ENABLE_HDR_WSI")));
+
+        // 6. Local scan detects BepInEx (winhttp.dll), DLSS, and REDlauncher
+        let tmp = std::env::temp_dir().join(format!("steam_rust_local_scan_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("BepInEx")).unwrap();
+        fs::write(tmp.join("winhttp.dll"), b"dll").unwrap();
+        fs::write(tmp.join("nvngx_dlss.dll"), b"dll").unwrap();
+        fs::write(tmp.join("REDprelauncher.exe"), b"exe").unwrap();
+        let local = launch_opts::inspect_local_game_quirks(&tmp, &sys, false);
+        assert!(local.detected_mod_loaders.iter().any(|m| m == "BepInEx"));
+        assert!(local.detected_middleware.iter().any(|m| m == "DLSS"));
+        assert_eq!(local.detected_engine.as_deref(), Some("REDengine"));
+        assert!(local.suggestions.iter().any(|s| s.id == "env:WINEDLLOVERRIDES" && s.default_token.contains("winhttp=n,b")));
+        assert!(local.suggestions.iter().any(|s| s.default_token == "--launcher-skip"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn deck_compat_deeper_protonfixes_lutris_and_renodx_parsers() {
+        // 1. Valve Deck Compat detects mandatory online / launcher -> blocks 0 MB shim cleanly
+        let jedi_json = r##"{"success":1,"results":{"appid":1172380,"resolved_category":2,"resolved_items":[{"display_type":3,"loc_token":"#SteamDeckVerified_TestResult_LauncherInteractionIssues"},{"display_type":1,"loc_token":"#SteamDeckVerified_TestResult_SingleplayerGameplayRequiresActiveInternetConnection"}]}}"##;
+        let dc = launch_opts::parse_deck_compat_json(jedi_json).expect("deck report");
+        assert_eq!(dc.badge(), Some("Deck: Playable"));
+        assert!(dc.requires_launcher);
+        assert!(dc.requires_online);
+        assert!(dc.shim_block_reason().is_some());
+
+        let ac_json = r##"{"success":1,"results":{"appid":271590,"resolved_category":1,"resolved_items":[{"display_type":2,"loc_token":"#SteamDeckVerified_TestResult_UnsupportedAntiCheatConfiguration"}]}}"##;
+        let dc_ac = launch_opts::parse_deck_compat_json(ac_json).expect("deck ac");
+        assert_eq!(dc_ac.badge(), Some("Deck: Unsupported"));
+        assert!(dc_ac.has_anticheat_issue);
+        assert!(dc_ac.shim_block_reason().is_none());
+
+        // 2. Deeper umu-protonfixes: protontricks, replace_command, disable_esync
+        let py = "util.protontricks('xact')\nutil.protontricks('vcrun2019')\nutil.replace_command('Launcher.exe', 'Game.exe')\nutil.disable_esync()\n";
+        let (pf_sugs, pf_adv) = launch_opts::parse_umu_protonfixes_full(py);
+        assert!(pf_sugs.iter().any(|s| s.id == "env:PROTON_NO_ESYNC"));
+        assert!(pf_adv.iter().any(|a| a.contains("xact") && a.contains("vcrun2019")));
+        assert!(pf_adv.iter().any(|a| a.contains("Launcher.exe")));
+
+        // 3. Lutris installers fallback: env vars + notes + winetricks
+        let lutris_json = r#"{"count":1,"results":[{"notes":"In case of crackling audio set PULSE_LATENCY_MSEC=60 and disable ESYNC","script":{"system":{"env":{"DXVK_ASYNC":"1","WINEPREFIX":"$GAMEDIR"}},"installer":[{"task":{"app":"vcrun2019 d3dx9","name":"winetricks"}}]}}]}"#;
+        let (l_sugs, l_adv) = launch_opts::parse_lutris_installers_json(lutris_json);
+        assert!(l_sugs.iter().any(|s| s.id == "env:DXVK_ASYNC"));
+        assert!(l_sugs.iter().any(|s| s.id == "env:PULSE_LATENCY_MSEC"));
+        assert!(l_sugs.iter().any(|s| s.id == "env:PROTON_NO_ESYNC"));
+        assert!(!l_sugs.iter().any(|s| s.id == "env:WINEPREFIX"));
+        assert!(l_adv.iter().any(|a| a.contains("vcrun2019")));
+
+        // 4. RenoDX wiki markdown table parser
+        let md = "| Name | Maintainer | Links | Status |\n| :--- | :--- | :--- | :---: |\n| Cyberpunk 2077 | Shortfuse | [dl](x) | :white_check_mark: |\n| Elden Ring | Dev | [dl](y) | :construction: |\n";
+        let rdx = launch_opts::parse_renodx_mods_md(md);
+        assert!(rdx.iter().any(|(k, s)| k == "cyberpunk 2077" && s == "RenoDX HDR"));
+        assert!(rdx.iter().any(|(k, s)| k == "elden ring" && s == "RenoDX HDR (WIP)"));
     }
 
     #[test]
