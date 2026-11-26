@@ -639,6 +639,28 @@ impl SystemLaunchProfile {
             });
         }
 
+        if !is_native_linux && self.hdr_capable && seen_ids.insert("env:DXVK_HDR".into()) {
+            let doc = lookup_token_doc(TokenKind::EnvVar, "DXVK_HDR=1");
+            out.push(LaunchSuggestion {
+                id: "env:DXVK_HDR".into(),
+                label: "HDR Output (DXVK_HDR=1)".into(),
+                kind: TokenKind::EnvVar,
+                default_token: "DXVK_HDR=1".into(),
+                description: doc.summary,
+                when_to_use: "Enable when the game supports native HDR (or you installed ReShade + RenoDX) on your HDR display.".into(),
+                tradeoff: doc.tradeoff,
+                source: "Detected Display".into(),
+                category: if goal == GuideGoal::VisualQuality {
+                    SuggestionCategory::Recommended
+                } else {
+                    SuggestionCategory::Tweak
+                },
+                exclusive_group: None,
+                goal_affinities: vec![GuideGoal::VisualQuality],
+                customizable: false,
+            });
+        }
+
         if self.is_wayland && self.hdr_capable && seen_ids.insert("env:ENABLE_HDR_WSI".into()) {
             out.push(LaunchSuggestion {
                 id: "env:ENABLE_HDR_WSI".into(),
@@ -3635,7 +3657,11 @@ pub fn parse_pcgw_wikitext_full(
         if low.starts_with("|hdr") || low.starts_with("|high dynamic range") {
             if let Some((_, rhs)) = low.split_once('=') {
                 let v = rhs.trim();
-                if (v.starts_with("true") || v.starts_with("yes") || v.contains("|true"))
+                if (v.starts_with("true")
+                    || v.starts_with("yes")
+                    || v.starts_with("limited")
+                    || v.contains("|true")
+                    || v.contains("|limited"))
                     && !v.starts_with("false")
                     && !v.contains("hackable")
                 {
@@ -4340,7 +4366,7 @@ fn cache_path_for(appid: u32) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(
         PathBuf::from(home)
-            .join(".cache/steam-rust/launch_hints_v4")
+            .join(".cache/steam-rust/launch_hints_v5")
             .join(format!("{appid}.tsv")),
     )
 }

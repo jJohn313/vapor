@@ -823,8 +823,10 @@ mod tests {
         let (_, c1) = launch_opts::parse_pcgw_wikitext_full("|hdr=true\n", &sys, false);
         let (_, c2) =
             launch_opts::parse_pcgw_wikitext_full("|High dynamic range (HDR) = yes\n", &sys, false);
-        let (_, c3) = launch_opts::parse_pcgw_wikitext_full("|hdr = false\n", &sys, false);
-        assert!(c1.native_hdr && c2.native_hdr && !c3.native_hdr);
+        let (_, c3) = launch_opts::parse_pcgw_wikitext_full("|hdr = limited\n", &sys, false);
+        let (_, c4) = launch_opts::parse_pcgw_wikitext_full("|hdr = hackable\n", &sys, false);
+        let (_, c5) = launch_opts::parse_pcgw_wikitext_full("|hdr = false\n", &sys, false);
+        assert!(c1.native_hdr && c2.native_hdr && c3.native_hdr && !c4.native_hdr && !c5.native_hdr);
 
         let gs_draft = launch_opts::parse_launch_tokens(
             "gamescope -W 3440 -H 1440 -r 175 --fullscreen -- %command% -force-vulkan",
