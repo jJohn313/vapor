@@ -46,7 +46,14 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
     let filtered = s.filtered_indices();
     let acc_label = s
         .active_account()
-        .map(|a| a.persona_name.clone())
+        .map(|a| {
+            let name = a.persona_name.trim();
+            if name.chars().count() > 11 {
+                format!("{}…", name.chars().take(10).collect::<String>())
+            } else {
+                name.to_string()
+            }
+        })
         .unwrap_or_else(|| "Sign In".to_string());
 
     let header = row()
@@ -58,25 +65,6 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
             row()
                 .gap(7.0)
                 .center_y()
-                // 3 Matugen palette swatches (primary, secondary, tertiary)
-                .child(
-                    el().size(7.0, 7.0)
-                        .radius(4.0)
-                        .fill(gp.primary)
-                        .motion(Spring::new(0.4, 0.2)),
-                )
-                .child(
-                    el().size(7.0, 7.0)
-                        .radius(4.0)
-                        .fill(gp.secondary)
-                        .motion(Spring::new(0.4, 0.2)),
-                )
-                .child(
-                    el().size(7.0, 7.0)
-                        .radius(4.0)
-                        .fill(gp.tertiary)
-                        .motion(Spring::new(0.4, 0.2)),
-                )
                 .child(text("LIBRARY").font(typo::LABEL).color(palette::TEXT))
                 .child(svg(&icons::SLASH, 10.0, palette::HAIRLINE))
                 .child(
@@ -196,27 +184,15 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
         .justify_between()
         .child(
             row()
-                .gap(2.0)
+                .gap(4.0)
                 .child(filter_tab("ALL", FilterMode::All))
                 .child(filter_tab("INSTALLED", FilterMode::Installed))
-                .child(filter_tab("QUICK", FilterMode::QuickWins)),
+                .child(filter_tab("UNPLAYED", FilterMode::Unplayed)),
         )
         .child(
-            row()
-                .key("btn-storage-hygiene")
-                .px(6.0)
-                .py(2.5)
-                .gap(5.0)
-                .center_y()
-                .radius(5.0)
-                .hover(palette::HOVER_WHITE)
-                .on_press(|s: &mut AppState| s.open_storage_hygiene())
-                .child(
-                    text(format!("{:.0} GB", s.total_installed_gb()))
-                        .font(typo::MONO_SM)
-                        .color(palette::TEXT_MUTED),
-                )
-                .child(svg(&icons::TRASH, 10.0, palette::TEXT_MUTED)),
+            text(format!("{:.0} GB", s.total_installed_gb()))
+                .font(typo::MONO_SM)
+                .color(palette::TEXT_MUTED),
         );
 
     let mut list = col().key("game-list").w_full().gap(2.0);
@@ -292,14 +268,28 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
         .child(text("Update").font(typo::MONO_SM).color(palette::TEXT_MUTED))
         .child(spacer())
         .child(
-            text("Enter / 2× Expand")
-                .font(typo::MONO_SM)
-                .color(palette::TEXT_MUTED),
+            row()
+                .key("btn-storage-hygiene")
+                .px(8.0)
+                .py(4.0)
+                .gap(5.0)
+                .center_y()
+                .radius(6.0)
+                .fill(rgba(255, 255, 255, 10))
+                .border(1.0, palette::HAIRLINE_SOFT)
+                .hover(palette::HOVER_WHITE)
+                .on_press(|s: &mut AppState| s.open_storage_hygiene())
+                .child(svg(&icons::TRASH, 10.0, palette::TEXT_SECONDARY))
+                .child(
+                    text("Clean Cache")
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT_SECONDARY),
+                ),
         );
 
     col()
         .key("left-pane")
-        .w(316.0)
+        .w(348.0)
         .h_full()
         .px(16.0)
         .py(16.0)

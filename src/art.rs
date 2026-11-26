@@ -11,12 +11,15 @@ pub const BANNER_W: u32 = 1280;
 pub const BANNER_H: u32 = 414;
 pub const LOGO_W: u32 = 640;
 pub const LOGO_H: u32 = 260;
-/// Store Stage 02 vertical 2:3 plate slot dimensions: 4 slots (300x450) pack into ONE 1024x1024 atlas page.
+/// Store Stage 02 vertical 2:3 plate slot dimensions: 5 slots (300x450) in fixed GPU atlas slots.
 pub const PLATE_W: u32 = 300;
 pub const PLATE_H: u32 = 450;
 /// Store Dossier 16:9 screenshot Media Slit slot dimensions: 4 slots (480x270) fit inside half of ONE 1024x1024 page.
 pub const MEDIA_W: u32 = 480;
 pub const MEDIA_H: u32 = 270;
+/// Store Wishlist / Search row small capsule thumbnail dimensions (24 pooled slots pack in <0.5 atlas page).
+pub const THUMB_W: u32 = 216;
+pub const THUMB_H: u32 = 100;
 
 /// Return freed glibc heap pages (from temporary 4K PNG decodes) back to the Linux kernel.
 pub fn release_freed_heap_to_os() {
@@ -54,8 +57,11 @@ pub fn drop_cold_driver_pages() {
             let mut parts = line.split_whitespace();
             let Some(range) = parts.next() else { continue };
             let Some(perms) = parts.next() else { continue };
-            // Strictly read-only clean mappings only — NEVER touch writable (`w`) data segments!
-            if perms != "r-xp" && perms != "r--p" {
+            // Strictly immutable executable `.text` mappings (`r-xp`) ONLY!
+            // NEVER touch `r--p` — ELF `PT_GNU_RELRO` segments are mprotected `r--p` after dynamic
+            // relocation and hold CoW dirty vtable pointers; discarding them crashes when lazy shader
+            // compilation (e.g. Rune LayerBlur in Tier 2) runs later!
+            if perms != "r-xp" {
                 continue;
             }
             let Some((s_hex, e_hex)) = range.split_once('-') else {
@@ -810,26 +816,92 @@ pub fn decode_store_logo_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(canvas)
 }
 
-/// Decode Store 2:3 vertical plate bytes into exact `PLATE_W x PLATE_H` (300x450) RGBA.
+/// Decode Store 2:3 vertical plate bytes fitting cleanly inside `PLATE_W x PLATE_H` (300x450)
+/// WITHOUT cropping heads/logos when an item lacks a 2:3 poster and falls back to landscape header art.
 pub fn decode_store_plate_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     let img = image::load_from_memory(bytes).ok()?;
-    let sized = if img.dimensions() == (PLATE_W, PLATE_H) {
-        img
-    } else {
-        img.resize_to_fill(PLATE_W, PLATE_H, image::imageops::FilterType::Triangle)
-    };
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if (w, h) == (PLATE_W, PLATE_H) {
+        return Some(img.to_rgba8().into_raw());
+    }
+    // If image is nearly 2:3 portrait already, fill cleanly; otherwise contain-fit inside 300x450 dark canvas
+    let aspect = w as f32 / h as f32;
+    if aspect < 0.85 {
+        let sized = img.resize_to_fill(PLATE_W, PLATE_H, image::imageops::FilterType::Triangle);
+        return Some(sized.to_rgba8().into_raw());
+    }
+    let scale = (PLATE_W as f32 / w as f32).min(PLATE_H as f32 / h as f32);
+    let tw = ((w as f32 * scale).round() as u32).clamp(1, PLATE_W);
+    let th = ((h as f32 * scale).round() as u32).clamp(1, PLATE_H);
+    let resized = img
+        .resize_exact(tw, th, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    let mut canvas = vec![0u8; (PLATE_W * PLATE_H * 4) as usize];
+    for p in canvas.chunks_exact_mut(4) {
+        p[0] = 14;
+        p[1] = 17;
+        p[2] = 24;
+        p[3] = 255;
+    }
+    let ox = (PLATE_W - tw) / 2;
+    let oy = (PLATE_H - th) / 2;
+    for y in 0..th {
+        let src_off = (y * tw * 4) as usize;
+        let dst_off = (((oy + y) * PLATE_W + ox) * 4) as usize;
+        let row_bytes = (tw * 4) as usize;
+        canvas[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&resized.as_raw()[src_off..src_off + row_bytes]);
+    }
+    Some(canvas)
+}
+
+/// Decode Store 16:9 screenshot bytes fitting completely inside `MEDIA_W x MEDIA_H` (480x270) without cropping.
+pub fn decode_store_media_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if (w, h) == (MEDIA_W, MEDIA_H) {
+        return Some(img.to_rgba8().into_raw());
+    }
+    let sized = img.resize_to_fill(MEDIA_W, MEDIA_H, image::imageops::FilterType::Triangle);
     Some(sized.to_rgba8().into_raw())
 }
 
-/// Decode Store 16:9 screenshot bytes into exact `MEDIA_W x MEDIA_H` (480x270) RGBA.
-pub fn decode_store_media_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+/// Decode small Wishlist/Search row capsule thumbnail into exact `THUMB_W x THUMB_H` (216x100) RGBA.
+pub fn decode_store_thumb_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     let img = image::load_from_memory(bytes).ok()?;
-    let sized = if img.dimensions() == (MEDIA_W, MEDIA_H) {
-        img
-    } else {
-        img.resize_to_fill(MEDIA_W, MEDIA_H, image::imageops::FilterType::Triangle)
-    };
-    Some(sized.to_rgba8().into_raw())
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let scale = (THUMB_W as f32 / w as f32).min(THUMB_H as f32 / h as f32);
+    let tw = ((w as f32 * scale).round() as u32).clamp(1, THUMB_W);
+    let th = ((h as f32 * scale).round() as u32).clamp(1, THUMB_H);
+    let resized = img
+        .resize_exact(tw, th, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    let mut canvas = vec![0u8; (THUMB_W * THUMB_H * 4) as usize];
+    for p in canvas.chunks_exact_mut(4) {
+        p[0] = 12;
+        p[1] = 15;
+        p[2] = 22;
+        p[3] = 255;
+    }
+    let ox = (THUMB_W - tw) / 2;
+    let oy = (THUMB_H - th) / 2;
+    for y in 0..th {
+        let src_off = (y * tw * 4) as usize;
+        let dst_off = (((oy + y) * THUMB_W + ox) * 4) as usize;
+        let row_bytes = (tw * 4) as usize;
+        canvas[dst_off..dst_off + row_bytes]
+            .copy_from_slice(&resized.as_raw()[src_off..src_off + row_bytes]);
+    }
+    Some(canvas)
 }
 
 /// Dark atmospheric placeholder for fixed-size Store `Pixels` slots while artwork streams in.

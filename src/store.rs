@@ -352,7 +352,7 @@ pub fn fetch_store_frontpage() -> StoreFrontpage {
             ("\"top_sellers\":", &mut top_seller_ids),
             ("\"new_releases\":", &mut new_release_ids),
         ] {
-            let parsed = parse_featured_category_items(&fc_raw, section_key, 16);
+            let parsed = parse_featured_category_items(&fc_raw, section_key, 28);
             for item in parsed {
                 if !dst.contains(&item.appid) {
                     dst.push(item.appid);
@@ -380,7 +380,7 @@ pub fn fetch_store_frontpage() -> StoreFrontpage {
             batch_ids.push(id);
         }
     };
-    for &id in specials_ids.iter().take(16) {
+    for &id in specials_ids.iter().take(28) {
         push_unique(id);
     }
     for &(id, _) in live_pairs.iter().take(10) {
@@ -461,8 +461,8 @@ pub fn fetch_store_frontpage() -> StoreFrontpage {
         }
     }
 
-    // Build Weekly Deals (up to 16)
-    for &id in specials_ids.iter().take(16) {
+    // Build Weekly Deals (up to 24 fetched; UI displays 2 crisp pages of 5 each)
+    for &id in specials_ids.iter().take(24) {
         if let Some(item) = resolve(id, None) {
             if !fp.weekly_deals.iter().any(|x| x.appid == item.appid) {
                 fp.weekly_deals.push(item);

@@ -3,7 +3,7 @@ use crate::model::{AppState, format_players};
 use crate::store::{DossierTab, PulseFeed, StoreItem, StoreView, WishlistSort};
 use crate::theme::{GamePalette, palette, rgba, typo};
 use rune::{
-    El, ScrollSpec, Spring, SurfaceFit, Tx, col, el, row, spacer, text, text_input,
+    El, ScrollSpec, Spring, SurfaceFit, Tx, col, el, row, text, text_input,
 };
 
 pub fn view(s: &AppState) -> El {
@@ -20,7 +20,7 @@ pub fn view(s: &AppState) -> El {
         .key("store-root")
         .w_full()
         .h_full()
-        .fill(rgba(9, 11, 15, 168))
+        .fill(rgba(7, 9, 13, 64))
         .child(store_top_frame(s, gp));
     if let Some(strip) = crate::ui::top_bar::top_strip(s) {
         root = root.child(strip);
@@ -34,18 +34,10 @@ fn store_top_frame(s: &AppState, gp: GamePalette) -> El {
     let wl_active = s.store.view == StoreView::Wishlist;
     let pulse_total = s.store.frontpage.total_concurrent_pulse;
 
-    // Left: LIBRARY // STORE switch with 3 Matugen palette dots
+    // Left: LIBRARY // STORE switch
     let left_nav = row()
         .gap(9.0)
         .center_y()
-        .child(
-            row()
-                .gap(5.0)
-                .center_y()
-                .child(el().size(6.0, 6.0).radius(3.0).fill(gp.primary))
-                .child(el().size(6.0, 6.0).radius(3.0).fill(gp.secondary))
-                .child(el().size(6.0, 6.0).radius(3.0).fill(gp.tertiary)),
-        )
         .child(
             row()
                 .key("nav-to-library")
@@ -271,7 +263,7 @@ fn store_top_frame(s: &AppState, gp: GamePalette) -> El {
     col()
         .key("store-top-frame")
         .w_full()
-        .fill(rgba(9, 11, 15, 174))
+        .fill(rgba(7, 9, 13, 128))
         .child(
             row()
                 .w_full()
@@ -378,18 +370,11 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
     let owned = s.is_owned_appid(item.appid);
     let in_wl = s.store_in_watchlist(item.appid);
 
-    // Right ~74% hero visual with wide Rune-native horizontal alpha bleed + smooth diagonal 108° scrim
-    let hero_right = row()
-        .key("store-spot-hero-row")
+    // Full-bleed Spotlight hero visual + smooth diagonal Aurora-tinted gradient scrim (no vertical seam)
+    let hero_right = el()
+        .key("store-spot-hero-bg")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .child(spacer().grow(0.26))
-        .child(
-            el().key("store-spot-hero-bg")
-                .grow(0.74)
-                .h_full()
-                .clip_fade(300.0, 0.0, 0.0, 90.0)
-                .pixels_fit(&s.active_banner, SurfaceFit::Fill),
-        );
+        .pixels_fit(&s.active_banner, SurfaceFit::Fill);
 
     let diagonal_scrim = el()
         .key("store-spot-diag-scrim")
@@ -397,11 +382,11 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
         .linear_gradient(
             108.0,
             [
-                (0.0, rgba(9, 11, 15, 240)),
-                (0.34, rgba(9, 11, 15, 218)),
-                (0.56, rgba(9, 11, 15, 118)),
-                (0.82, rgba(9, 11, 15, 68)),
-                (1.0, rgba(9, 11, 15, 115)),
+                (0.0, gp.bg_deep.alpha(0.76)),
+                (0.28, gp.bg_deep.alpha(0.54)),
+                (0.54, rgba(8, 10, 14, 48)),
+                (0.82, rgba(8, 10, 14, 18)),
+                (1.0, rgba(8, 10, 14, 88)),
             ],
         );
 
@@ -574,6 +559,7 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
         );
 
     let left_identity = col()
+        .key(format!("spot-copy-{}", item.appid))
         .w(660.0)
         .gap(12.0)
         .child(
@@ -679,19 +665,19 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
         )
 }
 
-/// Stage 02: Weekly Deals Panorama (4 tall 2:3 vertical plates on ONE 1024x1024 atlas page).
-/// Features subtle gallery vertical stagger + whisper ±0.65° micro-tilt that springs flat to 0° on hover,
-/// dimming unfocused plates to 0.42 opacity while keeping all text level and razor-sharp.
+/// Stage 02: Weekly Deals Panorama (2 pages of 5 uncropped 2:3 plates centered on the exhibition floor).
+/// Whisper ±0.6° micro-tilt springs smoothly to 0° on hover with constant row height (no layout jumps).
 fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
     let all_deals = s.store_visible_deals_refs();
     let slice = s.store_visible_deals_page_refs();
     let total_deals = all_deals.len();
+    let per_page = crate::model::DEALS_PER_PAGE;
     let start_num = if total_deals == 0 {
         0
     } else {
-        s.store.deals_page * 4 + 1
+        s.store.deals_page * per_page + 1
     };
-    let end_num = (s.store.deals_page * 4 + slice.len()).min(total_deals);
+    let end_num = (s.store.deals_page * per_page + slice.len()).min(total_deals);
 
     let header = row()
         .w_full()
@@ -745,40 +731,42 @@ fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
         );
 
     let any_hovered = s.store.hovered_deal_slot.is_some();
-    let mut plates_row = row().w_full().gap(22.0);
+    let mut plates_row = row().w_full().justify_center().gap(26.0);
 
     for (slot, item) in slice.iter().enumerate() {
         let is_hovered = s.store.hovered_deal_slot == Some(slot);
         let owned = s.is_owned_appid(item.appid);
-        let plate_opacity = if any_hovered && !is_hovered { 0.42 } else { 1.0 };
-        let y_stagger = if slot % 2 == 0 { -6.0 } else { 8.0 };
+        let plate_opacity = if any_hovered && !is_hovered { 0.44 } else { 1.0 };
+        let y_stagger = if slot % 2 == 0 { -5.0 } else { 7.0 };
         let tilt_rad = if is_hovered {
             0.0
         } else if slot % 2 == 0 {
-            -0.011
+            -0.010
         } else {
-            0.011
+            0.010
         };
 
         let item_click = (*item).clone();
 
         let mut art_plate = el()
             .key(format!("deal-plate-art-{slot}"))
-            .w_full()
-            .h(305.0)
+            .w(216.0)
+            .h(324.0)
+            .radius(6.0)
+            .clip_rounded(6.0)
             .rotate(tilt_rad)
-            .rotate_motion(Spring::from_motion(0.24, 0.0))
-            .fill(rgba(20, 24, 32, 210))
+            .rotate_motion(Spring::new(0.24, 0.10))
+            .fill(rgba(16, 19, 26, 190))
             .border(
                 1.0,
                 if is_hovered {
-                    gp.primary.alpha(0.75)
+                    gp.primary.alpha(0.78)
                 } else {
-                    rgba(255, 255, 255, 18)
+                    rgba(255, 255, 255, 20)
                 },
             );
         if let Some(ref slots) = s.store.plate_slots {
-            art_plate = art_plate.pixels_fit(&slots[slot], SurfaceFit::Fill);
+            art_plate = art_plate.pixels_fit(&slots[slot], SurfaceFit::Fit);
         }
 
         if item.discount_pct > 0 {
@@ -813,7 +801,7 @@ fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
             "Steam Catalog".to_string()
         };
 
-        let mut meta = col()
+        let meta = col()
             .w_full()
             .pt(10.0)
             .gap(4.0)
@@ -868,29 +856,23 @@ fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
                                     .color(palette::TEXT),
                             ),
                     )
-                    .child(if is_hovered {
-                        text("DOSSIER →").font(typo::BADGE).color(gp.primary)
-                    } else {
-                        el()
-                    }),
+                    .child(
+                        text("DOSSIER →")
+                            .font(typo::BADGE)
+                            .color(if is_hovered {
+                                gp.primary
+                            } else {
+                                palette::TEXT_MUTED.alpha(0.55)
+                            }),
+                    ),
             );
-
-        if is_hovered && !item.short_desc.is_empty() {
-            meta = meta.child(
-                text(truncate_editorial(&item.short_desc, 78))
-                    .font(typo::STORE_QUOTE)
-                    .color(palette::TEXT_SECONDARY)
-                    .wrap(),
-            );
-        }
 
         let plate_col = col()
             .key(format!("deal-plate-col-{slot}"))
-            .grow(1.0)
-            .min_w(0.0)
+            .w(216.0)
             .offset(0.0, y_stagger)
             .opacity(plate_opacity)
-            .opacity_motion(Spring::from_motion(0.22, 0.0))
+            .opacity_motion(Spring::new(0.24, 0.0))
             .on_hover_change(move |s: &mut AppState, hovered: bool, _tx: &mut Tx| {
                 if hovered {
                     s.store_hover_deal_slot(Some(slot));
@@ -1449,9 +1431,36 @@ fn store_ledger_row(
     let appid = item.appid;
     let name_rm = item.name.clone();
 
+    let thumb_el = if let (Some(slots), Some(&slot)) = (
+        s.store.thumb_slots.as_ref(),
+        s.store.thumb_appids.get(&item.appid),
+    ) {
+        if slot < slots.len() {
+            el().w(108.0)
+                .h(50.0)
+                .radius(5.0)
+                .clip_rounded(5.0)
+                .fill(rgba(16, 20, 28, 190))
+                .border(1.0, palette::HAIRLINE_SOFT)
+                .pixels_fit(&slots[slot], SurfaceFit::Fit)
+        } else {
+            el().w(108.0)
+                .h(50.0)
+                .radius(5.0)
+                .fill(rgba(16, 20, 28, 150))
+                .border(1.0, palette::HAIRLINE_SOFT)
+        }
+    } else {
+        el().w(108.0)
+            .h(50.0)
+            .radius(5.0)
+            .fill(rgba(16, 20, 28, 150))
+            .border(1.0, palette::HAIRLINE_SOFT)
+    };
+
     let mut inner = row()
         .w_full()
-        .h(52.0)
+        .h(60.0)
         .px(12.0)
         .gap(14.0)
         .center_y()
@@ -1461,6 +1470,7 @@ fn store_ledger_row(
                 .font(typo::STORE_STAGE_NUM)
                 .color(palette::TEXT_MUTED),
         )
+        .child(thumb_el)
         .child(
             col()
                 .grow(1.0)
@@ -1570,12 +1580,12 @@ fn dossier_view(s: &AppState, gp: GamePalette) -> El {
         .key("dossier-hero-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .linear_gradient(
-            180.0,
+            104.0,
             [
-                (0.0, rgba(9, 11, 15, 148)),
-                (0.35, rgba(9, 11, 15, 205)),
-                (0.70, rgba(9, 11, 15, 238)),
-                (1.0, rgba(9, 11, 15, 250)),
+                (0.0, gp.bg_deep.alpha(0.84)),
+                (0.38, gp.bg_deep.alpha(0.68)),
+                (0.68, rgba(9, 11, 15, 108)),
+                (1.0, rgba(9, 11, 15, 168)),
             ],
         );
 
@@ -1825,45 +1835,72 @@ fn dossier_view(s: &AppState, gp: GamePalette) -> El {
             .color(palette::TEXT_SECONDARY),
         );
 
-    let mut tabs_row = row().gap(22.0).center_y();
+    let mut focus_row = row().gap(8.0).center_y();
     for (tab, lbl) in [
-        (DossierTab::Overview, "Overview & Media"),
-        (DossierTab::Reviews, "Reviews & Verdict"),
-        (DossierTab::System, "System & Runtime"),
+        (DossierTab::Overview, "Full Dossier"),
+        (DossierTab::System, "Specs & FPS First"),
+        (DossierTab::Reviews, "Reviews First"),
     ] {
         let active = s.store.dossier_tab == tab;
-        tabs_row = tabs_row.child(
-            col()
+        focus_row = focus_row.child(
+            row()
                 .key(format!("dossier-tab-{lbl}"))
-                .gap(7.0)
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(if active {
+                    gp.accent_soft
+                } else {
+                    rgba(255, 255, 255, 10)
+                })
+                .border(
+                    1.0,
+                    if active {
+                        gp.accent_border
+                    } else {
+                        palette::HAIRLINE_SOFT
+                    },
+                )
                 .hover(palette::HOVER_WHITE)
                 .on_press(move |s: &mut AppState| s.store.dossier_tab = tab)
                 .child(
                     text(lbl)
-                        .font(typo::TAB_TITLE)
+                        .font(typo::BADGE)
                         .color(if active {
-                            palette::TEXT
+                            gp.primary
                         } else {
-                            palette::TEXT_MUTED
+                            palette::TEXT_SECONDARY
                         }),
-                )
-                .child(el().w_full().h(2.0).fill(if active {
-                    gp.primary
-                } else {
-                    rgba(0, 0, 0, 0)
-                })),
+                ),
         );
     }
 
-    let tabs = col()
-        .w_full()
-        .child(tabs_row)
-        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT));
+    let overview_sec = dossier_overview_section(s, &item, extra, gp);
+    let media_sec = dossier_media_section(s, &item, extra, gp);
+    let perf_sec = dossier_perf_section(&item, extra, gp);
+    let reviews_sec = dossier_reviews_section(&item, extra, gp);
+    let specs_sec = dossier_specs_section(extra, gp);
 
-    let tab_body = match s.store.dossier_tab {
-        DossierTab::Overview => dossier_overview_tab(s, &item, extra, gp),
-        DossierTab::Reviews => dossier_reviews_tab(&item, extra, gp),
-        DossierTab::System => dossier_system_tab(&item, extra, gp),
+    let mut stack = col().w(900.0).gap(22.0);
+    stack = match s.store.dossier_tab {
+        DossierTab::Overview => stack
+            .child(overview_sec)
+            .child(media_sec)
+            .child(perf_sec)
+            .child(reviews_sec)
+            .child(specs_sec),
+        DossierTab::System => stack
+            .child(perf_sec)
+            .child(specs_sec)
+            .child(overview_sec)
+            .child(media_sec)
+            .child(reviews_sec),
+        DossierTab::Reviews => stack
+            .child(reviews_sec)
+            .child(overview_sec)
+            .child(media_sec)
+            .child(perf_sec)
+            .child(specs_sec),
     };
 
     el().key("store-dossier-root")
@@ -1876,20 +1913,25 @@ fn dossier_view(s: &AppState, gp: GamePalette) -> El {
                 .key("dossier-scroll")
                 .w_full()
                 .h_full()
-                .px(42.0)
+                .px(32.0)
                 .py(22.0)
-                .gap(16.0)
                 .scroll(ScrollSpec { stick_bottom: false })
-                .child(top_row)
-                .child(title_el)
-                .child(action_row)
-                .child(tabs)
-                .child(tab_body)
-                .child(el().w_full().h(24.0)),
+                .child(
+                    col()
+                        .w(900.0)
+                        .gap(16.0)
+                        .child(top_row)
+                        .child(title_el)
+                        .child(action_row)
+                        .child(focus_row)
+                        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+                        .child(stack)
+                        .child(el().w_full().h(28.0)),
+                ),
         )
 }
 
-fn dossier_overview_tab(
+fn dossier_overview_section(
     s: &AppState,
     item: &StoreItem,
     extra: Option<&crate::store::StoreDossierExtra>,
@@ -1900,24 +1942,25 @@ fn dossier_overview_tab(
         .filter(|d| !d.is_empty())
         .unwrap_or(&item.short_desc);
 
-    let stat_box = |label: &str, val: String, accent: rune::Color| -> El {
-        col()
-            .grow(1.0)
-            .min_w(0.0)
-            .px(12.0)
-            .py(9.0)
-            .gap(3.0)
-            .radius(8.0)
-            .fill(rgba(0, 0, 0, 74))
+    let pill = |label: &str, val: String, accent: rune::Color| -> El {
+        row()
+            .px(10.0)
+            .py(6.0)
+            .gap(7.0)
+            .center_y()
+            .radius(6.0)
+            .fill(rgba(0, 0, 0, 86))
             .border(1.0, palette::HAIRLINE_SOFT)
             .child(text(label).font(typo::BADGE).color(palette::TEXT_MUTED))
-            .child(text(val).font(typo::MONO).color(accent).truncate())
+            .child(text(val).font(typo::MONO_SM).color(accent))
     };
+
     let decision_row = row()
         .w_full()
-        .gap(10.0)
-        .child(stat_box(
-            "STEAM REVIEWS",
+        .gap(8.0)
+        .scroll_x()
+        .child(pill(
+            "REVIEWS",
             if !item.review_label.is_empty() {
                 format!("{} ({}%)", item.review_label, item.review_pct)
             } else {
@@ -1929,7 +1972,7 @@ fn dossier_overview_tab(
                 palette::TEXT
             },
         ))
-        .child(stat_box(
+        .child(pill(
             "LINUX / PROTON",
             if item.linux_native {
                 "Native Linux".into()
@@ -1947,15 +1990,15 @@ fn dossier_overview_tab(
             },
             gp.primary,
         ))
-        .child(stat_box(
-            "HOW LONG TO BEAT",
+        .child(pill(
+            "HLTB",
             extra
                 .and_then(|e| e.hltb_hours)
                 .map(|h| format!("{h:.1} hrs"))
                 .unwrap_or_else(|| "—".into()),
             palette::TEXT,
         ))
-        .child(stat_box(
+        .child(pill(
             "ANTI-CHEAT",
             extra
                 .and_then(|e| e.anticheat_note.clone())
@@ -1971,8 +2014,7 @@ fn dossier_overview_tab(
             },
         ));
 
-    // Pre-Purchase Linux Truth & Value strip (Price/hr, Historical Low, Est. Rig FPS, DRM/Launcher traps, Key features)
-    let mut intel_chips = row().w_full().gap(8.0).center_y();
+    let mut intel_chips = row().gap(8.0).center_y();
     let mut has_intel = false;
     let chip = |lbl: String, fg: rune::Color, bg: rune::Color, brd: rune::Color| -> El {
         row()
@@ -1987,18 +2029,12 @@ fn dossier_overview_tab(
     if let Some(est) = extra.and_then(|e| e.rig_estimate.as_ref()) {
         if est.native_low.is_some() {
             has_intel = true;
-            intel_chips = intel_chips.child(
-                row()
-                    .key("dossier-jump-fps")
-                    .px(10.0)
-                    .py(5.0)
-                    .radius(6.0)
-                    .fill(gp.accent_soft)
-                    .border(1.0, gp.accent_border)
-                    .hover(palette::HOVER_WHITE)
-                    .on_press(|s: &mut AppState| s.store.dossier_tab = DossierTab::System)
-                    .child(text(est.headline.clone()).font(typo::BADGE).color(gp.primary)),
-            );
+            intel_chips = intel_chips.child(chip(
+                est.headline.clone(),
+                gp.primary,
+                gp.accent_soft,
+                gp.accent_border,
+            ));
         }
     }
     if let Some(h) = extra.and_then(|e| e.hltb_hours).filter(|&h| h >= 1.0) {
@@ -2086,8 +2122,7 @@ fn dossier_overview_tab(
         }
     }
 
-    // Compact capability strip (Co-op / Split-screen / Controller / Cloud / Workshop / Genres)
-    let mut feat_chips = row().w_full().gap(6.0).center_y();
+    let mut feat_chips = row().gap(6.0).center_y();
     let mut has_feats = false;
     if let Some(e) = extra {
         for g in e.genres.iter().take(3) {
@@ -2121,7 +2156,31 @@ fn dossier_overview_tab(
         }
     }
 
-    // Optional expanded interactive screenshot lightbox (clicking any thumbnail previews it large)
+    let mut ov_col = col()
+        .w_full()
+        .gap(12.0)
+        .child(
+            text(desc.to_string())
+                .font(typo::STORE_QUOTE_LG)
+                .color(rgba(232, 236, 244, 236))
+                .wrap(),
+        )
+        .child(decision_row);
+    if has_intel {
+        ov_col = ov_col.child(el().w_full().scroll_x().scroll_edge_fade(18.0).child(intel_chips));
+    }
+    if has_feats {
+        ov_col = ov_col.child(el().w_full().scroll_x().scroll_edge_fade(18.0).child(feat_chips));
+    }
+    ov_col
+}
+
+fn dossier_media_section(
+    s: &AppState,
+    item: &StoreItem,
+    extra: Option<&crate::store::StoreDossierExtra>,
+    gp: GamePalette,
+) -> El {
     let lightbox = s.store.active_media_idx.and_then(|idx| {
         let slots = s.store.media_slots.as_ref()?;
         let shot_count = extra.map(|e| e.screenshots.len().min(4)).unwrap_or(0);
@@ -2200,7 +2259,7 @@ fn dossier_overview_tab(
                 )
                 .child(
                     el().w_full()
-                        .h(380.0)
+                        .h(420.0)
                         .radius(8.0)
                         .clip_rounded(8.0)
                         .pixels_fit(&slots[idx], SurfaceFit::Fit),
@@ -2208,18 +2267,18 @@ fn dossier_overview_tab(
         )
     });
 
-    let mut media_slit = row().gap(14.0).center_y();
+    let mut media_slit = row().gap(12.0).center_y();
     let shot_count = extra.map(|e| e.screenshots.len().min(4)).unwrap_or(0);
     for slot in 0..shot_count {
         let loaded = s.store.media_loaded[slot];
         let is_selected = s.store.active_media_idx == Some(slot);
         let mut shot_el = el()
             .key(format!("dossier-shot-{slot}"))
-            .w(310.0)
-            .h(174.0)
+            .w(214.0)
+            .h(120.0)
             .radius(6.0)
             .clip_rounded(6.0)
-            .fill(rgba(18, 22, 30, 210))
+            .fill(rgba(16, 20, 28, 210))
             .border(
                 if is_selected { 2.0 } else { 1.0 },
                 if is_selected {
@@ -2238,7 +2297,7 @@ fn dossier_overview_tab(
                 };
             });
         if let Some(ref slots) = s.store.media_slots {
-            shot_el = shot_el.pixels_fit(&slots[slot], SurfaceFit::Fill);
+            shot_el = shot_el.pixels_fit(&slots[slot], SurfaceFit::Fit);
         }
         media_slit = media_slit.child(shot_el);
     }
@@ -2247,255 +2306,65 @@ fn dossier_overview_tab(
         .and_then(|e| e.trailer_url.clone())
         .unwrap_or_else(|| item.store_url());
     let t_name = item.name.clone();
-    media_slit = media_slit.child(
-        col()
-            .key("dossier-trailer-handoff")
-            .w(210.0)
-            .h(174.0)
-            .padding(14.0)
-            .gap(8.0)
-            .center()
-            .radius(6.0)
-            .fill(rgba(0, 0, 0, 96))
-            .border(1.0, gp.accent_border)
-            .hover(gp.accent_soft)
-            .on_press(move |s: &mut AppState| {
-                s.open_target(&tr_url, &format!("{t_name} trailer"));
-            })
-            .child(svg(&icons::PLAY, 22.0, gp.primary))
-            .child(
-                text("WATCH TRAILER ↗")
-                    .font(typo::BADGE)
-                    .color(gp.primary),
-            )
-            .child(
-                text("Opens externally (0 MB video RAM)")
-                    .font(typo::MONO_SM)
-                    .color(palette::TEXT_MUTED)
-                    .wrap(),
-            ),
-    );
 
-    let mut ov_col = col()
-        .w_full()
-        .gap(14.0)
-        .child(
-            text(desc.to_string())
-                .font(typo::STORE_QUOTE_LG)
-                .color(rgba(232, 236, 244, 232))
-                .wrap(),
-        )
-        .child(decision_row);
-    if has_intel {
-        ov_col = ov_col.child(
-            el().w_full()
-                .scroll_x()
-                .scroll_edge_fade(18.0)
-                .child(intel_chips),
-        );
-    }
-    if has_feats {
-        ov_col = ov_col.child(
-            el().w_full()
-                .scroll_x()
-                .scroll_edge_fade(18.0)
-                .child(feat_chips),
-        );
-    }
-    if let Some(lb) = lightbox {
-        ov_col = ov_col.child(lb);
-    }
-    ov_col.child(
-        col()
+    let mut out = col().w_full().gap(10.0);
+    out = out.child(
+        row()
             .w_full()
-            .gap(8.0)
+            .justify_between()
+            .center_y()
             .child(
                 row()
                     .gap(6.0)
                     .center_y()
                     .child(svg(&icons::SLASH, 11.0, gp.primary))
                     .child(
-                        text("MEDIA SLIT · CLICK ANY CAPTURE TO EXPAND")
+                        text("MEDIA CAPTURES · CLICK TO EXPAND")
                             .font(typo::STORE_STAGE_NUM)
                             .color(palette::TEXT_MUTED),
                     ),
             )
             .child(
-                el().key("dossier-media-slit-scroll")
-                    .w_full()
-                    .scroll_x()
-                    .scroll_edge_fade(28.0)
-                    .child(media_slit),
+                row()
+                    .key("dossier-trailer-handoff")
+                    .px(10.0)
+                    .py(5.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(rgba(0, 0, 0, 96))
+                    .border(1.0, gp.accent_border)
+                    .hover(gp.accent_soft)
+                    .on_press(move |s: &mut AppState| {
+                        s.open_target(&tr_url, &format!("{t_name} trailer"));
+                    })
+                    .child(svg(&icons::PLAY, 11.0, gp.primary))
+                    .child(
+                        text("WATCH TRAILER ↗")
+                            .font(typo::BADGE)
+                            .color(gp.primary),
+                    ),
             ),
+    );
+    if let Some(lb) = lightbox {
+        out = out.child(lb);
+    }
+    out.child(
+        el().key("dossier-media-slit-scroll")
+            .w_full()
+            .scroll_x()
+            .scroll_edge_fade(20.0)
+            .child(media_slit),
     )
 }
 
-fn dossier_reviews_tab(
+fn dossier_perf_section(
     item: &StoreItem,
     extra: Option<&crate::store::StoreDossierExtra>,
     gp: GamePalette,
 ) -> El {
-    let mut cards = row().w_full().gap(16.0);
-    cards = cards.child(
-        col()
-            .grow(1.0)
-            .padding(18.0)
-            .gap(6.0)
-            .radius(10.0)
-            .fill(rgba(0, 0, 0, 78))
-            .border(1.0, palette::HAIRLINE_SOFT)
-            .child(
-                text("COMMUNITY CONSENSUS")
-                    .font(typo::BADGE)
-                    .color(palette::TEXT_MUTED),
-            )
-            .child(
-                text(if item.review_pct > 0 {
-                    format!("{}% POSITIVE", item.review_pct)
-                } else {
-                    "NO SCORE YET".into()
-                })
-                .font(typo::STORE_COUNTER)
-                .color(if item.review_pct >= 80 {
-                    palette::PLAYABLE_GREEN
-                } else {
-                    gp.primary
-                }),
-            )
-            .child(
-                text(format!(
-                    "{} across {} verified Steam reviews.",
-                    if item.review_label.is_empty() {
-                        "Unrated"
-                    } else {
-                        &item.review_label
-                    },
-                    format_commas(item.review_count)
-                ))
-                .font(typo::STORE_QUOTE)
-                .color(palette::TEXT_SECONDARY)
-                .wrap(),
-            ),
-    );
+    let mut out = col().w_full().gap(10.0);
 
-    if let Some(mc) = extra.and_then(|e| e.metacritic) {
-        cards = cards.child(
-            col()
-                .w(210.0)
-                .padding(18.0)
-                .gap(6.0)
-                .radius(10.0)
-                .fill(rgba(0, 0, 0, 78))
-                .border(1.0, palette::HAIRLINE_SOFT)
-                .child(
-                    text("METACRITIC")
-                        .font(typo::BADGE)
-                        .color(palette::TEXT_MUTED),
-                )
-                .child(
-                    text(format!("{mc} / 100"))
-                        .font(typo::STORE_COUNTER)
-                        .color(gp.primary),
-                )
-                .child(
-                    text("Press aggregate score")
-                        .font(typo::MONO_SM)
-                        .color(palette::TEXT_MUTED),
-                ),
-        );
-    }
-
-    let url = format!("{}#app_reviews_hash", item.store_url());
-    col()
-        .w_full()
-        .gap(14.0)
-        .child(cards)
-        .child(
-            row()
-                .key("dossier-open-reviews-web")
-                .px(14.0)
-                .py(8.0)
-                .gap(7.0)
-                .center_y()
-                .radius(7.0)
-                .fill(rgba(255, 255, 255, 12))
-                .border(1.0, palette::HAIRLINE_SOFT)
-                .hover(palette::HOVER_WHITE)
-                .on_press(move |s: &mut AppState| s.open_target(&url, "Steam user reviews"))
-                .child(
-                    text("READ FULL USER REVIEWS ON STEAM")
-                        .font(typo::BADGE)
-                        .color(palette::TEXT),
-                )
-                .child(svg(&icons::EXTERNAL, 12.0, palette::TEXT)),
-        )
-}
-
-/// 2-Column Monospaced Technical Ledger (OS, Processor, Memory, Graphics, DirectX, Storage + Proton/Deck).
-fn dossier_system_tab(
-    item: &StoreItem,
-    extra: Option<&crate::store::StoreDossierExtra>,
-    gp: GamePalette,
-) -> El {
-    let min_specs = extra.map(|e| e.pc_min_specs.as_slice()).unwrap_or(&[]);
-    let rec_specs = extra.map(|e| e.pc_rec_specs.as_slice()).unwrap_or(&[]);
-    let lx_specs = extra.map(|e| e.linux_min_specs.as_slice()).unwrap_or(&[]);
-
-    let render_ledger = |title: &str, rows: &[(String, String)]| -> El {
-        let mut c = col()
-            .grow(1.0)
-            .min_w(0.0)
-            .padding(14.0)
-            .gap(4.0)
-            .radius(9.0)
-            .fill(rgba(0, 0, 0, 74))
-            .border(1.0, palette::HAIRLINE_SOFT)
-            .child(
-                text(title)
-                    .font(typo::STORE_STAGE_NUM)
-                    .color(gp.primary),
-            );
-        if rows.is_empty() {
-            c = c.child(
-                text("No structured requirements published by developer.")
-                    .font(typo::MONO_SM)
-                    .color(palette::TEXT_MUTED),
-            );
-        } else {
-            for (k, v) in rows {
-                c = c.child(
-                    col()
-                        .w_full()
-                        .child(
-                            row()
-                                .w_full()
-                                .py(4.0)
-                                .gap(10.0)
-                                .child(
-                                    text(k.to_uppercase())
-                                        .w(110.0)
-                                        .font(typo::BADGE)
-                                        .color(palette::TEXT_MUTED),
-                                )
-                                .child(
-                                    text(v.clone())
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .font(typo::MONO_SM)
-                                        .color(palette::TEXT)
-                                        .wrap(),
-                                ),
-                        )
-                        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT)),
-                );
-            }
-        }
-        c
-    };
-
-    let mut out = col().w_full().gap(14.0);
-
-    // Performance & Hardware Fit (Valve Live Telemetry -> Local Rig Scaling Estimate)
     if let Some(est) = extra.and_then(|e| e.rig_estimate.as_ref()) {
         use crate::perf_est::FitStatus;
         let fit_color = |st: FitStatus| match st {
@@ -2572,7 +2441,6 @@ fn dossier_system_tab(
                     ),
             );
 
-        // Mini Valve Deck 5-FPS histogram bar strip (from live GetGameFrameRateStats)
         let mut hist_strip = row().gap(3.0).items_end().h(38.0);
         if let Some(deck) = extra
             .and_then(|e| e.valve_fps.as_ref())
@@ -2609,7 +2477,7 @@ fn dossier_system_tab(
                 .padding(16.0)
                 .gap(10.0)
                 .radius(10.0)
-                .fill(rgba(0, 0, 0, 86))
+                .fill(rgba(0, 0, 0, 90))
                 .border(1.0, gp.accent_border)
                 .child(
                     row()
@@ -2679,16 +2547,6 @@ fn dossier_system_tab(
         );
     }
 
-    if !lx_specs.is_empty() {
-        out = out.child(render_ledger("NATIVE LINUX SPECIFICATION", lx_specs));
-    }
-    out = out.child(
-        row()
-            .w_full()
-            .gap(14.0)
-            .child(render_ledger("MINIMUM SPECIFICATION", min_specs))
-            .child(render_ledger("RECOMMENDED SPECIFICATION", rec_specs)),
-    );
     if let Some(dc) = extra.and_then(|e| e.deck_compat.as_ref()) {
         let shim_note = if let Some(reason) = dc.shim_block_reason() {
             format!("Requires Official Steam ({reason})")
@@ -2717,6 +2575,163 @@ fn dossier_system_tab(
                 .child(text(shim_note).font(typo::MONO_SM).color(palette::TEXT)),
         );
     }
+    out
+}
+
+fn dossier_reviews_section(
+    item: &StoreItem,
+    extra: Option<&crate::store::StoreDossierExtra>,
+    gp: GamePalette,
+) -> El {
+    let url = format!("{}#app_reviews_hash", item.store_url());
+    let mut header_row = row().w_full().gap(12.0).center_y().justify_between().child(
+        row()
+            .gap(16.0)
+            .center_y()
+            .child(
+                col()
+                    .gap(2.0)
+                    .child(
+                        text("COMMUNITY CONSENSUS")
+                            .font(typo::BADGE)
+                            .color(palette::TEXT_MUTED),
+                    )
+                    .child(
+                        text(if item.review_pct > 0 {
+                            format!(
+                                "{}% POSITIVE  ·  {} ({})",
+                                item.review_pct,
+                                if item.review_label.is_empty() {
+                                    "Rated"
+                                } else {
+                                    &item.review_label
+                                },
+                                format_commas(item.review_count)
+                            )
+                        } else {
+                            "NO STEAM SCORE YET".into()
+                        })
+                        .font(typo::MONO)
+                        .color(if item.review_pct >= 80 {
+                            palette::PLAYABLE_GREEN
+                        } else {
+                            gp.primary
+                        }),
+                    ),
+            ),
+    );
+    if let Some(mc) = extra.and_then(|e| e.metacritic) {
+        header_row = header_row.child(
+            col()
+                .gap(2.0)
+                .child(
+                    text("METACRITIC")
+                        .font(typo::BADGE)
+                        .color(palette::TEXT_MUTED),
+                )
+                .child(
+                    text(format!("{mc} / 100"))
+                        .font(typo::MONO)
+                        .color(gp.primary),
+                ),
+        );
+    }
+    header_row = header_row.child(
+        row()
+            .key("dossier-open-reviews-web")
+            .px(12.0)
+            .py(7.0)
+            .gap(7.0)
+            .center_y()
+            .radius(7.0)
+            .fill(rgba(255, 255, 255, 12))
+            .border(1.0, palette::HAIRLINE_SOFT)
+            .hover(palette::HOVER_WHITE)
+            .on_press(move |s: &mut AppState| s.open_target(&url, "Steam user reviews"))
+            .child(
+                text("READ REVIEWS ON STEAM")
+                    .font(typo::BADGE)
+                    .color(palette::TEXT),
+            )
+            .child(svg(&icons::EXTERNAL, 11.0, palette::TEXT)),
+    );
+
+    col()
+        .w_full()
+        .padding(14.0)
+        .radius(9.0)
+        .fill(rgba(0, 0, 0, 78))
+        .border(1.0, palette::HAIRLINE_SOFT)
+        .child(header_row)
+}
+
+/// Vertical Monospaced Technical Ledger (Linux, Minimum, Recommended stacked one above another).
+fn dossier_specs_section(
+    extra: Option<&crate::store::StoreDossierExtra>,
+    gp: GamePalette,
+) -> El {
+    let min_specs = extra.map(|e| e.pc_min_specs.as_slice()).unwrap_or(&[]);
+    let rec_specs = extra.map(|e| e.pc_rec_specs.as_slice()).unwrap_or(&[]);
+    let lx_specs = extra.map(|e| e.linux_min_specs.as_slice()).unwrap_or(&[]);
+
+    let render_ledger = |title: &str, rows: &[(String, String)]| -> El {
+        let mut c = col()
+            .w_full()
+            .padding(14.0)
+            .gap(4.0)
+            .radius(9.0)
+            .fill(rgba(0, 0, 0, 76))
+            .border(1.0, palette::HAIRLINE_SOFT)
+            .child(
+                text(title)
+                    .font(typo::STORE_STAGE_NUM)
+                    .color(gp.primary),
+            );
+        if rows.is_empty() {
+            c = c.child(
+                text("No structured requirements published by developer.")
+                    .font(typo::MONO_SM)
+                    .color(palette::TEXT_MUTED),
+            );
+        } else {
+            for (k, v) in rows {
+                c = c.child(
+                    col()
+                        .w_full()
+                        .child(
+                            row()
+                                .w_full()
+                                .py(4.0)
+                                .gap(12.0)
+                                .child(
+                                    text(k.to_uppercase())
+                                        .w(120.0)
+                                        .font(typo::BADGE)
+                                        .color(palette::TEXT_MUTED),
+                                )
+                                .child(
+                                    text(v.clone())
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .font(typo::MONO_SM)
+                                        .color(palette::TEXT)
+                                        .wrap(),
+                                ),
+                        )
+                        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT)),
+                );
+            }
+        }
+        c
+    };
+
+    let mut out = col().w_full().gap(12.0);
+    if !lx_specs.is_empty() {
+        out = out.child(render_ledger("NATIVE LINUX SPECIFICATION", lx_specs));
+    }
+    out = out
+        .child(render_ledger("MINIMUM SPECIFICATION", min_specs))
+        .child(render_ledger("RECOMMENDED SPECIFICATION", rec_specs));
     out
 }
 

@@ -466,6 +466,11 @@ pub fn is_filtered_tool(name: &str) -> bool {
         || low.contains("proton experimental")
         || low.contains("proton hotfix")
         || low.contains("steam controller configs")
+        || low.ends_with(" dedicated server")
+        || low.ends_with(" server")
+        || low.ends_with(" toolkit")
+        || low.contains("creation kit")
+        || low.ends_with(" sdk")
 }
 
 /// Scan all installed `appmanifest_*.acf` files across every Steam library folder.
