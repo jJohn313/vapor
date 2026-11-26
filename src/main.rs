@@ -3,10 +3,11 @@ mod icons;
 mod launch_opts;
 mod model;
 mod steam;
+mod store;
 mod theme;
 mod ui;
 
-use model::{AppState, DetailTab, ViewTier};
+use model::{AppMode, AppState, DetailTab, ViewTier};
 use rune::{AppSpec, Key, KeyEvent, Tx, Waker};
 use std::time::Duration;
 
@@ -19,7 +20,12 @@ fn setup_background_api(s: &mut AppState, waker: Waker) {
 }
 
 fn on_poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
-    let changed = s.tick(t);
+    let mut changed = s.tick(t);
+
+    if let Some(y) = s.store.pending_scroll_y.take() {
+        tx.scroll_to_y("store-landing-scroll", y);
+        changed = true;
+    }
 
     // Compute exact remaining time until the next 60 FPS Aurora frame so mouse/hover events
     // never push or jitter the animation cadence on high-refresh monitors.
@@ -32,6 +38,36 @@ fn on_poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
 fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.focused().is_some() && !matches!(ev.key, Key::Escape) {
         return false;
+    }
+
+    if s.app_mode == AppMode::Store {
+        match &ev.key {
+            Key::Escape => {
+                if s.store.search_open {
+                    s.store.search_open = false;
+                    if s.store.view == store::StoreView::Search {
+                        s.store.view = store::StoreView::Landing;
+                    }
+                } else {
+                    s.store_back();
+                }
+                return true;
+            }
+            Key::Text(ch) if ch == "/" => {
+                s.store.search_open = true;
+                s.store.search_input.focused = true;
+                return true;
+            }
+            Key::Left if s.store.view == store::StoreView::Landing => {
+                s.store_cycle_spotlight(-1);
+                return true;
+            }
+            Key::Right if s.store.view == store::StoreView::Landing => {
+                s.store_cycle_spotlight(1);
+                return true;
+            }
+            _ => return false,
+        }
     }
 
     match ev.key {
@@ -352,6 +388,67 @@ fn main() {
             }
             s.wizard_select_choice(Some(0));
         }),
+        ("store-landing", |s| {
+            s.app_mode = AppMode::Store;
+            let fp = store::fetch_store_frontpage();
+            s.hydrate_store_frontpage_sync(fp);
+            s.hydrate_store_art_sync();
+        }),
+        ("store-deals", |s| {
+            s.app_mode = AppMode::Store;
+            let fp = store::fetch_store_frontpage();
+            s.hydrate_store_frontpage_sync(fp);
+            s.store.hovered_deal_slot = Some(1);
+            s.hydrate_store_art_sync();
+            s.store_jump_section(1);
+        }),
+        ("store-pulse", |s| {
+            s.app_mode = AppMode::Store;
+            let fp = store::fetch_store_frontpage();
+            s.hydrate_store_frontpage_sync(fp);
+            s.store.hovered_pulse_idx = Some(0);
+            s.hydrate_store_art_sync();
+            s.store_jump_section(2);
+        }),
+        ("store-dossier", |s| {
+            s.app_mode = AppMode::Store;
+            let fp = store::fetch_store_frontpage();
+            let cc = fp.country_code.clone();
+            let chosen = fp
+                .spotlights
+                .first()
+                .or_else(|| fp.weekly_deals.first())
+                .cloned();
+            s.hydrate_store_frontpage_sync(fp);
+            if let Some(item) = chosen {
+                let extra = store::fetch_store_dossier(item.appid, &item.name, &cc);
+                s.store.view = store::StoreView::Dossier;
+                s.store.dossier_item = Some(item);
+                s.store.dossier_extra = Some(extra);
+                s.store.dossier_loading = false;
+                s.hydrate_store_art_sync();
+            }
+        }),
+        ("store-dossier-system", |s| {
+            s.app_mode = AppMode::Store;
+            let fp = store::fetch_store_frontpage();
+            let cc = fp.country_code.clone();
+            let chosen = fp
+                .spotlights
+                .first()
+                .or_else(|| fp.weekly_deals.first())
+                .cloned();
+            s.hydrate_store_frontpage_sync(fp);
+            if let Some(item) = chosen {
+                let extra = store::fetch_store_dossier(item.appid, &item.name, &cc);
+                s.store.view = store::StoreView::Dossier;
+                s.store.dossier_tab = store::DossierTab::System;
+                s.store.dossier_item = Some(item);
+                s.store.dossier_extra = Some(extra);
+                s.store.dossier_loading = false;
+                s.hydrate_store_art_sync();
+            }
+        }),
     ];
 
     rune::run(AppSpec::<AppState> {
@@ -629,6 +726,29 @@ mod tests {
         let rdx = launch_opts::parse_renodx_mods_md(md);
         assert!(rdx.iter().any(|(k, s)| k == "cyberpunk 2077" && s == "RenoDX HDR"));
         assert!(rdx.iter().any(|(k, s)| k == "elden ring" && s == "RenoDX HDR (WIP)"));
+    }
+
+    #[test]
+    fn store_browse_most_played_and_html_req_parsers() {
+        let browse = r#"{"response":{"store_items":[{"appid":814380,"name":"Sekiro","is_free":false,"basic_info":{"short_description":"Carve your own path.","developers":[{"name":"FromSoftware"}]},"reviews":{"summary_filtered":{"review_count":263274,"percent_positive":95,"review_score_label":"Overwhelmingly Positive"}},"platforms":{"windows":true,"linux":false,"steam_deck_compat_category":3},"release":{"steam_release_date":1553187600},"best_purchase_option":{"final_price_in_cents":"2995","original_price_in_cents":"5990","discount_pct":50,"formatted_final_price":"CHF 29.95","formatted_original_price":"CHF 59.90"},"assets":{"asset_url_format":"steam/apps/814380/${FILENAME}","library_hero":"library_hero.jpg","library_capsule":"library_600x900.jpg","header":"header.jpg"}}]}}"#;
+        let items = store::parse_store_browse_items_json(browse);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].appid, 814380);
+        assert_eq!(items[0].developer, "FromSoftware");
+        assert_eq!(items[0].discount_pct, 50);
+        assert_eq!(items[0].review_pct, 95);
+        assert_eq!(items[0].deck_badge(), Some("Deck: Verified"));
+        assert!(items[0].capsule_2x3_url.contains("library_600x900.jpg"));
+
+        let mp = r#"{"response":{"ranks":[{"rank":1,"appid":730,"peak_in_game":1207614},{"rank":2,"appid":570,"peak_in_game":756213}]}}"#;
+        let ranks = store::parse_most_played_json(mp);
+        assert_eq!(ranks, vec![(730, 1207614), (570, 756213)]);
+
+        let req_html = r#"<strong>Minimum:</strong><br><ul class="bb_ul"><li><strong>OS:</strong> Windows 10 64-bit</li><li><strong>Processor:</strong> Intel Core i5-2500K</li><li><strong>Memory:</strong> 8 GB RAM</li><li><strong>Graphics:</strong> NVIDIA GeForce GTX 970</li><li><strong>Storage:</strong> 25 GB available space</li></ul>"#;
+        let ledger = store::parse_steam_req_html(req_html);
+        assert_eq!(ledger.len(), 5);
+        assert_eq!(ledger[0], ("OS".into(), "Windows 10 64-bit".into()));
+        assert_eq!(ledger[4], ("Storage".into(), "25 GB available space".into()));
     }
 
     #[test]

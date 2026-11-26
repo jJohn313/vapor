@@ -11,6 +11,12 @@ pub const BANNER_W: u32 = 1280;
 pub const BANNER_H: u32 = 414;
 pub const LOGO_W: u32 = 640;
 pub const LOGO_H: u32 = 260;
+/// Store Stage 02 vertical 2:3 plate slot dimensions: 4 slots (300x450) pack into ONE 1024x1024 atlas page.
+pub const PLATE_W: u32 = 300;
+pub const PLATE_H: u32 = 450;
+/// Store Dossier 16:9 screenshot Media Slit slot dimensions: 4 slots (480x270) fit inside half of ONE 1024x1024 page.
+pub const MEDIA_W: u32 = 480;
+pub const MEDIA_H: u32 = 270;
 
 /// Return freed glibc heap pages (from temporary 4K PNG decodes) back to the Linux kernel.
 pub fn release_freed_heap_to_os() {
@@ -714,4 +720,96 @@ fn generate_banner_raw(palette: [[u8; 3]; 3], seed: u32) -> Vec<u8> {
 #[inline]
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+/// Decode Store hero bytes (JPEG/PNG/WebP) into fixed `BANNER_W x BANNER_H` RGBA + 3-hue Matugen palette.
+pub fn decode_store_hero_bytes(
+    bytes: &[u8],
+    fallback_colors: [[u8; 3]; 3],
+) -> Option<(Vec<u8>, GamePalette)> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let sized = if img.dimensions() == (BANNER_W, BANNER_H) {
+        img
+    } else {
+        img.resize_to_fill(BANNER_W, BANNER_H, image::imageops::FilterType::Triangle)
+    };
+    let rgba = sized.to_rgba8();
+    let palette = extract_matugen_palette_rgba(&rgba, fallback_colors);
+    Some((rgba.into_raw(), palette))
+}
+
+/// Decode transparent Store logo bytes centered onto fixed `LOGO_W x LOGO_H` transparent RGBA canvas.
+pub fn decode_store_logo_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let scale = (LOGO_W as f32 / w as f32).min(LOGO_H as f32 / h as f32).min(1.0);
+    let tw = ((w as f32 * scale).round() as u32).clamp(1, LOGO_W);
+    let th = ((h as f32 * scale).round() as u32).clamp(1, LOGO_H);
+    let resized = img
+        .resize_exact(tw, th, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    let mut canvas = vec![0u8; (LOGO_W * LOGO_H * 4) as usize];
+    let ox = 0u32; // Left-aligned logo sits cleanly above left typographic block
+    let oy = (LOGO_H - th) / 2;
+    for y in 0..th {
+        let src_off = (y * tw * 4) as usize;
+        let dst_off = (((oy + y) * LOGO_W + ox) * 4) as usize;
+        let row_bytes = (tw * 4) as usize;
+        canvas[dst_off..dst_off + row_bytes].copy_from_slice(&resized.as_raw()[src_off..src_off + row_bytes]);
+    }
+    Some(canvas)
+}
+
+/// Decode Store 2:3 vertical plate bytes into exact `PLATE_W x PLATE_H` (300x450) RGBA.
+pub fn decode_store_plate_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let sized = if img.dimensions() == (PLATE_W, PLATE_H) {
+        img
+    } else {
+        img.resize_to_fill(PLATE_W, PLATE_H, image::imageops::FilterType::Triangle)
+    };
+    Some(sized.to_rgba8().into_raw())
+}
+
+/// Decode Store 16:9 screenshot bytes into exact `MEDIA_W x MEDIA_H` (480x270) RGBA.
+pub fn decode_store_media_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let sized = if img.dimensions() == (MEDIA_W, MEDIA_H) {
+        img
+    } else {
+        img.resize_to_fill(MEDIA_W, MEDIA_H, image::imageops::FilterType::Triangle)
+    };
+    Some(sized.to_rgba8().into_raw())
+}
+
+/// Dark atmospheric placeholder for fixed-size Store `Pixels` slots while artwork streams in.
+pub fn make_store_placeholder_rgba(w: u32, h: u32, seed: u32) -> Vec<u8> {
+    let c0 = [
+        (16 + (seed.wrapping_mul(29) % 14)) as u8,
+        (18 + (seed.wrapping_mul(17) % 14)) as u8,
+        (24 + (seed.wrapping_mul(43) % 18)) as u8,
+    ];
+    let c1 = [
+        (30 + (seed.wrapping_mul(53) % 34)) as u8,
+        (34 + (seed.wrapping_mul(37) % 32)) as u8,
+        (46 + (seed.wrapping_mul(61) % 38)) as u8,
+    ];
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    let inv_w = 1.0 / (w.max(1) as f32);
+    let inv_h = 1.0 / (h.max(1) as f32);
+    for y in 0..h {
+        let v = y as f32 * inv_h;
+        for x in 0..w {
+            let u = x as f32 * inv_w;
+            let k = (u * 0.45 + (1.0 - v) * 0.55).clamp(0.0, 1.0);
+            out.push(lerp(c0[0] as f32, c1[0] as f32, k) as u8);
+            out.push(lerp(c0[1] as f32, c1[1] as f32, k) as u8);
+            out.push(lerp(c0[2] as f32, c1[2] as f32, k) as u8);
+            out.push(255);
+        }
+    }
+    out
 }

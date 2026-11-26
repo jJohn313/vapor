@@ -37,11 +37,11 @@ A lightweight, native Rust/GPU alternative to the Chromium Steam client (~125 MB
 
 ## Upcoming Major Milestones
 
-### Milestone 2 — Minimal Anti-Clutter Store Page
-- [ ] Top navigation switch (`Library | Store`) reusing existing Matugen Aurora, fixed-size hero/logo GPU slots, and Detail card layout (**RAM budget: ~0 MB extra — never allocate per-card `Pixels` handles!**).
-- [ ] Focused landing view: **Search**, **Top Sellers**, **Weekly Deals / Specials**, and synced **Steam Wishlist** (`IWishlistService/GetWishlist/v1/`).
-- [ ] Inline decision badges on every store card: ProtonDB tier, HowLongToBeat hours, AreWeAntiCheatYet status, and discount %.
-- [ ] **Browser-Only Checkout Handoff**: Clicking Buy / Add to Cart opens Steam's official store checkout in the system browser (zero payment/credential handling inside `steam-rust`).
+### Milestone 2 — Minimal Anti-Clutter Store Page (Completed)
+- [x] Top navigation switch (`LIBRARY // STORE`) reusing existing Matugen Aurora, fixed-size hero/logo GPU slots (`0 MB` extra) + 4 fixed `300×450` Weekly Deals plate slots (1 atlas page) + 4 fixed `480×270` Dossier Media Slit slots (zero `ImageAtlas` leaks, single persistent Store art worker + `malloc_trim(0)`).
+- [x] Smooth continuous 3-stage editorial Landing view with clickable right-edge `01 / 02 / 03` sentinel: **01 Spotlight** (diagonal `108°` scrim + `.clip_fade` hero bleed + `< 1/4 >`), **02 Weekly Deals** (4 staggered 2:3 plates with hover-straightening micro-tilt, sibling dimming, and `< 1–4 / N >` paging), and **03 Live Pulse** (giant concurrent counter + `LIVE PLAYERS | TOP SELLERS | NEW & TRENDING` + ambient hover backdrop).
+- [x] 4-Voice Editorial Typography (`Outfit` Display, `Spectral` / `Cormorant Garamond` Serif hooks, `Iosevka` tabular prices & counters, `JetBrainsMono` telemetry) + subtle slanted SVG slash & discount ribbon motifs.
+- [x] Dedicated **`/` Search**, synced **Steam Wishlist + local Watchlist** (`IWishlistService/GetWishlist/v1/` + `~/.config/steam-rust/watchlist.tsv` with private-profile fallback), **Owned-Game detection** (`IN LIBRARY — OPEN`), and **Archival Dossier** view (`Overview & Media`, `Reviews & Verdict`, 2-column parsed HTML `System & Runtime` Technical Ledger) with inline ProtonDB / Deck / HLTB / AWACY / RenoDX badges and honest **Browser-Only Checkout & Trailer Handoff**.
 
 ### Milestone 3 — Cross-Platform (Windows Support)
 - [ ] Split platform-specific discovery, disk enumeration, and process/shim launching into `src/platform/linux.rs` and `src/platform/windows.rs`.

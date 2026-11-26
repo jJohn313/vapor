@@ -133,7 +133,12 @@ pub mod typo {
 
     const DISPLAY_FAM: Family = Family::Named("Outfit, URW Gothic, Inter, Noto Sans, Sans");
     const SANS_FAM: Family = Family::Named("Inter, Noto Sans, Sans");
-    const MONO_FAM: Family = Family::Named("JetBrainsMono Nerd Font, Iosevka, ui-monospace, Monospace");
+    const SERIF_FAM: Family =
+        Family::Named("Spectral, Cormorant Garamond, Liberation Serif, DejaVu Serif, Serif");
+    const NUM_FAM: Family =
+        Family::Named("Iosevka, Nimbus Sans Narrow, DejaVu Sans Condensed, Inter, Sans");
+    const MONO_FAM: Family =
+        Family::Named("JetBrainsMono Nerd Font, Iosevka, ui-monospace, Monospace");
 
     pub const HERO_DISPLAY: TextStyle = TextStyle::new(38.0, 750.0).family(DISPLAY_FAM).tracking(-0.4);
     pub const DETAIL_DISPLAY: TextStyle = TextStyle::new(42.0, 780.0).family(DISPLAY_FAM).tracking(-0.5);
@@ -149,4 +154,13 @@ pub mod typo {
     pub const MONO_SM: TextStyle = TextStyle::new(12.0, 500.0).family(MONO_FAM);
     pub const CTA_LARGE: TextStyle = TextStyle::new(16.0, 700.0).family(DISPLAY_FAM).tracking(0.2);
     pub const BUTTON: TextStyle = TextStyle::new(14.0, 630.0).family(SANS_FAM);
+
+    // 4-Voice Store Monograph Typography
+    pub const STORE_HERO: TextStyle = TextStyle::new(36.0, 760.0).family(DISPLAY_FAM).tracking(-0.45);
+    pub const STORE_QUOTE: TextStyle = TextStyle::new(16.0, 430.0).family(SERIF_FAM).lh(24.0);
+    pub const STORE_QUOTE_LG: TextStyle = TextStyle::new(17.5, 430.0).family(SERIF_FAM).lh(26.0);
+    pub const STORE_PRICE: TextStyle = TextStyle::new(22.0, 700.0).family(NUM_FAM).tracking(0.35);
+    pub const STORE_PRICE_SM: TextStyle = TextStyle::new(15.5, 660.0).family(NUM_FAM).tracking(0.25);
+    pub const STORE_COUNTER: TextStyle = TextStyle::new(42.0, 720.0).family(NUM_FAM).tracking(-0.5);
+    pub const STORE_STAGE_NUM: TextStyle = TextStyle::new(11.5, 700.0).family(MONO_FAM).tracking(1.3);
 }

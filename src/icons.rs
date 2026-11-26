@@ -117,3 +117,39 @@ pub static GLOBE: Icon = Icon {
     view: 16.0,
     body: r#"<circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.35"/><ellipse cx="8" cy="8" rx="2.4" ry="5.8" stroke="currentColor" stroke-width="1.35"/><path d="M2.4 8H13.6" stroke="currentColor" stroke-width="1.35"/>"#,
 };
+
+pub static SLASH: Icon = Icon {
+    name: "slash",
+    view: 16.0,
+    body: r#"<path d="M6.2 13.4L9.8 2.6M10.2 13.4L13.8 2.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
+
+pub static BOOKMARK: Icon = Icon {
+    name: "bookmark",
+    view: 16.0,
+    body: r#"<path d="M4.2 2.4H11.8V13.8L8 11.1L4.2 13.8V2.4Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#,
+};
+
+pub static BOOKMARK_FILL: Icon = Icon {
+    name: "bookmark-fill",
+    view: 16.0,
+    body: r#"<path d="M4.2 2.4H11.8V13.8L8 11.1L4.2 13.8V2.4Z" fill="currentColor"/>"#,
+};
+
+pub static CHEVRON_LEFT: Icon = Icon {
+    name: "chevron-left",
+    view: 16.0,
+    body: r#"<path d="M10.2 3.4L5.6 8L10.2 12.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static CHEVRON_RIGHT: Icon = Icon {
+    name: "chevron-right",
+    view: 16.0,
+    body: r#"<path d="M5.8 3.4L10.4 8L5.8 12.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static DISCOUNT_TAG: Icon = Icon {
+    name: "discount-tag",
+    view: 24.0,
+    body: r#"<polygon points="4,2 24,2 20,22 0,22" fill="currentColor"/>"#,
+};

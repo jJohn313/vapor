@@ -1,3 +1,4 @@
+pub mod store;
 pub mod tier1;
 pub mod tier2;
 pub mod top_bar;
@@ -7,15 +8,18 @@ use crate::icons::{self, svg};
 use crate::launch_opts::{
     GuideGoal, SuggestionCategory, WizardStep, analyze_draft_diagnostics, compose_launch_string,
 };
-use crate::model::{AppState, ViewTier, WizardPhase};
+use crate::model::{AppMode, AppState, ViewTier, WizardPhase};
 use crate::theme::{GamePalette, palette, rgba, typo};
 use rune::{Cx, El, ScrollSpec, SurfaceFit, col, el, row, spacer, text, text_input};
 
 pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
-    let gp = s.selected_game().palette;
-    let stage = match s.tier {
-        ViewTier::Tier1 => tier1::view(s),
-        ViewTier::Tier2 => tier2::view(s),
+    let gp = s.active_palette();
+    let stage = match s.app_mode {
+        AppMode::Library => match s.tier {
+            ViewTier::Tier1 => tier1::view(s),
+            ViewTier::Tier2 => tier2::view(s),
+        },
+        AppMode::Store => store::view(s),
     };
 
     // 3-Color Matugen Aurora backdrop layer (shared across the entire window)

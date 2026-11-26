@@ -77,7 +77,18 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
                         .fill(gp.tertiary)
                         .motion(Spring::new(0.4, 0.2)),
                 )
-                .child(text("STEAM").font(typo::LABEL).color(palette::TEXT)),
+                .child(text("LIBRARY").font(typo::LABEL).color(palette::TEXT))
+                .child(svg(&icons::SLASH, 10.0, palette::HAIRLINE))
+                .child(
+                    row()
+                        .key("nav-open-store")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .hover(gp.accent_soft)
+                        .on_press(|s: &mut AppState| s.open_store())
+                        .child(text("STORE").font(typo::LABEL).color(palette::TEXT_MUTED)),
+                ),
         )
         .child(
             row()
