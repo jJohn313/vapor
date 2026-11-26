@@ -5,8 +5,9 @@ use crate::store::{
 };
 use crate::theme::{GamePalette, palette, rgba, typo};
 use rune::{
-    El, ScrollSpec, Spring, SurfaceFit, Tx, col, el, row, text, text_input,
+    El, ScrollPos, ScrollSpec, Spring, SurfaceFit, Tx, col, el, row, text, text_input,
 };
+use std::sync::atomic::Ordering;
 
 pub fn view(s: &AppState) -> El {
     let gp = s.active_palette();
@@ -323,11 +324,17 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
     let owned = s.is_owned_appid(item.appid);
     let in_wl = s.store_in_watchlist(item.appid);
 
-    // Centered sharp uncropped 3.09:1 Spotlight art (edges pre-feathered cleanly into Aurora)
-    let hero_center = el()
-        .key("store-spot-hero-bg")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .pixels_fit(&s.active_banner, SurfaceFit::Fit);
+    // Centered sharp uncropped 3.09:1 Spotlight art (only once this Store item's banner is loaded;
+    // prevents Library art or a prior Store title from bleeding through on transition)
+    let hero_center = if s.store.loaded_backdrop_appid == item.appid {
+        el().key("store-spot-hero-bg")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .pixels_fit(&s.active_banner, SurfaceFit::Fit)
+    } else {
+        el().key("store-spot-hero-bg")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .fill(gp.bg_deep)
+    };
 
     let diagonal_scrim = el()
         .key("store-spot-diag-scrim")
@@ -1267,6 +1274,7 @@ fn wishlist_view(s: &AppState, gp: GamePalette) -> El {
         }
     }
 
+    let wl_scroll_y = s.store.wishlist_scroll_y.clone();
     let mut body = col()
         .key("store-wishlist-view")
         .w_full()
@@ -1275,6 +1283,9 @@ fn wishlist_view(s: &AppState, gp: GamePalette) -> El {
         .py(24.0)
         .gap(14.0)
         .scroll(ScrollSpec { stick_bottom: false })
+        .on_scroll_offset(move |pos: ScrollPos| {
+            wl_scroll_y.store(pos.offset[1].to_bits(), Ordering::Relaxed);
+        })
         .child(
             row()
                 .w_full()
@@ -1530,13 +1541,15 @@ fn dossier_view(s: &AppState, gp: GamePalette) -> El {
     let bg_hero = el()
         .key("dossier-hero-bg")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .child(
+        .child(if s.store.loaded_backdrop_appid == item.appid {
             el().w_full()
                 .h_full()
                 .pixels_fit(&s.active_banner, SurfaceFit::Fill)
                 .blur(4.5)
-                .opacity(0.72),
-        );
+                .opacity(0.72)
+        } else {
+            el().w_full().h_full().fill(gp.bg_deep)
+        });
     let bg_scrim = el()
         .key("dossier-hero-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -2356,10 +2369,13 @@ fn dossier_media_pillar(
                     s.open_target(&tr_url, &format!("{t_name} trailer"));
                 }
             })
-            .child(
+            .child(if s.store.loaded_backdrop_appid == item.appid {
                 el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .pixels_fit(&s.active_banner, SurfaceFit::Fill),
-            )
+                    .pixels_fit(&s.active_banner, SurfaceFit::Fill)
+            } else {
+                el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .fill(gp.bg_deep)
+            })
             .child(
                 el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                     .fill(rgba(7, 9, 13, 152)),

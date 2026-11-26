@@ -48,6 +48,7 @@ use rune::{Pixels, TextEdit, Waker};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -480,7 +481,6 @@ enum StoreArtReq {
         url: String,
     },
     ThumbBatch {
-        seq: u64,
         items: Vec<(usize, u32, String)>,
     },
     WarmHero {
@@ -531,7 +531,6 @@ pub enum StoreArtMsg {
         rgba: Vec<u8>,
     },
     Thumb {
-        seq: u64,
         slot: usize,
         appid: u32,
         rgba: Vec<u8>,
@@ -616,20 +615,24 @@ pub struct StoreState {
     pub palette_cache: HashMap<u32, GamePalette>,
     pub spotlight_cache: VecDeque<CachedStoreHero>,
     pub active_backdrop_appid: u32,
+    pub loaded_backdrop_appid: u32,
     pub pending_backdrop: Option<(StoreItem, f64)>,
     pub hero_seq: u64,
     pub plate_seq: u64,
     pub media_seq: u64,
-    pub thumb_seq: u64,
-    /// Lazy 5 fixed 300x450 slots (2 pages x 5 Weekly Deals)
+    /// Lazy 5 fixed 300x450 slots (up to 12 pages x 5 Weekly Deals)
     pub plate_slots: Option<[Pixels; DEALS_PER_PAGE]>,
     pub plate_appids: [u32; DEALS_PER_PAGE],
     /// Lazy 4 fixed 480x270 slots (allocated only once Dossier opens)
     pub media_slots: Option<[Pixels; 4]>,
     pub media_loaded: [bool; 4],
-    /// Lazy 24 fixed 216x100 thumbnail slots for Wishlist & Search rows
+    /// Lazy 64 fixed 216x100 sliding-window ring thumbnail slots for Wishlist & Search rows
     pub thumb_slots: Option<Vec<Pixels>>,
     pub thumb_appids: HashMap<u32, usize>,
+    pub thumb_slot_appids: [u32; MAX_THUMB_SLOTS],
+    pub thumb_slot_loaded: [bool; MAX_THUMB_SLOTS],
+    pub thumb_window_start: usize,
+    pub wishlist_scroll_y: Arc<AtomicU32>,
 }
 
 impl StoreState {
@@ -682,17 +685,21 @@ impl StoreState {
             palette_cache: HashMap::new(),
             spotlight_cache: VecDeque::with_capacity(SPOT_HERO_CACHE_CAP),
             active_backdrop_appid: 0,
+            loaded_backdrop_appid: 0,
             pending_backdrop: None,
             hero_seq: 0,
             plate_seq: 0,
             media_seq: 0,
-            thumb_seq: 0,
             plate_slots: None,
             plate_appids: [0; DEALS_PER_PAGE],
             media_slots: None,
             media_loaded: [false; 4],
             thumb_slots: None,
             thumb_appids: HashMap::new(),
+            thumb_slot_appids: [0; MAX_THUMB_SLOTS],
+            thumb_slot_loaded: [false; MAX_THUMB_SLOTS],
+            thumb_window_start: 0,
+            wishlist_scroll_y: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -1207,7 +1214,8 @@ impl AppState {
             self.request_store_deals_plates_async();
         } else if self.store.view == StoreView::Wishlist {
             let sorted = self.store_visible_wishlist_sorted();
-            self.request_store_thumbs_async(&sorted);
+            let start = self.current_wishlist_window_start(sorted.len());
+            self.request_store_thumbs_window_async(&sorted, start);
         }
     }
 
@@ -1241,7 +1249,8 @@ impl AppState {
         if self.store.wishlist_sort != sort {
             self.store.wishlist_sort = sort;
             let sorted = self.store_visible_wishlist_sorted();
-            self.request_store_thumbs_async(&sorted);
+            let start = self.current_wishlist_window_start(sorted.len());
+            self.request_store_thumbs_window_async(&sorted, start);
         }
     }
 
@@ -1251,6 +1260,10 @@ impl AppState {
         self.install_prompt = None;
         self.uninstall_prompt = None;
         self.account_modal_open = false;
+        // Clear shared hero/logo ownership so Library art NEVER bleeds into Store views
+        self.store.active_backdrop_appid = 0;
+        self.store.loaded_backdrop_appid = 0;
+        self.active_logo_visible = false;
         // Evict Library decoded hero LRU (~11.1 MB) while browsing Store so PSS stays under budget
         self.art_lru.clear();
         release_freed_heap_to_os();
@@ -1262,9 +1275,34 @@ impl AppState {
                 let _ = self.net_io_tx.send(NetIoJob::StoreFrontpage);
             }
         } else {
-            self.restore_store_spotlight_hero();
-            self.enqueue_spotlight_prefetch();
-            self.request_store_deals_plates_async();
+            match self.store.view {
+                StoreView::Dossier => {
+                    if let Some(item) = self.store.dossier_item.clone() {
+                        self.store_open_dossier(item);
+                    } else {
+                        self.store.view = StoreView::Landing;
+                        self.restore_store_spotlight_hero();
+                        self.enqueue_spotlight_prefetch();
+                        self.request_store_deals_plates_async();
+                    }
+                }
+                StoreView::Wishlist => {
+                    self.restore_store_spotlight_hero();
+                    let sorted = self.store_visible_wishlist_sorted();
+                    let start = self.current_wishlist_window_start(sorted.len());
+                    self.request_store_thumbs_window_async(&sorted, start);
+                }
+                StoreView::Search => {
+                    self.restore_store_spotlight_hero();
+                    let results = self.store.search_results.clone();
+                    self.request_store_thumbs_async(&results);
+                }
+                StoreView::Landing => {
+                    self.restore_store_spotlight_hero();
+                    self.enqueue_spotlight_prefetch();
+                    self.request_store_deals_plates_async();
+                }
+            }
         }
         // Also fetch Wishlist count in background if not yet hydrated
         if !self.store.wishlist_loading && self.store.wishlist_items.is_empty() {
@@ -1277,6 +1315,8 @@ impl AppState {
         self.app_mode = AppMode::Library;
         self.store.search_open = false;
         self.store.pending_backdrop = None;
+        self.store.active_backdrop_appid = 0;
+        self.store.loaded_backdrop_appid = 0;
         // Reclaim transient Store metadata, decoded slots, & pending art queues when returning to Library
         self.store.dossier_extra = None;
         self.store.dossier_cache.clear();
@@ -1284,6 +1324,9 @@ impl AppState {
         self.store.media_slots = None;
         self.store.thumb_slots = None;
         self.store.thumb_appids.clear();
+        self.store.thumb_slot_appids = [0; MAX_THUMB_SLOTS];
+        self.store.thumb_slot_loaded = [false; MAX_THUMB_SLOTS];
+        self.store.thumb_window_start = 0;
         self.store.spotlight_cache.clear();
         self.store.palette_cache.clear();
         self.store.search_results.clear();
@@ -1443,6 +1486,7 @@ impl AppState {
         {
             if let Some(hit) = self.store.spotlight_cache.remove(pos) {
                 self.active_banner.set(BANNER_W, BANNER_H, hit.banner_rgba.clone());
+                self.store.loaded_backdrop_appid = item.appid;
                 if let Some(ref lrgba) = hit.logo_rgba {
                     self.active_logo.set(LOGO_W, LOGO_H, lrgba.clone());
                     self.active_logo_visible = true;
@@ -1456,6 +1500,8 @@ impl AppState {
                 return;
             }
         }
+
+        self.active_logo_visible = false;
 
         let fallback_pal = self
             .store
@@ -1523,13 +1569,37 @@ impl AppState {
     }
 
     pub fn request_store_thumbs_async(&mut self, items: &[StoreItem]) {
-        self.store.thumb_seq = self.store.thumb_seq.wrapping_add(1);
-        let seq = self.store.thumb_seq;
+        self.request_store_thumbs_window_async(items, 0);
+    }
+
+    pub fn current_wishlist_window_start(&self, total: usize) -> usize {
+        let scroll_y = f32::from_bits(self.store.wishlist_scroll_y.load(Ordering::Relaxed));
+        let first_visible = ((scroll_y - 80.0).max(0.0) / 61.0) as usize;
+        first_visible
+            .saturating_sub(16)
+            .min(total.saturating_sub(MAX_THUMB_SLOTS))
+    }
+
+    /// Sliding-window 64-slot ring pool: keeps constant ~5.4 MB GPU/RAM for arbitrarily large
+    /// Wishlists (177..5000+ titles) and reuses stable `idx % MAX_THUMB_SLOTS` slots with zero flicker.
+    pub fn request_store_thumbs_window_async(&mut self, items: &[StoreItem], start: usize) {
+        let clamped_start = start.min(items.len().saturating_sub(MAX_THUMB_SLOTS));
+        let end = (clamped_start + MAX_THUMB_SLOTS).min(items.len());
+        self.store.thumb_window_start = clamped_start;
         self.store.ensure_thumb_slots();
         self.store.thumb_appids.clear();
         let mut batch = Vec::new();
-        for (slot, item) in items.iter().take(MAX_THUMB_SLOTS).enumerate() {
+        for idx in clamped_start..end {
+            let item = &items[idx];
+            let slot = idx % MAX_THUMB_SLOTS;
             self.store.thumb_appids.insert(item.appid, slot);
+            if self.store.thumb_slot_appids[slot] == item.appid
+                && self.store.thumb_slot_loaded[slot]
+            {
+                continue;
+            }
+            self.store.thumb_slot_appids[slot] = item.appid;
+            self.store.thumb_slot_loaded[slot] = false;
             if let Some(ref slots) = self.store.thumb_slots {
                 slots[slot].set(
                     THUMB_W,
@@ -1552,9 +1622,41 @@ impl AppState {
         }
         if let Ok(mut q) = self.store_art_worker.0.lock() {
             q.thumbs.clear();
-            q.thumbs.push_back(StoreArtReq::ThumbBatch { seq, items: batch });
+            q.thumbs.push_back(StoreArtReq::ThumbBatch { items: batch });
             self.store_art_worker.1.notify_one();
         }
+    }
+
+    fn sync_wishlist_thumb_window(&mut self) -> bool {
+        if self.app_mode != AppMode::Store || self.store.view != StoreView::Wishlist {
+            return false;
+        }
+        let est_total = self.store.wishlist_items.len();
+        if est_total <= MAX_THUMB_SLOTS {
+            return false;
+        }
+        let scroll_y = f32::from_bits(self.store.wishlist_scroll_y.load(Ordering::Relaxed));
+        let first_visible = ((scroll_y - 80.0).max(0.0) / 61.0) as usize;
+        let cur_start = self.store.thumb_window_start;
+        let cur_end = (cur_start + MAX_THUMB_SLOTS).min(est_total);
+        let near_top = cur_start > 0 && first_visible < cur_start + 6;
+        let near_bottom = cur_end < est_total && first_visible + 28 > cur_end;
+        if !near_top && !near_bottom {
+            return false;
+        }
+        let sorted = self.store_visible_wishlist_sorted();
+        let total = sorted.len();
+        if total <= MAX_THUMB_SLOTS {
+            return false;
+        }
+        let desired = first_visible
+            .saturating_sub(16)
+            .min(total.saturating_sub(MAX_THUMB_SLOTS));
+        if desired != cur_start {
+            self.request_store_thumbs_window_async(&sorted, desired);
+            return true;
+        }
+        false
     }
 
     /// Shift Store Matugen Aurora immediately when hovering any game card or Pulse row WITHOUT
@@ -1842,6 +1944,8 @@ impl AppState {
             if let Some(bytes) = hero_bytes {
                 if let Some((rgba, pal)) = decode_store_hero_bytes(&bytes, item.fallback_colors) {
                     self.active_banner.set(BANNER_W, BANNER_H, rgba);
+                    self.store.active_backdrop_appid = item.appid;
+                    self.store.loaded_backdrop_appid = item.appid;
                     self.store.active_palette = pal;
                     self.aurora_colors = pal.aurora_rgb;
                     self.aurora_target_colors = pal.aurora_rgb;
@@ -2026,9 +2130,10 @@ impl AppState {
         self.store_stop_trailer();
         self.store.view = StoreView::Wishlist;
         self.store.search_open = false;
+        self.store.wishlist_scroll_y.store(0, Ordering::Relaxed);
         if !self.store.wishlist_items.is_empty() {
             let sorted = self.store_visible_wishlist_sorted();
-            self.request_store_thumbs_async(&sorted);
+            self.request_store_thumbs_window_async(&sorted, 0);
         }
         self.refresh_store_wishlist_async();
     }
@@ -3115,7 +3220,9 @@ impl AppState {
                 .unwrap_or(0);
             self.selected_idx = next_idx.min(self.games.len().saturating_sub(1));
             self.active_art_appid = 0;
-            self.request_art_async(self.selected_idx, false);
+            if self.app_mode == AppMode::Library {
+                self.request_art_async(self.selected_idx, false);
+            }
             release_freed_heap_to_os();
         }
     }
@@ -3806,8 +3913,12 @@ impl AppState {
         let mut changed = false;
 
         // 0. Drain off-thread decoded hero/logo art (drop stale rapid-scroll generations, cache in 6-slot LRU)
+        // Guard on AppMode::Library so background library refreshes never clobber Store's shared banner surface.
         let selected_appid = self.games.get(self.selected_idx).map(|g| g.appid).unwrap_or(0);
         while let Ok(msg) = self.art_rx.try_recv() {
+            if self.app_mode != AppMode::Library {
+                continue;
+            }
             let is_current = msg.seq == self.art_gen && msg.appid == selected_appid;
             if is_current {
                 self.apply_decoded_art(msg.appid, &msg.data);
@@ -3975,7 +4086,7 @@ impl AppState {
                 changed = true;
             }
         }
-        if need_async_art_reload {
+        if need_async_art_reload && self.app_mode == AppMode::Library {
             self.request_art_async(self.selected_idx, true);
         }
         if need_async_emblems {
@@ -4031,8 +4142,11 @@ impl AppState {
                     self.store.wishlist_steam_count = res.steam_count;
                     self.store.wishlist_private = res.profile_private;
                     self.store.wishlist_loading = false;
-                    let sorted = self.store_visible_wishlist_sorted();
-                    self.request_store_thumbs_async(&sorted);
+                    if self.store.view == StoreView::Wishlist {
+                        let sorted = self.store_visible_wishlist_sorted();
+                        let start = self.current_wishlist_window_start(sorted.len());
+                        self.request_store_thumbs_window_async(&sorted, start);
+                    }
                 }
                 StoreNetMsg::Dossier(extra) => {
                     let aid = extra.appid;
@@ -4068,6 +4182,9 @@ impl AppState {
             }
             changed = true;
         }
+        if self.sync_wishlist_thumb_window() {
+            changed = true;
+        }
         while let Ok(msg) = self.store_art_rx.try_recv() {
             if self.app_mode != AppMode::Store {
                 continue;
@@ -4087,6 +4204,7 @@ impl AppState {
                         .any(|sp| sp.appid == appid);
                     if seq == self.store.hero_seq && appid == self.store.active_backdrop_appid {
                         self.active_banner.set(BANNER_W, BANNER_H, banner_rgba.clone());
+                        self.store.loaded_backdrop_appid = appid;
                         if let Some(ref lrgba) = logo_rgba {
                             self.active_logo.set(LOGO_W, LOGO_H, lrgba.clone());
                             self.active_logo_visible = true;
@@ -4148,15 +4266,12 @@ impl AppState {
                     }
                 }
                 StoreArtMsg::Thumb {
-                    seq,
                     slot,
                     appid,
                     rgba,
                 } => {
-                    if seq == self.store.thumb_seq
-                        && slot < MAX_THUMB_SLOTS
-                        && self.store.thumb_appids.get(&appid) == Some(&slot)
-                    {
+                    if slot < MAX_THUMB_SLOTS && self.store.thumb_slot_appids[slot] == appid {
+                        self.store.thumb_slot_loaded[slot] = true;
                         if let Some(ref slots) = self.store.thumb_slots {
                             slots[slot].set(THUMB_W, THUMB_H, rgba);
                         }
@@ -5285,7 +5400,7 @@ fn spawn_store_art_worker(
                             }
                         }
                     }
-                    StoreArtReq::ThumbBatch { seq, items } => {
+                    StoreArtReq::ThumbBatch { items } => {
                         // Stream thumbnails in fast parallel waves of 8 so the top visible rows
                         // paint within ~250 ms instead of stalling on the slowest fetch in the list.
                         for wave in items.chunks(8) {
@@ -5322,7 +5437,6 @@ fn spawn_store_art_worker(
                                 if let Some(b) = bytes {
                                     if let Some(rgba) = decode_store_thumb_bytes(&b) {
                                         let _ = tx.send(StoreArtMsg::Thumb {
-                                            seq,
                                             slot: *slot,
                                             appid: *appid,
                                             rgba,
