@@ -2,7 +2,7 @@ use crate::art::{
     BANNER_H, BANNER_W, DecodedArtData, LOGO_H, LOGO_W, MEDIA_H, MEDIA_W, PLATE_H, PLATE_W,
     decode_achievement_emblem_raw, decode_game_art_raw, decode_store_hero_bytes,
     decode_store_logo_bytes, decode_store_media_bytes, decode_store_plate_bytes,
-    find_in_librarycache, generate_achievement_emblem, has_fast_hero_cache,
+    drop_cold_driver_pages, find_in_librarycache, generate_achievement_emblem, has_fast_hero_cache,
     load_cached_achievement_icon, load_game_art_into, make_fallback_palette,
     make_store_placeholder_rgba, release_freed_heap_to_os, update_aurora_surface,
     warm_fast_hero_cache_if_needed, write_fast_hero_cache,
@@ -21,18 +21,21 @@ use crate::launch_opts::{
 };
 use crate::steam::{
     CachedStoreMeta, CloudStateRaw, CloudSyncReport, InstallDriveOption, LaunchContext,
-    LiveDownloadTelemetry, LocalModEntry, SteamAccount, UserGameOverride, delete_local_mod_on_disk,
-    discover_install_drives, discover_proton_runtimes, dispatch_real_download,
-    dispatch_real_game_launch, dispatch_real_uninstall, ensure_steam_library_skeleton,
-    fetch_live_steam_telemetry, format_relative_timestamp, home_dir, inspect_install_binary_and_ac,
-    inspect_steam_cloud_and_saves, install_workshop_mod_real, is_game_or_launcher_alive,
-    launch_official_steam_login, load_awacy_anticheat_map, load_cached_workshop_details,
-    load_local_achievements, load_local_app_configs, load_owned_games_catalog, load_steam_accounts,
-    load_user_overrides, open_path_or_url, pause_or_stop_download_on_steam,
-    poll_live_download_telemetry, query_gpu_vram_mb, read_config_key, save_config_keys,
-    save_user_overrides, scan_installed_manifests, scan_local_mods, shutdown_steam_reclaim_vram,
-    stop_active_session_and_reclaim, sync_awacy_if_stale, toggle_local_mod_on_disk,
-    toggle_workshop_mod_on_disk, uninstall_workshop_mod_on_disk, write_steam_compat_tool,
+    LiveDownloadTelemetry, LocalModEntry, OrphanBloatEntry, SteamAccount, UserGameOverride,
+    delete_local_mod_on_disk, delete_orphan_dir, discover_install_drives, discover_proton_runtimes,
+    dispatch_real_download, dispatch_real_game_launch, dispatch_real_uninstall,
+    ensure_steam_library_skeleton, fetch_live_steam_telemetry, format_relative_timestamp, home_dir,
+    inspect_install_binary_and_ac, inspect_steam_cloud_and_saves, install_workshop_mod_real,
+    is_game_or_launcher_alive, launch_official_steam_login, list_game_executables,
+    load_awacy_anticheat_map, load_cached_workshop_details, load_goldberg_unlocked_achievements,
+    load_local_achievements, load_local_app_configs, load_owned_games_catalog_ext,
+    load_steam_accounts, load_user_overrides, measure_game_linux_disk_bloat, open_path_or_url,
+    pause_or_stop_download_on_steam, poll_live_download_telemetry, query_gpu_vram_mb,
+    read_config_key, read_game_crash_log_tail, save_config_keys, save_user_overrides,
+    scan_installed_manifests, scan_local_mods, scan_orphaned_linux_bloat,
+    shutdown_steam_reclaim_vram, snapshot_save_directory, stop_active_session_and_reclaim,
+    sync_awacy_if_stale, toggle_local_mod_on_disk, toggle_workshop_mod_on_disk,
+    trigger_steam_cloud_push, uninstall_workshop_mod_on_disk, write_steam_compat_tool,
     write_steam_launch_options,
 };
 use crate::theme::GamePalette;
@@ -73,6 +76,7 @@ pub enum WorkshopFilter {
 pub enum FilterMode {
     All,
     Installed,
+    QuickWins,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -277,6 +281,7 @@ pub struct ActiveSession {
     pub title: String,
     pub install_dir_name: String,
     pub engine_label: &'static str,
+    pub ran_with_shim: bool,
     pub pid: u32,
     pub elapsed_secs: f64,
     pub vram_mb: u32,
@@ -302,6 +307,45 @@ pub struct UninstallPrompt {
 }
 
 const ART_LRU_CAP: usize = 4;
+const MAX_ACH_EMBLEM_SLOTS: usize = 32;
+
+/// Persistent network I/O jobs (replaces per-scroll / per-click `std::thread::spawn` storms).
+enum NetIoJob {
+    Telemetry {
+        appid: u32,
+        title: String,
+        steamid64: Option<u64>,
+        need_art: bool,
+        workshop_ids: Vec<u64>,
+    },
+    StoreFrontpage,
+    StoreSearch {
+        query: String,
+        cc: String,
+    },
+    StoreWishlist {
+        sid64: Option<u64>,
+        local_ids: Vec<u32>,
+        cc: String,
+    },
+    StoreDossier {
+        appid: u32,
+        title: String,
+        cc: String,
+    },
+}
+
+/// Persistent 1s/2s lightweight process & download probe jobs (1 thread total, zero arena churn).
+enum ProbeIoJob {
+    Session {
+        pid: u32,
+        appid: u32,
+        dir_name: String,
+    },
+    Download {
+        appid: u32,
+    },
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WizardPhase {
@@ -466,6 +510,7 @@ pub struct StoreState {
     pub searching: bool,
     pub last_search_query: String,
     pub local_watchlist: Vec<u32>,
+    pub steam_wishlist_ids: Vec<u32>,
     pub wishlist_items: Vec<StoreItem>,
     pub wishlist_steam_count: usize,
     pub wishlist_private: bool,
@@ -482,32 +527,16 @@ pub struct StoreState {
     pub hero_seq: u64,
     pub plate_seq: u64,
     pub media_seq: u64,
-    /// 4 fixed 300x450 slots (packs into ONE 1024x1024 Rune ImageAtlas page — zero leaks!)
-    pub plate_slots: [Pixels; 4],
+    /// Lazy 4 fixed 300x450 slots (allocated only once Store opens; packs into ONE 1024x1024 Rune ImageAtlas page)
+    pub plate_slots: Option<[Pixels; 4]>,
     pub plate_appids: [u32; 4],
-    /// 4 fixed 480x270 slots (fits inside half of ONE 1024x1024 page — reclaimed when leaving Dossier!)
-    pub media_slots: [Pixels; 4],
+    /// Lazy 4 fixed 480x270 slots (allocated only once Dossier opens; fits inside half of ONE 1024x1024 page)
+    pub media_slots: Option<[Pixels; 4]>,
     pub media_loaded: [bool; 4],
 }
 
 impl StoreState {
     fn new(default_palette: GamePalette) -> Self {
-        let plate_slots = [Pixels::new(), Pixels::new(), Pixels::new(), Pixels::new()];
-        for (i, slot) in plate_slots.iter().enumerate() {
-            slot.set(
-                PLATE_W,
-                PLATE_H,
-                make_store_placeholder_rgba(PLATE_W, PLATE_H, (i as u32 + 1) * 17),
-            );
-        }
-        let media_slots = [Pixels::new(), Pixels::new(), Pixels::new(), Pixels::new()];
-        for (i, slot) in media_slots.iter().enumerate() {
-            slot.set(
-                MEDIA_W,
-                MEDIA_H,
-                make_store_placeholder_rgba(MEDIA_W, MEDIA_H, (i as u32 + 5) * 23),
-            );
-        }
         Self {
             view: StoreView::Landing,
             prev_view: StoreView::Landing,
@@ -528,6 +557,7 @@ impl StoreState {
             searching: false,
             last_search_query: String::new(),
             local_watchlist: load_local_watchlist(),
+            steam_wishlist_ids: Vec::new(),
             wishlist_items: Vec::new(),
             wishlist_steam_count: 0,
             wishlist_private: false,
@@ -544,19 +574,53 @@ impl StoreState {
             hero_seq: 0,
             plate_seq: 0,
             media_seq: 0,
-            plate_slots,
+            plate_slots: None,
             plate_appids: [0; 4],
-            media_slots,
+            media_slots: None,
             media_loaded: [false; 4],
         }
     }
 
+    pub fn ensure_plate_slots(&mut self) -> &[Pixels; 4] {
+        self.plate_slots.get_or_insert_with(|| {
+            let slots = [Pixels::new(), Pixels::new(), Pixels::new(), Pixels::new()];
+            for (i, slot) in slots.iter().enumerate() {
+                slot.set(
+                    PLATE_W,
+                    PLATE_H,
+                    make_store_placeholder_rgba(PLATE_W, PLATE_H, (i as u32 + 1) * 17),
+                );
+            }
+            slots
+        })
+    }
+
+    pub fn ensure_media_slots(&mut self) -> &[Pixels; 4] {
+        self.media_slots.get_or_insert_with(|| {
+            let slots = [Pixels::new(), Pixels::new(), Pixels::new(), Pixels::new()];
+            for (i, slot) in slots.iter().enumerate() {
+                slot.set(
+                    MEDIA_W,
+                    MEDIA_H,
+                    make_store_placeholder_rgba(MEDIA_W, MEDIA_H, (i as u32 + 5) * 23),
+                );
+            }
+            slots
+        })
+    }
+
     pub fn wishlist_badge_count(&self) -> usize {
-        if !self.wishlist_items.is_empty() {
-            self.wishlist_items.len()
-        } else {
-            self.local_watchlist.len()
+        if self.steam_wishlist_ids.is_empty() && self.wishlist_items.is_empty() {
+            return self.local_watchlist.len();
         }
+        let mut uniq: HashSet<u32> = self.steam_wishlist_ids.iter().copied().collect();
+        for item in &self.wishlist_items {
+            uniq.insert(item.appid);
+        }
+        for &id in &self.local_watchlist {
+            uniq.insert(id);
+        }
+        uniq.len()
     }
 
     pub fn current_pulse_list(&self) -> &[StoreItem] {
@@ -573,7 +637,6 @@ pub struct AppState {
     pub store: StoreState,
     store_art_worker: Arc<(Mutex<StoreArtQueue>, Condvar)>,
     pub store_art_rx: Receiver<StoreArtMsg>,
-    pub store_net_tx: Sender<StoreNetMsg>,
     pub store_net_rx: Receiver<StoreNetMsg>,
     pub accounts: Vec<SteamAccount>,
     pub active_account_idx: usize,
@@ -617,6 +680,14 @@ pub struct AppState {
     pub editing_launch_opts: bool,
     pub launch_opts_input: TextEdit,
     pub proton_picker_open: bool,
+    pub exe_picker_open: bool,
+    pub exe_candidates: Vec<String>,
+    pub active_prefix_mb: f32,
+    pub active_shader_mb: f32,
+    pub storage_hygiene_open: bool,
+    pub orphan_bloat: Vec<OrphanBloatEntry>,
+    pub crash_autopsy: Option<(u32, String, String)>,
+    pub shim_cloud_push_appid: Option<(u32, String)>,
     pub status_toast: Option<(String, f64)>,
     pub last_poll_t: f64,
     // Live 3-color Matugen Aurora state
@@ -627,18 +698,18 @@ pub struct AppState {
     pub aurora_dirty: bool,
     // Async live Steam Web API, art/emblem decode, session monitor & login completion channels
     pub waker: Option<Waker>,
-    pub api_tx: Sender<TelemetryUpdate>,
     pub api_rx: Receiver<TelemetryUpdate>,
     pub art_rx: Receiver<DecodedArtMsg>,
     pub ach_rx: Receiver<DecodedEmblemsMsg>,
-    pub session_tx: Sender<SessionProbeResult>,
     pub session_rx: Receiver<SessionProbeResult>,
-    pub dl_tx: Sender<LiveDownloadTelemetry>,
     pub dl_rx: Receiver<LiveDownloadTelemetry>,
     pub login_done_tx: Sender<()>,
     pub login_done_rx: Receiver<()>,
     pub quirks_tx: Sender<(u32, GameLaunchIntel)>,
     pub quirks_rx: Receiver<(u32, GameLaunchIntel)>,
+    net_io_tx: Sender<NetIoJob>,
+    probe_io_tx: Sender<ProbeIoJob>,
+    driver_pages_trimmed: bool,
     pub fetched_appids: HashSet<u32>,
 }
 
@@ -654,8 +725,13 @@ impl AppState {
         let has_steam_api_key = read_config_key("STEAM_API_KEY").is_some();
         let has_sgdb_api_key = read_config_key("STEAMGRIDDB_API_KEY").is_some();
 
-        let real_games =
-            build_real_library(active_uid, active_sid64, &overrides, &available_runtimes);
+        let real_games = build_real_library(
+            active_uid,
+            active_sid64,
+            &overrides,
+            &available_runtimes,
+            false,
+        );
         let mut games = if real_games.is_empty() {
             build_fallback_library(&available_runtimes)
         } else {
@@ -743,11 +819,25 @@ impl AppState {
 
         let (store_art_tx, store_art_rx) = channel();
         let (store_net_tx, store_net_rx) = channel();
+        let (net_io_tx, net_io_rx) = channel::<NetIoJob>();
+        let (probe_io_tx, probe_io_rx) = channel::<ProbeIoJob>();
         let store_art_worker = Arc::new((Mutex::new(StoreArtQueue::default()), Condvar::new()));
         if !cfg!(test) {
             spawn_store_art_worker(
                 Arc::clone(&store_art_worker),
                 store_art_tx,
+                Arc::clone(&worker_waker),
+            );
+            spawn_net_io_worker(
+                net_io_rx,
+                api_tx.clone(),
+                store_net_tx.clone(),
+                Arc::clone(&worker_waker),
+            );
+            spawn_probe_io_worker(
+                probe_io_rx,
+                session_tx.clone(),
+                dl_tx.clone(),
                 Arc::clone(&worker_waker),
             );
         }
@@ -762,7 +852,6 @@ impl AppState {
             store,
             store_art_worker,
             store_art_rx,
-            store_net_tx,
             store_net_rx,
             accounts,
             active_account_idx: 0,
@@ -805,6 +894,14 @@ impl AppState {
             editing_launch_opts: false,
             launch_opts_input: TextEdit::new(&initial_opts),
             proton_picker_open: false,
+            exe_picker_open: false,
+            exe_candidates: Vec::new(),
+            active_prefix_mb: 0.0,
+            active_shader_mb: 0.0,
+            storage_hygiene_open: false,
+            orphan_bloat: Vec::new(),
+            crash_autopsy: None,
+            shim_cloud_push_appid: None,
             status_toast: None,
             last_poll_t: 0.0,
             aurora_phase: 0.0,
@@ -813,18 +910,18 @@ impl AppState {
             aurora_target_colors: init_aurora,
             aurora_dirty: false,
             waker: None,
-            api_tx,
             api_rx,
             art_rx,
             ach_rx,
-            session_tx,
             session_rx,
-            dl_tx,
             dl_rx,
             login_done_tx,
             login_done_rx,
             quirks_tx,
             quirks_rx,
+            net_io_tx,
+            probe_io_tx,
+            driver_pages_trimmed: false,
             fetched_appids: HashSet::new(),
         };
         s.enqueue_neighbor_prefetch(0);
@@ -853,19 +950,18 @@ impl AppState {
     }
 
     /// Pure visual filter helpers (zero API changes): hide games already in the user's library when `hide_owned` is on.
-    pub fn store_visible_spotlights(&self) -> Vec<StoreItem> {
+    /// Zero-clone borrowed variants used during 60 FPS UI rendering.
+    pub fn store_visible_spotlights_refs(&self) -> Vec<&StoreItem> {
         if !self.store.hide_owned {
-            return self.store.frontpage.spotlights.clone();
+            return self.store.frontpage.spotlights.iter().collect();
         }
-        let mut out: Vec<StoreItem> = self
+        let mut out: Vec<&StoreItem> = self
             .store
             .frontpage
             .spotlights
             .iter()
             .filter(|i| !self.is_owned_appid(i.appid))
-            .cloned()
             .collect();
-        // If all 4 default spotlights are owned, promote unowned weekly deals / top sellers visually so Stage 01 stays rich
         if out.is_empty() {
             for item in self
                 .store
@@ -879,7 +975,7 @@ impl AppState {
                     && !item.short_desc.is_empty()
                     && !out.iter().any(|x| x.appid == item.appid)
                 {
-                    out.push(item.clone());
+                    out.push(item);
                     if out.len() >= 4 {
                         break;
                     }
@@ -889,21 +985,34 @@ impl AppState {
         out
     }
 
-    pub fn store_visible_deals(&self) -> Vec<StoreItem> {
+    pub fn store_visible_spotlights(&self) -> Vec<StoreItem> {
+        self.store_visible_spotlights_refs()
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn store_visible_deals_refs(&self) -> Vec<&StoreItem> {
         if !self.store.hide_owned {
-            return self.store.frontpage.weekly_deals.clone();
+            return self.store.frontpage.weekly_deals.iter().collect();
         }
         self.store
             .frontpage
             .weekly_deals
             .iter()
             .filter(|i| !self.is_owned_appid(i.appid))
+            .collect()
+    }
+
+    pub fn store_visible_deals(&self) -> Vec<StoreItem> {
+        self.store_visible_deals_refs()
+            .into_iter()
             .cloned()
             .collect()
     }
 
-    pub fn store_visible_deals_page(&self) -> Vec<StoreItem> {
-        let all = self.store_visible_deals();
+    pub fn store_visible_deals_page_refs(&self) -> Vec<&StoreItem> {
+        let all = self.store_visible_deals_refs();
         let total = all.len();
         if total == 0 {
             return Vec::new();
@@ -913,13 +1022,26 @@ impl AppState {
         all[start..end].to_vec()
     }
 
-    pub fn store_visible_pulse(&self) -> Vec<StoreItem> {
+    pub fn store_visible_deals_page(&self) -> Vec<StoreItem> {
+        self.store_visible_deals_page_refs()
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn store_visible_pulse_refs(&self) -> Vec<&StoreItem> {
         let raw = self.store.current_pulse_list();
         if !self.store.hide_owned {
-            return raw.to_vec();
+            return raw.iter().collect();
         }
         raw.iter()
             .filter(|i| !self.is_owned_appid(i.appid))
+            .collect()
+    }
+
+    pub fn store_visible_pulse(&self) -> Vec<StoreItem> {
+        self.store_visible_pulse_refs()
+            .into_iter()
             .cloned()
             .collect()
     }
@@ -945,20 +1067,16 @@ impl AppState {
         self.install_prompt = None;
         self.uninstall_prompt = None;
         self.account_modal_open = false;
+        // Evict Library decoded hero LRU (~11.1 MB) while browsing Store so PSS stays under budget
+        self.art_lru.clear();
+        release_freed_heap_to_os();
+        self.store.ensure_plate_slots();
         if !self.store.frontpage_loaded && !self.store.frontpage_loading {
             self.store.frontpage_loading = true;
             if !cfg!(test) {
-                let tx = self.store_net_tx.clone();
-                let waker = self.waker.clone();
-                std::thread::spawn(move || {
-                    let fp = fetch_store_frontpage();
-                    let _ = tx.send(StoreNetMsg::Frontpage(fp));
-                    if let Some(w) = waker {
-                        w();
-                    }
-                });
+                let _ = self.net_io_tx.send(NetIoJob::StoreFrontpage);
             }
-        } else if let Some(sp) = self.store.frontpage.spotlights.get(self.store.spotlight_idx).cloned() {
+        } else if let Some(sp) = self.store_visible_spotlights().first().cloned() {
             self.request_store_hero_async(&sp);
             self.request_store_deals_plates_async();
         }
@@ -972,6 +1090,16 @@ impl AppState {
         self.app_mode = AppMode::Library;
         self.store.search_open = false;
         self.store.pending_backdrop = None;
+        // Reclaim transient Store metadata & pending art queues when returning to Library
+        self.store.dossier_extra = None;
+        self.store.search_results.clear();
+        self.store.search_results.shrink_to_fit();
+        if let Ok(mut q) = self.store_art_worker.0.lock() {
+            q.latest_hero = None;
+            q.plates.clear();
+            q.media.clear();
+        }
+        release_freed_heap_to_os();
         // Restore Library's active artwork & Matugen palette cleanly
         let idx = self.selected_idx;
         if let Some(g) = self.games.get(idx) {
@@ -1037,15 +1165,18 @@ impl AppState {
         self.store.plate_seq = self.store.plate_seq.wrapping_add(1);
         let seq = self.store.plate_seq;
         let slice: Vec<StoreItem> = self.store_visible_deals_page();
+        self.store.ensure_plate_slots();
         for slot in 0..4 {
             if let Some(item) = slice.get(slot) {
                 if self.store.plate_appids[slot] != item.appid {
                     self.store.plate_appids[slot] = item.appid;
-                    self.store.plate_slots[slot].set(
-                        PLATE_W,
-                        PLATE_H,
-                        make_store_placeholder_rgba(PLATE_W, PLATE_H, item.appid),
-                    );
+                    if let Some(ref slots) = self.store.plate_slots {
+                        slots[slot].set(
+                            PLATE_W,
+                            PLATE_H,
+                            make_store_placeholder_rgba(PLATE_W, PLATE_H, item.appid),
+                        );
+                    }
                 }
             } else {
                 self.store.plate_appids[slot] = 0;
@@ -1073,12 +1204,15 @@ impl AppState {
         self.store.media_seq = self.store.media_seq.wrapping_add(1);
         let seq = self.store.media_seq;
         self.store.media_loaded = [false; 4];
+        self.store.ensure_media_slots();
         for (slot, url) in urls.iter().take(4).enumerate() {
-            self.store.media_slots[slot].set(
-                MEDIA_W,
-                MEDIA_H,
-                make_store_placeholder_rgba(MEDIA_W, MEDIA_H, appid.wrapping_add(slot as u32 * 31)),
-            );
+            if let Some(ref slots) = self.store.media_slots {
+                slots[slot].set(
+                    MEDIA_W,
+                    MEDIA_H,
+                    make_store_placeholder_rgba(MEDIA_W, MEDIA_H, appid.wrapping_add(slot as u32 * 31)),
+                );
+            }
             if !cfg!(test) {
                 if let Ok(mut q) = self.store_art_worker.0.lock() {
                     if slot == 0 {
@@ -1136,6 +1270,7 @@ impl AppState {
             }
         }
         if self.store.view == StoreView::Landing {
+            self.store.ensure_plate_slots();
             let slice: Vec<StoreItem> = self.store_visible_deals_page();
             for (slot, item) in slice.iter().take(4).enumerate() {
                 self.store.plate_appids[slot] = item.appid;
@@ -1143,18 +1278,23 @@ impl AppState {
                     .or_else(|| fetch_store_image_cached(item.appid, "hdr", &item.header_url));
                 if let Some(bytes) = pbytes {
                     if let Some(rgba) = decode_store_plate_bytes(&bytes) {
-                        self.store.plate_slots[slot].set(PLATE_W, PLATE_H, rgba);
+                        if let Some(ref slots) = self.store.plate_slots {
+                            slots[slot].set(PLATE_W, PLATE_H, rgba);
+                        }
                     }
                 }
             }
         } else if self.store.view == StoreView::Dossier {
+            self.store.ensure_media_slots();
             if let Some(extra) = self.store.dossier_extra.clone() {
                 for (slot, url) in extra.screenshots.iter().take(4).enumerate() {
                     if let Some(bytes) =
                         fetch_store_image_cached(extra.appid, &format!("ss{slot}"), url)
                     {
                         if let Some(rgba) = decode_store_media_bytes(&bytes) {
-                            self.store.media_slots[slot].set(MEDIA_W, MEDIA_H, rgba);
+                            if let Some(ref slots) = self.store.media_slots {
+                                slots[slot].set(MEDIA_W, MEDIA_H, rgba);
+                            }
                             self.store.media_loaded[slot] = true;
                         }
                     }
@@ -1230,15 +1370,7 @@ impl AppState {
         self.store.last_search_query = q.clone();
         let cc = self.store.frontpage.country_code.clone();
         if !cfg!(test) {
-            let tx = self.store_net_tx.clone();
-            let waker = self.waker.clone();
-            std::thread::spawn(move || {
-                let items = search_store_items(&q, &cc);
-                let _ = tx.send(StoreNetMsg::Search { query: q, items });
-                if let Some(w) = waker {
-                    w();
-                }
-            });
+            let _ = self.net_io_tx.send(NetIoJob::StoreSearch { query: q, cc });
         }
     }
 
@@ -1248,14 +1380,10 @@ impl AppState {
         let local_ids = self.store.local_watchlist.clone();
         let cc = self.store.frontpage.country_code.clone();
         if !cfg!(test) {
-            let tx = self.store_net_tx.clone();
-            let waker = self.waker.clone();
-            std::thread::spawn(move || {
-                let res = fetch_store_wishlist(sid64, &local_ids, &cc);
-                let _ = tx.send(StoreNetMsg::Wishlist(res));
-                if let Some(w) = waker {
-                    w();
-                }
+            let _ = self.net_io_tx.send(NetIoJob::StoreWishlist {
+                sid64,
+                local_ids,
+                cc,
             });
         }
     }
@@ -1269,9 +1397,15 @@ impl AppState {
     pub fn store_toggle_watchlist(&mut self, appid: u32, title: &str) {
         if let Some(pos) = self.store.local_watchlist.iter().position(|&id| id == appid) {
             self.store.local_watchlist.remove(pos);
-            self.store.wishlist_items.retain(|i| i.appid != appid);
+            if !self.store.steam_wishlist_ids.contains(&appid) {
+                self.store.wishlist_items.retain(|i| i.appid != appid);
+            }
             save_local_watchlist(&self.store.local_watchlist);
             self.toast(format!("Removed {title} from Watchlist"));
+        } else if self.store.steam_wishlist_ids.contains(&appid) {
+            self.toast(format!(
+                "{title} is synced from your Steam Wishlist (manage on Steam)"
+            ));
         } else {
             self.store.local_watchlist.push(appid);
             save_local_watchlist(&self.store.local_watchlist);
@@ -1281,6 +1415,7 @@ impl AppState {
 
     pub fn store_in_watchlist(&self, appid: u32) -> bool {
         self.store.local_watchlist.contains(&appid)
+            || self.store.steam_wishlist_ids.contains(&appid)
             || self.store.wishlist_items.iter().any(|i| i.appid == appid)
     }
 
@@ -1300,15 +1435,9 @@ impl AppState {
         self.request_store_hero_async(&item);
         self.store.dossier_item = Some(item);
         if !cfg!(test) {
-            let tx = self.store_net_tx.clone();
-            let waker = self.waker.clone();
-            std::thread::spawn(move || {
-                let extra = fetch_store_dossier(appid, &title, &cc);
-                let _ = tx.send(StoreNetMsg::Dossier(extra));
-                if let Some(w) = waker {
-                    w();
-                }
-            });
+            let _ = self
+                .net_io_tx
+                .send(NetIoJob::StoreDossier { appid, title, cc });
         }
     }
 
@@ -1346,6 +1475,10 @@ impl AppState {
             .filter(|(_, g)| match self.filter {
                 FilterMode::All => true,
                 FilterMode::Installed => g.is_installed(),
+                FilterMode::QuickWins => {
+                    g.hours_played < 0.2
+                        || g.hltb_hours.is_some_and(|h| h <= 10.0 && g.hours_played < h)
+                }
             })
             .filter(|(_, g)| q.is_empty() || g.title.to_lowercase().contains(&q))
             .map(|(i, _)| i)
@@ -1482,15 +1615,26 @@ impl AppState {
         self.enqueue_neighbor_prefetch(idx);
     }
 
-    /// Off-thread achievement emblem hydration on the single art worker (zero extra thread arenas).
+    /// Off-thread achievement emblem hydration on the single art worker (zero extra thread arenas,
+    /// capped at 3 on Overview and `MAX_ACH_EMBLEM_SLOTS` on Achievements tab so 1,000+ achievement
+    /// games never leak Rune ImageAtlas pages).
     fn request_achievement_emblems_async(&mut self, idx: usize) {
         let Some(g) = self.games.get(idx) else {
             return;
         };
         let appid = g.appid;
+        let cap = match self.detail_tab {
+            DetailTab::Overview => 3,
+            DetailTab::Achievements => MAX_ACH_EMBLEM_SLOTS,
+            DetailTab::Workshop => 0,
+        };
+        if cap == 0 {
+            return;
+        }
         let pending: Vec<(u32, String, f32, bool)> = g
             .achievements
             .iter()
+            .take(cap)
             .filter(|a| a.emblem.is_none())
             .map(|a| (a.id, a.internal_name.clone(), a.rarity_pct, a.unlocked))
             .collect();
@@ -1507,6 +1651,13 @@ impl AppState {
                 pending,
             });
             cv.notify_one();
+        }
+    }
+
+    pub fn set_detail_tab(&mut self, tab: DetailTab) {
+        self.detail_tab = tab;
+        if matches!(tab, DetailTab::Overview | DetailTab::Achievements) {
+            self.request_achievement_emblems_async(self.selected_idx);
         }
     }
 
@@ -1582,14 +1733,12 @@ impl AppState {
         )
         .is_none();
         let steamid64 = self.active_account().map(|a| a.steamid64);
-        let tx = self.api_tx.clone();
-        let waker = self.waker.clone();
-        std::thread::spawn(move || {
-            let meta = fetch_live_steam_telemetry(appid, &title, steamid64, need_art, &workshop_ids);
-            let _ = tx.send(TelemetryUpdate { appid, meta });
-            if let Some(w) = waker {
-                w();
-            }
+        let _ = self.net_io_tx.send(NetIoJob::Telemetry {
+            appid,
+            title,
+            steamid64,
+            need_art,
+            workshop_ids,
         });
     }
 
@@ -1597,7 +1746,130 @@ impl AppState {
         self.select_game(idx);
         self.detail_tab = DetailTab::Overview;
         self.tier = ViewTier::Tier2;
+        self.exe_picker_open = false;
+        self.exe_candidates.clear();
+        if let Some(g) = self.games.get(idx) {
+            let appid = g.appid;
+            if g.is_installed() && !cfg!(test) {
+                let audit = measure_game_linux_disk_bloat(appid);
+                self.active_prefix_mb = audit.prefix_mb;
+                self.active_shader_mb = audit.shader_mb;
+            } else {
+                self.active_prefix_mb = 0.0;
+                self.active_shader_mb = 0.0;
+            }
+            self.merge_goldberg_achievements_for_game(idx);
+        }
         self.request_achievement_emblems_async(idx);
+    }
+
+    fn merge_goldberg_achievements_for_game(&mut self, idx: usize) {
+        let Some(uid) = self.active_account().map(|a| a.account_id32) else {
+            return;
+        };
+        let Some(g) = self.games.get_mut(idx) else {
+            return;
+        };
+        let unlocked = load_goldberg_unlocked_achievements(uid, g.appid);
+        if unlocked.is_empty() {
+            return;
+        }
+        for a in &mut g.achievements {
+            if unlocked.contains(&a.internal_name) {
+                a.unlocked = true;
+            }
+        }
+    }
+
+    pub fn open_storage_hygiene(&mut self) {
+        let installed: HashSet<u32> = self
+            .games
+            .iter()
+            .filter(|g| g.is_installed())
+            .map(|g| g.appid)
+            .collect();
+        self.orphan_bloat = if cfg!(test) {
+            Vec::new()
+        } else {
+            scan_orphaned_linux_bloat(&installed)
+        };
+        self.storage_hygiene_open = true;
+    }
+
+    pub fn reclaim_orphan_bloat(&mut self, idx: usize) {
+        if idx >= self.orphan_bloat.len() {
+            return;
+        }
+        let item = self.orphan_bloat[idx].clone();
+        match delete_orphan_dir(&item.path) {
+            Ok(()) => {
+                self.orphan_bloat.remove(idx);
+                self.toast(format!(
+                    "Reclaimed {:.1} MB ({} for AppID {})",
+                    item.size_mb, item.kind, item.appid
+                ));
+            }
+            Err(e) => self.toast(format!("Cleanup failed: {e}")),
+        }
+    }
+
+    pub fn snapshot_selected_saves(&mut self) {
+        let g = self.selected_game().clone();
+        let dir = expand_tilde(&g.saves_path);
+        match snapshot_save_directory(g.appid, &g.title, &dir) {
+            Ok(arc) => self.toast(format!(
+                "Snapshot saved → {}",
+                arc.file_name().and_then(|n| n.to_str()).unwrap_or("archive.tar.gz")
+            )),
+            Err(e) => self.toast(format!("Snapshot failed: {e}")),
+        }
+    }
+
+    pub fn snapshot_uninstall_prompt_saves(&mut self) {
+        let Some(p) = self.uninstall_prompt.clone() else {
+            return;
+        };
+        let dir = expand_tilde(&p.report.primary_save_dir);
+        match snapshot_save_directory(p.appid, &p.title, &dir) {
+            Ok(arc) => self.toast(format!(
+                "Backup archived → {}",
+                arc.file_name().and_then(|n| n.to_str()).unwrap_or("backup.tar.gz")
+            )),
+            Err(e) => self.toast(format!("Backup failed: {e}")),
+        }
+    }
+
+    pub fn toggle_exe_picker(&mut self) {
+        if self.exe_picker_open {
+            self.exe_picker_open = false;
+            return;
+        }
+        let g = self.selected_game();
+        let path = expand_tilde(&g.game_path);
+        self.exe_candidates = list_game_executables(&path);
+        self.exe_picker_open = true;
+    }
+
+    pub fn set_custom_exe(&mut self, exe: Option<String>) {
+        let appid = self.selected_game().appid;
+        self.overrides.entry(appid).or_default().custom_exe = exe.clone();
+        save_user_overrides(&self.overrides);
+        self.exe_picker_open = false;
+        match exe {
+            Some(e) => self.toast(format!("0 MB Shim executable set to {e}")),
+            None => self.toast("0 MB Shim executable reset to Auto-detect".into()),
+        }
+    }
+
+    pub fn push_shim_cloud_saves(&mut self) {
+        if let Some((appid, title)) = self.shim_cloud_push_appid.take() {
+            if !cfg!(test) {
+                trigger_steam_cloud_push(appid);
+            }
+            self.toast(format!(
+                "Pushing {title} saves to Steam Cloud via headless Steam…"
+            ));
+        }
     }
 
     pub fn back_to_tier1(&mut self) {
@@ -1849,6 +2121,10 @@ impl AppState {
             persona_name,
             account_id32,
             steamid64,
+            custom_exe: self
+                .overrides
+                .get(&appid)
+                .and_then(|o| o.custom_exe.clone()),
         };
 
         let (pid, ran_with_shim) = if !cfg!(test) {
@@ -1869,11 +2145,15 @@ impl AppState {
         };
 
         let now = self.last_poll_t;
+        // Release decoded Library art LRU (~11.1 MB) while the user is playing a game
+        self.art_lru.clear();
+        release_freed_heap_to_os();
         self.active_session = Some(ActiveSession {
             appid,
             title: title.clone(),
             install_dir_name,
             engine_label,
+            ran_with_shim,
             pid,
             elapsed_secs: 0.0,
             vram_mb: 0,
@@ -2099,6 +2379,56 @@ impl AppState {
         self.accounts = load_steam_accounts();
         self.active_account_idx = 0;
         self.toast("Refreshed Steam accounts from loginusers.vdf".into());
+    }
+
+    /// Switch active Steam account and reload Library (playtime, launch opts, saves) + Store Wishlist.
+    pub fn switch_account(&mut self, idx: usize) {
+        if idx >= self.accounts.len() {
+            return;
+        }
+        self.active_account_idx = idx;
+        let name = self.accounts[idx].persona_name.clone();
+        self.reload_library_for_active_account(false);
+        self.store.steam_wishlist_ids.clear();
+        self.store.wishlist_items.clear();
+        self.refresh_store_wishlist_async();
+        self.toast(format!("Switched to {name} — reloaded library & wishlist"));
+    }
+
+    /// Force-refresh owned games catalog (e.g. after purchasing a game in browser) & disk installs.
+    pub fn refresh_library(&mut self) {
+        self.reload_library_for_active_account(true);
+        let installed = self.games.iter().filter(|g| g.is_installed()).count();
+        self.toast(format!(
+            "Library refreshed — {} owned · {} installed",
+            self.games.len(),
+            installed
+        ));
+    }
+
+    fn reload_library_for_active_account(&mut self, force_owned_refresh: bool) {
+        let uid = self.active_account().map(|a| a.account_id32);
+        let sid64 = self.active_account().map(|a| a.steamid64);
+        let prev_appid = self.games.get(self.selected_idx).map(|g| g.appid);
+        let real = build_real_library(
+            uid,
+            sid64,
+            &self.overrides,
+            &self.available_runtimes,
+            force_owned_refresh,
+        );
+        if !real.is_empty() {
+            self.games = real;
+            self.fetched_appids.clear();
+            self.art_lru.clear();
+            let next_idx = prev_appid
+                .and_then(|id| self.games.iter().position(|g| g.appid == id))
+                .unwrap_or(0);
+            self.selected_idx = next_idx.min(self.games.len().saturating_sub(1));
+            self.active_art_appid = 0;
+            self.request_art_async(self.selected_idx, false);
+            release_freed_heap_to_os();
+        }
     }
 
     pub fn save_mods_dir_override(&mut self) {
@@ -2804,6 +3134,9 @@ impl AppState {
                 if let Some(g) = self.games.get_mut(self.selected_idx) {
                     let mut pool_idx = 0usize;
                     for (id, w, h, rgba) in msg.items {
+                        if pool_idx >= MAX_ACH_EMBLEM_SLOTS {
+                            break;
+                        }
                         if let Some(a) = g.achievements.iter_mut().find(|a| a.id == id) {
                             if pool_idx >= self.ach_emblem_pool.len() {
                                 self.ach_emblem_pool.push(Pixels::new());
@@ -3001,6 +3334,7 @@ impl AppState {
                 }
                 StoreNetMsg::Wishlist(res) => {
                     self.store.wishlist_items = res.items;
+                    self.store.steam_wishlist_ids = res.steam_ids;
                     self.store.wishlist_steam_count = res.steam_count;
                     self.store.wishlist_private = res.profile_private;
                     self.store.wishlist_loading = false;
@@ -3058,7 +3392,9 @@ impl AppState {
                         && slot < 4
                         && self.store.plate_appids[slot] == appid
                     {
-                        self.store.plate_slots[slot].set(PLATE_W, PLATE_H, rgba);
+                        if let Some(ref slots) = self.store.plate_slots {
+                            slots[slot].set(PLATE_W, PLATE_H, rgba);
+                        }
                         changed = true;
                     }
                 }
@@ -3076,7 +3412,9 @@ impl AppState {
                             .as_ref()
                             .is_some_and(|d| d.appid == appid)
                     {
-                        self.store.media_slots[slot].set(MEDIA_W, MEDIA_H, rgba);
+                        if let Some(ref slots) = self.store.media_slots {
+                            slots[slot].set(MEDIA_W, MEDIA_H, rgba);
+                        }
                         self.store.media_loaded[slot] = true;
                         changed = true;
                     }
@@ -3086,7 +3424,7 @@ impl AppState {
 
         // 1c. Drain live active session process & VRAM telemetry probes
         while let Ok(probe) = self.session_rx.try_recv() {
-            let mut ended_title = None;
+            let mut ended: Option<(u32, String, f64, bool)> = None;
             if let Some(sess) = &mut self.active_session {
                 if sess.pid == probe.pid {
                     sess.probe_in_flight = false;
@@ -3094,17 +3432,46 @@ impl AppState {
                         sess.vram_mb = probe.vram_mb;
                     }
                     if !probe.alive && t >= sess.grace_until_t {
-                        ended_title = Some(sess.title.clone());
+                        ended = Some((
+                            sess.appid,
+                            sess.title.clone(),
+                            sess.elapsed_secs,
+                            sess.ran_with_shim,
+                        ));
                     }
                     changed = true;
                 }
             }
-            if let Some(title) = ended_title {
+            if let Some((appid, title, elapsed_secs, ran_with_shim)) = ended {
                 self.active_session = None;
                 let has_dls = !self.download_queue.is_empty();
                 if !has_dls && !cfg!(test) {
                     std::thread::spawn(shutdown_steam_reclaim_vram);
                 }
+
+                // 0 MB Shim lifecycle closure: track local playtime, merge Goldberg achievements,
+                // offer 1-click Cloud push, and auto-trigger 10-second crash autopsy if it died early!
+                if let Some(gidx) = self.games.iter().position(|g| g.appid == appid) {
+                    if elapsed_secs >= 30.0 {
+                        self.games[gidx].hours_played += (elapsed_secs / 3600.0) as f32;
+                        self.games[gidx].last_played = "Today".into();
+                    }
+                    if ran_with_shim {
+                        self.merge_goldberg_achievements_for_game(gidx);
+                        if elapsed_secs >= 15.0
+                            && matches!(self.games[gidx].cloud_status, CloudStatus::Synced)
+                        {
+                            self.shim_cloud_push_appid = Some((appid, title.clone()));
+                        }
+                    }
+                }
+
+                if elapsed_secs < 20.0 && !cfg!(test) {
+                    if let Some(tail) = read_game_crash_log_tail(appid, 25) {
+                        self.crash_autopsy = Some((appid, title.clone(), tail));
+                    }
+                }
+
                 self.status_toast = Some((
                     format!("{title} exited — Steam closed & VRAM reclaimed"),
                     t + 3.8,
@@ -3224,31 +3591,25 @@ impl AppState {
             }
         }
 
+        if !self.driver_pages_trimmed && t >= 1.5 && !cfg!(test) {
+            self.driver_pages_trimmed = true;
+            drop_cold_driver_pages();
+            release_freed_heap_to_os();
+        }
+
         if let Some(sess) = &mut self.active_session {
             if dt > 0.0 {
                 sess.elapsed_secs += dt;
                 changed = true;
             }
-            // Spawn a non-blocking process + GPU VRAM probe every 2.0 seconds
+            // Dispatch non-blocking process + GPU VRAM probe every 2.0s via persistent probe worker
             if !sess.probe_in_flight && (t - sess.last_probe_t) >= 2.0 && !cfg!(test) {
                 sess.last_probe_t = t;
                 sess.probe_in_flight = true;
-                let pid = sess.pid;
-                let appid = sess.appid;
-                let dir_name = sess.install_dir_name.clone();
-                let tx = self.session_tx.clone();
-                let waker = self.waker.clone();
-                std::thread::spawn(move || {
-                    let alive = is_game_or_launcher_alive(pid, appid, &dir_name);
-                    let vram_mb = if alive { query_gpu_vram_mb() } else { 0 };
-                    let _ = tx.send(SessionProbeResult {
-                        pid,
-                        alive,
-                        vram_mb,
-                    });
-                    if let Some(w) = waker {
-                        w();
-                    }
+                let _ = self.probe_io_tx.send(ProbeIoJob::Session {
+                    pid: sess.pid,
+                    appid: sess.appid,
+                    dir_name: sess.install_dir_name.clone(),
                 });
             }
         }
@@ -3266,16 +3627,7 @@ impl AppState {
                 if !front.probe_in_flight && (t - front.prev_poll_t) >= 1.0 {
                     front.prev_poll_t = t;
                     front.probe_in_flight = true;
-                    let appid = front.appid;
-                    let tx = self.dl_tx.clone();
-                    let waker = self.waker.clone();
-                    std::thread::spawn(move || {
-                        let res = poll_live_download_telemetry(appid);
-                        let _ = tx.send(res);
-                        if let Some(w) = waker {
-                            w();
-                        }
-                    });
+                    let _ = self.probe_io_tx.send(ProbeIoJob::Download { appid: front.appid });
                 }
             }
         }
@@ -3321,12 +3673,13 @@ fn build_real_library(
     steamid64: Option<u64>,
     overrides: &HashMap<u32, UserGameOverride>,
     available_runtimes: &[String],
+    force_owned_refresh: bool,
 ) -> Vec<GameEntry> {
     if cfg!(test) {
         return Vec::new();
     }
     let manifests = scan_installed_manifests();
-    let owned_catalog = load_owned_games_catalog(steamid64);
+    let owned_catalog = load_owned_games_catalog_ext(steamid64, force_owned_refresh);
     if manifests.is_empty() && owned_catalog.is_empty() {
         return Vec::new();
     }
@@ -4051,6 +4404,130 @@ fn spawn_store_art_worker(
                     }
                 }
                 release_freed_heap_to_os();
+            }
+        });
+}
+
+/// Single persistent network I/O worker (handles Library telemetry + Store API requests
+/// sequentially with zero per-click thread spawning or 64 MB glibc malloc arena bloat).
+fn spawn_net_io_worker(
+    rx: Receiver<NetIoJob>,
+    api_tx: Sender<TelemetryUpdate>,
+    store_net_tx: Sender<StoreNetMsg>,
+    waker: Arc<Mutex<Option<Waker>>>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("steam-net-io".into())
+        .spawn(move || {
+            let wake_ui = || {
+                if let Ok(guard) = waker.lock() {
+                    if let Some(ref w) = *guard {
+                        w();
+                    }
+                }
+            };
+            while let Ok(mut job) = rx.recv() {
+                // Coalesce bursty Telemetry jobs during fast Library scrolling (keep latest!)
+                if matches!(job, NetIoJob::Telemetry { .. }) {
+                    while let Ok(next) = rx.try_recv() {
+                        if matches!(next, NetIoJob::Telemetry { .. }) {
+                            job = next;
+                        } else {
+                            // Execute non-telemetry job immediately after draining
+                            run_net_io_job(next, &api_tx, &store_net_tx, &wake_ui);
+                        }
+                    }
+                }
+                run_net_io_job(job, &api_tx, &store_net_tx, &wake_ui);
+                release_freed_heap_to_os();
+            }
+        });
+}
+
+fn run_net_io_job(
+    job: NetIoJob,
+    api_tx: &Sender<TelemetryUpdate>,
+    store_net_tx: &Sender<StoreNetMsg>,
+    wake_ui: &impl Fn(),
+) {
+    match job {
+        NetIoJob::Telemetry {
+            appid,
+            title,
+            steamid64,
+            need_art,
+            workshop_ids,
+        } => {
+            let meta = fetch_live_steam_telemetry(appid, &title, steamid64, need_art, &workshop_ids);
+            let _ = api_tx.send(TelemetryUpdate { appid, meta });
+            wake_ui();
+        }
+        NetIoJob::StoreFrontpage => {
+            let fp = fetch_store_frontpage();
+            let _ = store_net_tx.send(StoreNetMsg::Frontpage(fp));
+            wake_ui();
+        }
+        NetIoJob::StoreSearch { query, cc } => {
+            let items = search_store_items(&query, &cc);
+            let _ = store_net_tx.send(StoreNetMsg::Search { query, items });
+            wake_ui();
+        }
+        NetIoJob::StoreWishlist {
+            sid64,
+            local_ids,
+            cc,
+        } => {
+            let res = fetch_store_wishlist(sid64, &local_ids, &cc);
+            let _ = store_net_tx.send(StoreNetMsg::Wishlist(res));
+            wake_ui();
+        }
+        NetIoJob::StoreDossier { appid, title, cc } => {
+            let extra = fetch_store_dossier(appid, &title, &cc);
+            let _ = store_net_tx.send(StoreNetMsg::Dossier(extra));
+            wake_ui();
+        }
+    }
+}
+
+/// Single persistent probe worker for 1s download telemetry and 2s active-session VRAM checks.
+fn spawn_probe_io_worker(
+    rx: Receiver<ProbeIoJob>,
+    session_tx: Sender<SessionProbeResult>,
+    dl_tx: Sender<LiveDownloadTelemetry>,
+    waker: Arc<Mutex<Option<Waker>>>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("steam-probe-io".into())
+        .spawn(move || {
+            let wake_ui = || {
+                if let Ok(guard) = waker.lock() {
+                    if let Some(ref w) = *guard {
+                        w();
+                    }
+                }
+            };
+            while let Ok(job) = rx.recv() {
+                match job {
+                    ProbeIoJob::Session {
+                        pid,
+                        appid,
+                        dir_name,
+                    } => {
+                        let alive = is_game_or_launcher_alive(pid, appid, &dir_name);
+                        let vram_mb = if alive { query_gpu_vram_mb() } else { 0 };
+                        let _ = session_tx.send(SessionProbeResult {
+                            pid,
+                            alive,
+                            vram_mb,
+                        });
+                        wake_ui();
+                    }
+                    ProbeIoJob::Download { appid } => {
+                        let res = poll_live_download_telemetry(appid);
+                        let _ = dl_tx.send(res);
+                        wake_ui();
+                    }
+                }
             }
         });
 }

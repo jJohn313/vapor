@@ -88,6 +88,7 @@ pub struct LaunchContext {
     pub persona_name: String,
     pub account_id32: u32,
     pub steamid64: u64,
+    pub custom_exe: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,6 +157,7 @@ pub struct UserGameOverride {
     pub mods_dir: Option<String>,
     pub launch_options: Option<String>,
     pub runtime: Option<String>,
+    pub custom_exe: Option<String>,
 }
 
 pub fn home_dir() -> PathBuf {
@@ -1332,7 +1334,7 @@ fn compute_size_mb(p: &Path) -> u32 {
     ((total / (1024 * 1024)) as u32).max(1)
 }
 
-/// Persist user overrides (`mods_dir`, `launch_options`, `runtime`) to `~/.config/steam-rust/overrides.tsv`.
+/// Persist user overrides (`mods_dir`, `launch_options`, `runtime`, `custom_exe`) to `~/.config/steam-rust/overrides.tsv`.
 pub fn load_user_overrides() -> HashMap<u32, UserGameOverride> {
     let path = app_config_dir().join("overrides.tsv");
     let Ok(raw) = fs::read_to_string(path) else {
@@ -1340,8 +1342,8 @@ pub fn load_user_overrides() -> HashMap<u32, UserGameOverride> {
     };
     let mut map = HashMap::new();
     for line in raw.lines() {
-        let parts: Vec<&str> = line.splitn(4, '\t').collect();
-        if parts.len() == 4 {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() >= 4 {
             if let Ok(appid) = parts[0].parse::<u32>() {
                 map.insert(
                     appid,
@@ -1349,6 +1351,10 @@ pub fn load_user_overrides() -> HashMap<u32, UserGameOverride> {
                         mods_dir: (!parts[1].is_empty()).then(|| parts[1].to_string()),
                         launch_options: (!parts[2].is_empty()).then(|| parts[2].to_string()),
                         runtime: (!parts[3].is_empty()).then(|| parts[3].to_string()),
+                        custom_exe: parts
+                            .get(4)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| (*s).to_string()),
                     },
                 );
             }
@@ -1363,11 +1369,12 @@ pub fn save_user_overrides(map: &HashMap<u32, UserGameOverride>) {
     let mut lines = Vec::new();
     for (appid, ov) in map {
         lines.push(format!(
-            "{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}",
             appid,
             ov.mods_dir.as_deref().unwrap_or("").replace('\t', " "),
             ov.launch_options.as_deref().unwrap_or("").replace('\t', " "),
-            ov.runtime.as_deref().unwrap_or("").replace('\t', " ")
+            ov.runtime.as_deref().unwrap_or("").replace('\t', " "),
+            ov.custom_exe.as_deref().unwrap_or("").replace('\t', " ")
         ));
     }
     let _ = fs::write(dir.join("overrides.tsv"), lines.join("\n"));
@@ -1456,13 +1463,25 @@ pub fn discover_proton_runtimes() -> Vec<String> {
 }
 
 /// Load ALL owned Steam games (including uninstalled titles) from local Steam/launcher caches
-/// and optionally from Valve's `IPlayerService/GetOwnedGames/v1/` API if `STEAM_API_KEY` is configured.
-pub fn load_owned_games_catalog(steamid64: Option<u64>) -> Vec<OwnedGameStub> {
+/// and refresh from Valve's `IPlayerService/GetOwnedGames/v1/` API if `STEAM_API_KEY` is configured
+/// and the local cache is missing, > 6 hours old, or `force_refresh` is true.
+pub fn load_owned_games_catalog_ext(
+    steamid64: Option<u64>,
+    force_refresh: bool,
+) -> Vec<OwnedGameStub> {
     let mut by_id: HashMap<u32, OwnedGameStub> = HashMap::new();
+    let own_cache = app_cache_dir().join("owned_games.json");
+    let own_cache_stale = force_refresh
+        || fs::metadata(&own_cache)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|age| age.as_secs() > 6 * 3600)
+            .unwrap_or(true);
 
     // 1. Check local JSON owned-game caches (steam-rust own cache or steam_tui shared cache)
     let cache_paths = [
-        app_cache_dir().join("owned_games.json"),
+        own_cache,
         home_dir().join(".cache/steam_tui/owned_cache.json"),
     ];
     for path in &cache_paths {
@@ -1475,9 +1494,8 @@ pub fn load_owned_games_catalog(steamid64: Option<u64>) -> Vec<OwnedGameStub> {
         }
     }
 
-    // 2. If a user-configured STEAM_API_KEY is available (env or config.env) and our cache is empty,
-    //    query Valve's official GetOwnedGames Web API and persist to ~/.cache/steam-rust/owned_games.json
-    if by_id.is_empty() {
+    // 2. Refresh from Valve's official GetOwnedGames Web API if empty, stale (>6h), or forced
+    if by_id.is_empty() || own_cache_stale {
         if let (Some(sid), Some(api_key)) = (steamid64, read_optional_steam_api_key()) {
             let url = format!(
                 "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?key={api_key}&steamid={sid}&include_appinfo=1&include_played_free_games=1"
@@ -1488,7 +1506,7 @@ pub fn load_owned_games_catalog(steamid64: Option<u64>) -> Vec<OwnedGameStub> {
                     save_owned_cache_json(&parsed);
                     for stub in parsed {
                         if !is_filtered_tool(&stub.name) {
-                            by_id.entry(stub.appid).or_insert(stub);
+                            by_id.insert(stub.appid, stub);
                         }
                     }
                 }
@@ -1731,16 +1749,43 @@ pub fn write_steam_compat_tool(appid: u32, runtime_display: &str) {
 }
 
 fn map_runtime_display_to_vdf_name(display: &str) -> String {
-    let low = display.to_lowercase();
-    if low == "native linux" || low == "steam default" {
-        String::new()
-    } else if low.contains("experimental") {
-        "proton_experimental".to_string()
-    } else if low.contains("hotfix") {
-        "proton_hotfix".to_string()
-    } else {
-        display.to_string()
+    let low = display.trim().to_lowercase();
+    if low == "native linux" || low == "steam default" || low.is_empty() {
+        return String::new();
     }
+    if low.contains("experimental") {
+        return "proton_experimental".to_string();
+    }
+    if low.contains("hotfix") {
+        return "proton_hotfix".to_string();
+    }
+    // Official Valve numbered Proton releases ("Proton 9.0 (Beta)" -> "proton_9", "Proton 10.0" -> "proton_10")
+    if let Some(rest) = low.strip_prefix("proton ") {
+        let major: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !major.is_empty() {
+            return format!("proton_{major}");
+        }
+    }
+    // Check compatibilitytools.d/<name>/compatibilitytool.vdf for internal tool name
+    let compat_dir = steam_root().join("compatibilitytools.d").join(display);
+    if let Ok(vdf) = fs::read_to_string(compat_dir.join("compatibilitytool.vdf")) {
+        if let Some(id) = parse_compat_tool_internal_name(&vdf) {
+            return id;
+        }
+    }
+    display.to_string()
+}
+
+fn parse_compat_tool_internal_name(vdf: &str) -> Option<String> {
+    let idx = vdf.find("\"compat_tools\"")?;
+    let rest = &vdf[idx + "\"compat_tools\"".len()..];
+    let brace = rest.find('{')?;
+    let inside = &rest[brace + 1..];
+    let q1 = inside.find('"')?;
+    let after = &inside[q1 + 1..];
+    let q2 = after.find('"')?;
+    let name = after[..q2].trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 fn parse_owned_cache_json(json: &str) -> Vec<OwnedGameStub> {
@@ -2131,6 +2176,11 @@ pub fn dispatch_real_game_launch(ctx: &LaunchContext) -> Result<(u32, bool), Str
         }
     }
 
+    // Restore original Valve steamclient DLLs if a prior 0 MB Shim run backed them up
+    if !ctx.is_native_linux {
+        restore_shim_prefix_dlls(&ctx.compat_data_path);
+    }
+
     // Native Headless Steam fallback / official launch
     let appid = ctx.appid;
     let offline = ctx.offline;
@@ -2304,17 +2354,169 @@ fn sync_goldberg_user_config(shim_dir: &Path, persona_name: &str, steamid64: u64
     let _ = fs::write(settings_dir.join("configs.user.ini"), ini);
 }
 
+/// Merge user `WINEDLLOVERRIDES=...` inside launch options with the required 0 MB Goldberg Shim
+/// overrides (`steamclient,steamclient64=n,b;winebrowser.exe=d`) so proxy DLL mods (REFramework,
+/// OptiScaler, Special K, BepInEx) never clobber the shim when executed via `/bin/sh -c`.
+pub fn merge_shim_winedlloverrides(launch_options: &str) -> (String, String) {
+    const SHIM_OVR: &str = "steamclient,steamclient64=n,b;winebrowser.exe=d";
+    let mut extra_parts: Vec<String> = Vec::new();
+    let mut cleaned_tokens: Vec<String> = Vec::new();
+
+    // Tokenize respecting single & double quotes
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut tokens: Vec<String> = Vec::new();
+    for ch in launch_options.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                cur.push(ch);
+            }
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+
+    for tok in tokens {
+        if let Some(val) = tok.strip_prefix("WINEDLLOVERRIDES=") {
+            let unquoted = val
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim_matches(';');
+            if !unquoted.is_empty() {
+                extra_parts.push(unquoted.to_string());
+            }
+        } else {
+            cleaned_tokens.push(tok);
+        }
+    }
+
+    let merged_env = if extra_parts.is_empty() {
+        SHIM_OVR.to_string()
+    } else {
+        format!("{};{SHIM_OVR}", extra_parts.join(";"))
+    };
+    (merged_env, cleaned_tokens.join(" "))
+}
+
+/// Restore backed-up Valve `steamclient*.dll` files inside a Proton prefix before Official Steam launches.
+pub fn restore_shim_prefix_dlls(compat_data_path: &Path) {
+    for sub in [
+        "pfx/drive_c/Program Files (x86)/Steam",
+        "pfx/drive_c/windows/system32",
+        "pfx/drive_c/windows/syswow64",
+    ] {
+        let dir = compat_data_path.join(sub);
+        if !dir.is_dir() {
+            continue;
+        }
+        for dll in ["steamclient64.dll", "steamclient.dll"] {
+            let bak = dir.join(format!("{dll}.steam-rust-orig"));
+            let dst = dir.join(dll);
+            if bak.is_file() {
+                let _ = fs::remove_file(&dst);
+                let _ = fs::rename(&bak, &dst);
+            }
+        }
+    }
+}
+
+/// List candidate executables inside a game's install directory (for the Tier 2 Custom Exe Picker).
+pub fn list_game_executables(install_path: &Path) -> Vec<String> {
+    let mut found: Vec<(String, u64)> = Vec::new();
+    let mut stack = vec![(install_path.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 3 {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let low = entry.file_name().to_str().unwrap_or("").to_lowercase();
+            if p.is_dir() {
+                if !low.starts_with('.')
+                    && low != "easyanticheat"
+                    && low != "battleye"
+                    && low != "_commonredist"
+                    && low != "redist"
+                {
+                    stack.push((p, depth + 1));
+                }
+                continue;
+            }
+            if low.contains("unins") || low.contains("crash") || low.contains("vcredist") {
+                continue;
+            }
+            let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            let is_bin = low.ends_with(".exe")
+                || ((low.ends_with(".x86_64") || !low.contains('.')) && sz > 100_000 && is_elf_binary(&p));
+            if is_bin {
+                if let Ok(rel) = p.strip_prefix(install_path) {
+                    found.push((rel.to_string_lossy().into_owned(), sz));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| b.1.cmp(&a.1));
+    found.into_iter().take(12).map(|(p, _)| p).collect()
+}
+
+/// Read the last `max_lines` of a crashed game's stderr/Proton log for 10-second crash autopsy.
+pub fn read_game_crash_log_tail(appid: u32, max_lines: usize) -> Option<String> {
+    let candidates = [
+        app_cache_dir().join("logs").join(format!("game_{appid}.log")),
+        home_dir().join(format!("steam-{appid}.log")),
+    ];
+    for p in &candidates {
+        if let Ok(raw) = fs::read_to_string(p) {
+            let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+            if !lines.is_empty() {
+                let start = lines.len().saturating_sub(max_lines);
+                return Some(lines[start..].join("\n"));
+            }
+        }
+    }
+    None
+}
+
 fn launch_via_native_shim(ctx: &LaunchContext) -> Result<u32, String> {
     let shim_dir = find_shim_dir().ok_or_else(|| "Goldberg shim directory not found".to_string())?;
-    let (exe_path, is_elf) = find_primary_executable(&ctx.install_path, ctx.is_native_linux)
-        .ok_or_else(|| "Primary game executable not found".to_string())?;
+    let (exe_path, is_elf) = if let Some(ref custom) = ctx.custom_exe {
+        let p = if Path::new(custom).is_absolute() {
+            PathBuf::from(custom)
+        } else {
+            ctx.install_path.join(custom)
+        };
+        if p.is_file() {
+            let elf = !p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+            (p, elf)
+        } else {
+            find_primary_executable(&ctx.install_path, ctx.is_native_linux)
+                .ok_or_else(|| "Primary game executable not found".to_string())?
+        }
+    } else {
+        find_primary_executable(&ctx.install_path, ctx.is_native_linux)
+            .ok_or_else(|| "Primary game executable not found".to_string())?
+    };
     let cwd = exe_path.parent().unwrap_or(&ctx.install_path);
 
     sync_goldberg_user_config(&shim_dir, &ctx.persona_name, ctx.steamid64);
 
-    // Direct Goldberg Save Root (zero symlinks, zero split-brain saves):
-    // Point `gbe_fork` (`GseSavePath`) straight at `~/.local/share/Steam/userdata/<account_id32>`
-    // so both 0 MB Shim and Official Steam read/write `<userdata>/<uid>/<appid>/remote/` identically.
     let mut env_vars: Vec<(String, String)> = vec![
         ("SteamAppId".into(), ctx.appid.to_string()),
         ("SteamGameId".into(), ctx.appid.to_string()),
@@ -2330,6 +2532,9 @@ fn launch_via_native_shim(ctx: &LaunchContext) -> Result<u32, String> {
         let gse_save = format_goldberg_save_root(&userdata_root, is_elf);
         env_vars.push(("GseSavePath".into(), gse_save));
     }
+
+    let (merged_overrides, cleaned_launch_opts) =
+        merge_shim_winedlloverrides(&ctx.launch_options);
 
     let base_cmd: Vec<String> = if is_elf {
         let ld = format!(
@@ -2364,6 +2569,11 @@ fn launch_via_native_shim(ctx: &LaunchContext) -> Result<u32, String> {
                     let dst_dir = ctx.compat_data_path.join(sub);
                     if dst_dir.is_dir() {
                         let dst = dst_dir.join(dll);
+                        let bak = dst_dir.join(format!("{dll}.steam-rust-orig"));
+                        // Preserve original Valve DLL once so Official Steam launches restore cleanly
+                        if dst.is_file() && !bak.is_file() {
+                            let _ = fs::copy(&dst, &bak);
+                        }
                         let _ = fs::remove_file(&dst);
                         let _ = fs::copy(&src, &dst);
                     }
@@ -2382,10 +2592,7 @@ fn launch_via_native_shim(ctx: &LaunchContext) -> Result<u32, String> {
             ctx.compat_data_path.to_string_lossy().into_owned(),
         ));
         env_vars.push(("PROTON_DISABLE_LSTEAMCLIENT".into(), "1".into()));
-        env_vars.push((
-            "WINEDLLOVERRIDES".into(),
-            "steamclient,steamclient64=n,b;winebrowser.exe=d".into(),
-        ));
+        env_vars.push(("WINEDLLOVERRIDES".into(), merged_overrides));
         env_vars.push(("WINEDLLPATH".into(), shim_proton.to_string_lossy().into_owned()));
 
         vec![
@@ -2402,13 +2609,24 @@ fn launch_via_native_shim(ctx: &LaunchContext) -> Result<u32, String> {
         .collect::<Vec<_>>()
         .join(" ");
 
-    let shell_cmd = if ctx.launch_options.trim().is_empty() {
-        format!("exec {quoted_base}")
-    } else if ctx.launch_options.contains("%command%") {
-        format!("exec {}", ctx.launch_options.replace("%command%", &quoted_base))
+    let eff_opts = if is_elf {
+        ctx.launch_options.trim()
     } else {
-        format!("exec {quoted_base} {}", ctx.launch_options)
+        cleaned_launch_opts.trim()
     };
+    let shell_cmd = if eff_opts.is_empty() {
+        format!("exec {quoted_base}")
+    } else if eff_opts.contains("%command%") {
+        format!("exec {}", eff_opts.replace("%command%", &quoted_base))
+    } else {
+        format!("exec {quoted_base} {eff_opts}")
+    };
+
+    let logs_dir = app_cache_dir().join("logs");
+    let _ = fs::create_dir_all(&logs_dir);
+    let stderr_io = fs::File::create(logs_dir.join(format!("game_{}.log", ctx.appid)))
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
 
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
@@ -2416,7 +2634,7 @@ fn launch_via_native_shim(ctx: &LaunchContext) -> Result<u32, String> {
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr_io);
     for (k, v) in env_vars {
         cmd.env(k, v);
     }
@@ -3828,4 +4046,240 @@ pub fn format_relative_timestamp(unix_secs: u64) -> String {
     } else {
         format!("{} yrs ago", days / 365)
     }
+}
+
+/// Measured Linux runtime overhead (`compatdata` Wine prefix + `shadercache`) for one game.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GameLinuxDiskAudit {
+    pub prefix_mb: f32,
+    pub shader_mb: f32,
+}
+
+/// One orphaned `compatdata/<appid>` or `shadercache/<appid>` directory left behind after uninstall.
+#[derive(Clone, Debug)]
+pub struct OrphanBloatEntry {
+    pub appid: u32,
+    pub path: PathBuf,
+    pub kind: &'static str,
+    pub size_mb: f32,
+    pub has_saves: bool,
+}
+
+fn dir_size_bytes_bounded(root: &Path, max_entries: usize) -> u64 {
+    let mut total = 0u64;
+    let mut visited = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            visited += 1;
+            if visited > max_entries {
+                return total;
+            }
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(e.path());
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn prefix_has_user_saves(compat_dir: &Path) -> bool {
+    let user_root = compat_dir.join("pfx/drive_c/users/steamuser");
+    for sub in ["Documents", "Saved Games", "AppData/Local", "AppData/Roaming"] {
+        let d = user_root.join(sub);
+        if let Ok(rd) = fs::read_dir(d) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_lowercase();
+                if n != "microsoft" && n != "temp" && n != "wine" && !n.starts_with('.') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Measure a game's Wine prefix (`compatdata/<appid>`) and shader cache (`shadercache/<appid>`) across all Steam libraries.
+pub fn measure_game_linux_disk_bloat(appid: u32) -> GameLinuxDiskAudit {
+    let mut prefix_bytes = 0u64;
+    let mut shader_bytes = 0u64;
+    let id = appid.to_string();
+    for lib in discover_library_folders() {
+        let sa = lib.join("steamapps");
+        let pfx = sa.join("compatdata").join(&id);
+        if pfx.is_dir() {
+            prefix_bytes = prefix_bytes.saturating_add(dir_size_bytes_bounded(&pfx, 12_000));
+        }
+        let sh = sa.join("shadercache").join(&id);
+        if sh.is_dir() {
+            shader_bytes = shader_bytes.saturating_add(dir_size_bytes_bounded(&sh, 6_000));
+        }
+    }
+    GameLinuxDiskAudit {
+        prefix_mb: prefix_bytes as f32 / 1_048_576.0,
+        shader_mb: shader_bytes as f32 / 1_048_576.0,
+    }
+}
+
+/// Scan all Steam library folders for orphaned `compatdata/<appid>` and `shadercache/<appid>`
+/// belonging to uninstalled games (ignoring Valve runtime IDs like Proton/Sniper/SLR < 2500000 with known tools).
+pub fn scan_orphaned_linux_bloat(installed_appids: &HashSet<u32>) -> Vec<OrphanBloatEntry> {
+    let mut out = Vec::new();
+    for lib in discover_library_folders() {
+        let sa = lib.join("steamapps");
+        for (sub, kind) in [("compatdata", "Prefix"), ("shadercache", "Shaders")] {
+            let dir = sa.join(sub);
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let Ok(appid) = e.file_name().to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
+                // Skip Steam client/runtime internal IDs (0 = default pfx) and currently installed games
+                if appid == 0 || installed_appids.contains(&appid) {
+                    continue;
+                }
+                let bytes = dir_size_bytes_bounded(&p, 10_000);
+                let size_mb = bytes as f32 / 1_048_576.0;
+                if size_mb < 1.0 {
+                    continue;
+                }
+                let has_saves = kind == "Prefix" && prefix_has_user_saves(&p);
+                out.push(OrphanBloatEntry {
+                    appid,
+                    path: p,
+                    kind,
+                    size_mb,
+                    has_saves,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        b.size_mb
+            .partial_cmp(&a.size_mb)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
+pub fn delete_orphan_dir(path: &Path) -> Result<(), String> {
+    // Safety guard: only allow deleting inside a `compatdata/` or `shadercache/` Steam directory
+    let s = path.to_string_lossy();
+    if !s.contains("/compatdata/") && !s.contains("/shadercache/") {
+        return Err("Refusing to delete non-compatdata/shadercache path".into());
+    }
+    fs::remove_dir_all(path).map_err(|e| e.to_string())
+}
+
+/// Create a timestamped `.tar.gz` snapshot of a game's local save directory under `~/Backups/steam-rust-saves/`.
+pub fn snapshot_save_directory(appid: u32, title: &str, save_dir: &Path) -> Result<PathBuf, String> {
+    if !save_dir.exists() {
+        return Err("Save directory does not exist on disk yet".into());
+    }
+    let backup_root = home_dir().join("Backups/steam-rust-saves");
+    fs::create_dir_all(&backup_root).map_err(|e| e.to_string())?;
+    let slug: String = title
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(24)
+        .collect();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let archive = backup_root.join(format!("{appid}_{slug}_{ts}.tar.gz"));
+    let parent = save_dir.parent().unwrap_or_else(|| Path::new("/"));
+    let leaf = save_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ".".into());
+    let status = Command::new("tar")
+        .args(["-czf", &archive.to_string_lossy(), "-C", &parent.to_string_lossy(), &leaf])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("tar failed: {e}"))?;
+    if status.success() {
+        Ok(archive)
+    } else {
+        Err("tar exited with error while snapshotting saves".into())
+    }
+}
+
+/// Read Goldberg `gbe_fork` locally unlocked achievement internal names from `userdata/<uid>/<appid>/achievements.json`.
+pub fn load_goldberg_unlocked_achievements(account_id32: u32, appid: u32) -> HashSet<String> {
+    let mut unlocked = HashSet::new();
+    if account_id32 == 0 {
+        return unlocked;
+    }
+    let candidates = [
+        steam_root()
+            .join("userdata")
+            .join(account_id32.to_string())
+            .join(appid.to_string())
+            .join("achievements.json"),
+        steam_root()
+            .join("userdata")
+            .join(account_id32.to_string())
+            .join(appid.to_string())
+            .join("remote/achievements.json"),
+    ];
+    for path in &candidates {
+        let Ok(raw) = fs::read_to_string(path) else {
+            continue;
+        };
+        let mut pos = 0usize;
+        while let Some(rel) = raw[pos..].find("\"earned\"") {
+            let abs = pos + rel;
+            pos = abs + 8;
+            let after = raw[pos..].trim_start().trim_start_matches(':').trim_start();
+            if after.starts_with("true") {
+                // Walk backwards to find the enclosing key `"ACH_NAME": {`
+                if let Some(brace) = raw[..abs].rfind('{') {
+                    let before = raw[..brace].trim_end().trim_end_matches(':').trim_end();
+                    if let Some(end_q) = before.rfind('"') {
+                        if let Some(start_q) = before[..end_q].rfind('"') {
+                            let name = &before[start_q + 1..end_q];
+                            if !name.is_empty() {
+                                unlocked.insert(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    unlocked
+}
+
+/// Trigger a lightweight headless Steam Cloud sync for an appid after a 0 MB Shim session.
+pub fn trigger_steam_cloud_push(appid: u32) {
+    let _ = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            "steam_flags='-silent -nofriendsui -nochatui -noverifyfiles -cef-disable-gpu -cef-disable-gpu-compositing -cef-in-process-gpu'; \
+             if ! pgrep -x steam >/dev/null 2>&1; then \
+               /usr/bin/steam $steam_flags >/dev/null 2>&1 & \
+               sleep 10; \
+               /usr/bin/steam -shutdown >/dev/null 2>&1; \
+             else \
+               /usr/bin/steam steam://validate/{appid} >/dev/null 2>&1; \
+             fi"
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }

@@ -161,13 +161,23 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
                 .color(palette::TEXT)
                 .placeholder("Search library…", palette::TEXT_MUTED)
                 .on_edit(|s: &mut AppState| &mut s.search),
+        )
+        .child(
+            row()
+                .key("refresh-library-btn")
+                .px(5.0)
+                .py(3.0)
+                .radius(5.0)
+                .hover(palette::HOVER_WHITE)
+                .on_press(|s: &mut AppState| s.refresh_library())
+                .child(svg(&icons::REFRESH, 11.0, palette::TEXT_MUTED)),
         );
 
     let filter_tab = |label: &'static str, mode: FilterMode| {
         let active = s.filter == mode;
         row()
             .key(format!("filter-{label}"))
-            .px(9.0)
+            .px(7.0)
             .py(3.0)
             .radius(6.0)
             .fill(if active { gp.accent_soft } else { Color::TRANSPARENT })
@@ -186,18 +196,27 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
         .justify_between()
         .child(
             row()
-                .gap(4.0)
+                .gap(2.0)
                 .child(filter_tab("ALL", FilterMode::All))
-                .child(filter_tab("INSTALLED", FilterMode::Installed)),
+                .child(filter_tab("INSTALLED", FilterMode::Installed))
+                .child(filter_tab("QUICK", FilterMode::QuickWins)),
         )
         .child(
-            text(format!(
-                "{} titles · {:.0} GB",
-                filtered.len(),
-                s.total_installed_gb()
-            ))
-            .font(typo::MONO_SM)
-            .color(palette::TEXT_MUTED),
+            row()
+                .key("btn-storage-hygiene")
+                .px(6.0)
+                .py(2.5)
+                .gap(5.0)
+                .center_y()
+                .radius(5.0)
+                .hover(palette::HOVER_WHITE)
+                .on_press(|s: &mut AppState| s.open_storage_hygiene())
+                .child(
+                    text(format!("{:.0} GB", s.total_installed_gb()))
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT_MUTED),
+                )
+                .child(svg(&icons::TRASH, 10.0, palette::TEXT_MUTED)),
         );
 
     let mut list = col().key("game-list").w_full().gap(2.0);

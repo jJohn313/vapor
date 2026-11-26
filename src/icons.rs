@@ -58,6 +58,12 @@ pub static EXTERNAL: Icon = Icon {
     body: r#"<path d="M6.2 3.2H12.8V9.8M12.6 3.4L4.2 11.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub static REFRESH: Icon = Icon {
+    name: "refresh",
+    view: 16.0,
+    body: r#"<path d="M13 8A5 5 0 1 1 11.5 4.4M13 2.8V5.6H10.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub static TRASH: Icon = Icon {
     name: "trash",
     view: 16.0,

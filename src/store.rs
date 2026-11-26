@@ -1,5 +1,9 @@
 use crate::launch_opts::{DeckCompatReport, fetch_deck_compat_report, lookup_renodx_hdr};
-use crate::steam::{fetch_hltb_hours, load_awacy_anticheat_map};
+use crate::perf_est::{
+    RigFpsEstimate, ValveFrameRateStats, estimate_rig_performance, fetch_valve_framerate_stats,
+    local_rig_profile,
+};
+use crate::steam::{fetch_hltb_hours, home_dir, load_awacy_anticheat_map};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
@@ -132,6 +136,7 @@ pub struct StoreFrontpage {
 #[derive(Clone, Debug, Default)]
 pub struct StoreWishlistResult {
     pub items: Vec<StoreItem>,
+    pub steam_ids: Vec<u32>,
     pub steam_count: usize,
     pub profile_private: bool,
 }
@@ -151,8 +156,20 @@ pub struct StoreDossierExtra {
     pub deck_compat: Option<DeckCompatReport>,
     pub hltb_hours: Option<f32>,
     pub anticheat_note: Option<String>,
+    pub anticheat_broken: bool,
+    pub anticheat_supported: bool,
     pub renodx_hdr: Option<String>,
     pub live_players: Option<u32>,
+    // Pre-Purchase Linux Truth & Value fields (parsed from already-fetched appdetails + CheapShark 24h cache)
+    pub categories: Vec<String>,
+    pub genres: Vec<String>,
+    pub drm_notice: Option<String>,
+    pub third_party_account: Option<String>,
+    pub dlc_count: usize,
+    pub historical_low_usd: Option<f32>,
+    // Valve live Deck/PC FPS telemetry + Local Rig scaling estimate
+    pub valve_fps: Option<ValveFrameRateStats>,
+    pub rig_estimate: Option<RigFpsEstimate>,
 }
 
 pub fn format_cents_price(cents: u32, currency: &str) -> String {
@@ -569,18 +586,18 @@ pub fn fetch_store_wishlist(
             merged.push(id);
         }
     }
-    merged.truncate(40);
+    merged.truncate(200);
 
     let cc_use = if cc.is_empty() { "US" } else { cc };
-    let items = if merged.is_empty() {
-        Vec::new()
-    } else {
-        fetch_browse_items_batch(&merged, cc_use, false)
-    };
+    let mut items = Vec::new();
+    for chunk in merged.chunks(40) {
+        items.extend(fetch_browse_items_batch(chunk, cc_use, false));
+    }
 
     StoreWishlistResult {
         items,
         steam_count: steam_ids.len(),
+        steam_ids,
         profile_private,
     }
 }
@@ -668,6 +685,31 @@ pub fn fetch_store_dossier(appid: u32, title: &str, cc: &str) -> StoreDossierExt
                 extra.linux_min_specs = parse_steam_req_html(&min_html);
             }
         }
+
+        // Pre-purchase traps & feature badges already inside `appdetails` (0 extra HTTP calls!)
+        if let Some(drm) = extract_json_str(&raw, "\"drm_notice\":\"") {
+            let clean = decode_html_text(&drm);
+            if !clean.is_empty() {
+                extra.drm_notice = Some(clean);
+            }
+        }
+        if let Some(ext_acc) = extract_json_str(&raw, "\"ext_user_account_notice\":\"") {
+            let clean = decode_html_text(&ext_acc);
+            if !clean.is_empty() {
+                extra.third_party_account = Some(clean);
+            }
+        }
+        extra.categories = extract_appdetails_descriptions(&raw, "\"categories\":[", 10);
+        extra.genres = extract_appdetails_descriptions(&raw, "\"genres\":[", 5);
+        if let Some(dlc_pos) = raw.find("\"dlc\":[") {
+            let slice = &raw[dlc_pos + "\"dlc\":[".len()..];
+            if let Some(end) = slice.find(']') {
+                extra.dlc_count = slice[..end]
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .count();
+            }
+        }
     }
 
     // 3. Decision telemetry (ProtonDB, Valve Deck Compat, HLTB, AWACY Anti-Cheat, RenoDX HDR)
@@ -693,10 +735,105 @@ pub fn fetch_store_dossier(appid: u32, title: &str, cc: &str) -> StoreDossierExt
         .filter(|c| c.is_ascii_alphanumeric())
         .collect::<String>();
     if let Some(info) = awacy.get(&key) {
+        let low = info.to_lowercase();
+        extra.anticheat_broken = low.contains("broken") || low.contains("denied");
+        extra.anticheat_supported = low.contains("supported") || low.contains("running");
         extra.anticheat_note = Some(info.clone());
     }
 
+    // 4. Historical Low (CheapShark public API, 24h cached) + Valve live FPS & Local Rig scaling estimate
+    extra.historical_low_usd = fetch_historical_low_usd(appid);
+    extra.valve_fps = fetch_valve_framerate_stats(appid);
+    let rig = local_rig_profile();
+    extra.rig_estimate = Some(estimate_rig_performance(
+        rig,
+        extra.valve_fps.as_ref(),
+        &extra.pc_min_specs,
+        &extra.pc_rec_specs,
+    ));
+
     extra
+}
+
+fn extract_appdetails_descriptions(raw: &str, array_key: &str, max: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(pos) = raw.find(array_key) else {
+        return out;
+    };
+    let slice = &raw[pos + array_key.len()..];
+    let end = slice.find(']').unwrap_or(slice.len());
+    let mut cur = 0usize;
+    while let Some(rel) = slice[cur..end].find("\"description\":\"") {
+        let start = cur + rel + "\"description\":\"".len();
+        if let Some(val) = read_json_string_at(slice, start) {
+            let clean = decode_html_text(&val);
+            if !clean.is_empty() && !out.contains(&clean) {
+                out.push(clean);
+                if out.len() >= max {
+                    break;
+                }
+            }
+        }
+        cur = start + 4;
+    }
+    out
+}
+
+/// Fetch all-time historical low price (USD) from CheapShark's free public API (24h disk cache).
+fn fetch_historical_low_usd(appid: u32) -> Option<f32> {
+    let cache_dir = home_dir().join(".cache/steam-rust/hist_low");
+    let cache_p = cache_dir.join(format!("{appid}.txt"));
+    if let Ok(meta) = fs::metadata(&cache_p) {
+        let fresh = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|d| d.as_secs() < 24 * 3600);
+        if fresh {
+            if let Ok(raw) = fs::read_to_string(&cache_p) {
+                let t = raw.trim();
+                return if t == "none" { None } else { t.parse::<f32>().ok() };
+            }
+        }
+    }
+
+    let deals_url = format!("https://www.cheapshark.com/api/1.0/deals?steamAppID={appid}&pageSize=1");
+    let out1 = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "4",
+            "-A",
+            "SteamRust/0.1 (linux-native-client)",
+            &deals_url,
+        ])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let body1 = String::from_utf8_lossy(&out1.stdout);
+    let game_id = extract_json_str(&body1, "\"gameID\":\"")?;
+
+    let game_url = format!("https://www.cheapshark.com/api/1.0/games?id={game_id}");
+    let out2 = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "4",
+            "-A",
+            "SteamRust/0.1 (linux-native-client)",
+            &game_url,
+        ])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let body2 = String::from_utf8_lossy(&out2.stdout);
+    let low_pos = body2.find("\"cheapestPriceEver\"")?;
+    let price_str = extract_json_str(&body2[low_pos..], "\"price\":\"")?;
+    let price = price_str.parse::<f32>().ok()?;
+
+    let _ = fs::create_dir_all(&cache_dir);
+    let _ = fs::write(&cache_p, format!("{price:.2}"));
+    Some(price)
 }
 
 /// Batched call to Valve's public `IStoreBrowseService/GetItems/v1/` (50+ AppIDs in 1 HTTP request!).

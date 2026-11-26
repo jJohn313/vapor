@@ -407,7 +407,7 @@ fn detail_tabs_strip(s: &AppState, gp: GamePalette) -> El {
             .key(key)
             .gap(7.0)
             .pt(4.0)
-            .on_press(move |s: &mut AppState| s.detail_tab = tab)
+            .on_press(move |s: &mut AppState| s.set_detail_tab(tab))
             .child(
                 row().px(4.0).child(
                     text(label)
@@ -680,11 +680,81 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
         left = left.child(picker);
     }
 
+    if game.is_installed() && game.engine_mode.supports_shim() {
+        let custom_exe_lbl = s
+            .overrides
+            .get(&game.appid)
+            .and_then(|o| o.custom_exe.clone())
+            .unwrap_or_else(|| "Auto-detect (0 MB Shim)".into());
+        left = left.child(editorial_row(
+            "cfg-custom-exe",
+            "0 MB Shim Executable",
+            custom_exe_lbl,
+            palette::TEXT_SECONDARY,
+            Some(&icons::SETTINGS),
+            |s: &mut AppState| s.toggle_exe_picker(),
+        ));
+        if s.exe_picker_open {
+            let mut ep = col().key("exe-picker-list").w_full().py(4.0).gap(4.0);
+            ep = ep.child(
+                row()
+                    .key("exe-opt-auto")
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(gp.glass)
+                    .border(1.0, palette::HAIRLINE_SOFT)
+                    .hover(palette::HOVER_WHITE)
+                    .on_press(|s: &mut AppState| s.set_custom_exe(None))
+                    .child(
+                        text("Auto-detect primary executable")
+                            .font(typo::MONO_SM)
+                            .color(gp.primary),
+                    ),
+            );
+            for (ei, cand) in s.exe_candidates.iter().enumerate() {
+                let c_clone = cand.clone();
+                ep = ep.child(
+                    row()
+                        .key(format!("exe-opt-{ei}"))
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(6.0)
+                        .fill(gp.glass)
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(move |s: &mut AppState| s.set_custom_exe(Some(c_clone.clone())))
+                        .child(
+                            text(cand.clone())
+                                .font(typo::MONO_SM)
+                                .color(palette::TEXT)
+                                .truncate_middle(),
+                        ),
+                );
+            }
+            left = left.child(ep);
+        }
+        left = left.child(
+            text("Note: 0 MB Shim uses native HID/XInput controllers (use Official Steam for Steam Input/gyro).")
+                .font(typo::MONO_SM)
+                .color(palette::TEXT_MUTED)
+                .wrap(),
+        );
+    }
+
     let path_str = game.game_path.clone();
+    let disk_sub = if s.active_prefix_mb >= 1.0 || s.active_shader_mb >= 1.0 {
+        format!(
+            "{}  ·  Prefix {:.0} MB · Shaders {:.0} MB",
+            path_str, s.active_prefix_mb, s.active_shader_mb
+        )
+    } else {
+        path_str.clone()
+    };
     left = left.child(editorial_row(
         "cfg-game-path",
-        "Game Directory",
-        path_str.clone(),
+        "Game Directory & Linux Overhead",
+        disk_sub,
         palette::TEXT_SECONDARY,
         Some(&icons::FOLDER),
         move |s: &mut AppState| s.open_folder(&path_str, "game folder"),
@@ -699,6 +769,53 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
         Some(&icons::FOLDER),
         move |s: &mut AppState| s.open_folder(&saves_str, "saves folder"),
     ));
+
+    if game.is_installed() {
+        let mut save_actions = row().gap(8.0).center_y().child(
+            row()
+                .key("btn-snapshot-saves")
+                .px(10.0)
+                .py(5.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .fill(gp.glass)
+                .border(1.0, gp.accent_border)
+                .hover(gp.accent_soft)
+                .on_press(|s: &mut AppState| s.snapshot_selected_saves())
+                .child(svg(&icons::DOWNLOAD, 11.0, gp.primary))
+                .child(
+                    text("SNAPSHOT SAVES (.tar.gz)")
+                        .font(typo::BADGE)
+                        .color(gp.primary),
+                ),
+        );
+        if s.shim_cloud_push_appid
+            .as_ref()
+            .is_some_and(|(id, _)| *id == game.appid)
+        {
+            save_actions = save_actions.child(
+                row()
+                    .key("btn-push-shim-cloud")
+                    .px(10.0)
+                    .py(5.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(palette::PLAYABLE_GREEN_BG)
+                    .border(1.0, palette::PLAYABLE_GREEN.alpha(0.5))
+                    .hover(palette::HOVER_WHITE)
+                    .on_press(|s: &mut AppState| s.push_shim_cloud_saves())
+                    .child(svg(&icons::REFRESH, 11.0, palette::PLAYABLE_GREEN))
+                    .child(
+                        text("PUSH CLOUD SAVES")
+                            .font(typo::BADGE)
+                            .color(palette::PLAYABLE_GREEN),
+                    ),
+            );
+        }
+        left = left.child(save_actions);
+    }
 
     let (cloud_txt, cloud_col) = if s.offline_mode {
         ("Paused (Offline Mode)".to_string(), palette::UPDATE_AMBER)
@@ -1818,25 +1935,49 @@ fn uninstall_confirm_modal(s: &AppState, gp: GamePalette) -> El {
                 )
                 .child(
                     row()
-                        .key("btn-open-backup-saves")
-                        .px(14.0)
-                        .py(7.0)
-                        .gap(8.0)
+                        .gap(10.0)
                         .center_y()
-                        .radius(7.0)
-                        .fill(gp.glass_strong)
-                        .border(1.0, gp.primary.alpha(0.6))
-                        .hover(gp.accent_soft)
-                        .on_press(move |s: &mut AppState| {
-                            s.open_folder(&dir_for_btn, "save folder for backup")
-                        })
-                        .child(svg(&icons::FOLDER, 13.0, gp.primary))
                         .child(
-                            text("Open Save Folder to Back Up")
-                                .font(typo::BUTTON)
-                                .color(palette::TEXT),
+                            row()
+                                .key("btn-snapshot-uninstall-saves")
+                                .px(14.0)
+                                .py(7.0)
+                                .gap(7.0)
+                                .center_y()
+                                .radius(7.0)
+                                .fill(gp.accent_soft)
+                                .border(1.0, gp.primary.alpha(0.75))
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(|s: &mut AppState| s.snapshot_uninstall_prompt_saves())
+                                .child(svg(&icons::DOWNLOAD, 13.0, gp.primary))
+                                .child(
+                                    text("Snapshot Saves (.tar.gz)")
+                                        .font(typo::BUTTON)
+                                        .color(gp.primary),
+                                ),
                         )
-                        .child(svg(&icons::EXTERNAL, 11.0, gp.primary)),
+                        .child(
+                            row()
+                                .key("btn-open-backup-saves")
+                                .px(14.0)
+                                .py(7.0)
+                                .gap(8.0)
+                                .center_y()
+                                .radius(7.0)
+                                .fill(gp.glass_strong)
+                                .border(1.0, palette::HAIRLINE)
+                                .hover(gp.accent_soft)
+                                .on_press(move |s: &mut AppState| {
+                                    s.open_folder(&dir_for_btn, "save folder for backup")
+                                })
+                                .child(svg(&icons::FOLDER, 13.0, palette::TEXT_SECONDARY))
+                                .child(
+                                    text("Open Save Folder")
+                                        .font(typo::BUTTON)
+                                        .color(palette::TEXT),
+                                )
+                                .child(svg(&icons::EXTERNAL, 11.0, palette::TEXT_SECONDARY)),
+                        ),
                 ),
         );
     }

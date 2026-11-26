@@ -2,6 +2,7 @@ mod art;
 mod icons;
 mod launch_opts;
 mod model;
+mod perf_est;
 mod steam;
 mod store;
 mod theme;
@@ -72,7 +73,11 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
     match ev.key {
         Key::Escape => {
-            if s.launch_wizard.is_some() {
+            if s.crash_autopsy.is_some() {
+                s.crash_autopsy = None;
+            } else if s.storage_hygiene_open {
+                s.storage_hygiene_open = false;
+            } else if s.launch_wizard.is_some() {
                 s.launch_wizard = None;
             } else if s.install_prompt.is_some() {
                 s.install_prompt = None;
@@ -88,6 +93,8 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.editing_mods_dir = false;
             } else if s.proton_picker_open {
                 s.proton_picker_open = false;
+            } else if s.exe_picker_open {
+                s.exe_picker_open = false;
             } else if s.tier == ViewTier::Tier2 {
                 s.back_to_tier1();
             } else {
@@ -756,6 +763,65 @@ mod tests {
         assert_eq!(ledger.len(), 5);
         assert_eq!(ledger[0], ("OS".into(), "Windows 10 64-bit".into()));
         assert_eq!(ledger[4], ("Storage".into(), "25 GB available space".into()));
+    }
+
+    #[test]
+    fn shim_winedlloverrides_merges_without_clobbering_goldberg() {
+        let (env_val, cleaned) = steam::merge_shim_winedlloverrides(
+            r#"WINEDLLOVERRIDES="dinput8=n,b;dxgi=n,b" gamemoderun %command% -novid"#,
+        );
+        assert!(env_val.contains("dinput8=n,b;dxgi=n,b"));
+        assert!(env_val.contains("steamclient,steamclient64=n,b;winebrowser.exe=d"));
+        assert!(!cleaned.contains("WINEDLLOVERRIDES="));
+        assert_eq!(cleaned, "gamemoderun %command% -novid");
+    }
+
+    #[test]
+    fn valve_fps_parser_and_rig_scaling_estimator_behave_physically() {
+        let cp_json = r#"{"response":{"frame_rates":[{"clusterid":"3","report_days":30,"report_count":"3104782","mean_frame_rate":33,"frame_rate_histogram":[0.6,0.3,0.8,2.3,12.4,0.0,63.2,0,0,0,0,0,20.0,0,0,0,0,0,0,0,0,0,0,0,0]},{"clusterid":"4","report_days":30,"report_count":"3238850","mean_frame_rate":36,"frame_rate_histogram":[0.1,0.2,0.4,1.8,4.4,10.5,54.9,0,0,18.6,0,0,0.05,0,0,0,0,0,8.8,0,0,0,0,0,0]}]}}"#;
+        let stats = perf_est::parse_valve_framerate_stats_json(1091500, cp_json).unwrap();
+        assert_eq!(stats.deck_lcd.as_ref().unwrap().mean_fps as u32, 33);
+        assert_eq!(stats.deck_oled.as_ref().unwrap().mean_fps as u32, 36);
+        assert_eq!(stats.deck_oled.as_ref().unwrap().dominant_fps, 30);
+
+        let rig = perf_est::LocalRigProfile {
+            gpu_name: "NVIDIA GeForce RTX 4070 SUPER".into(),
+            gpu_vram_gb: 12.0,
+            gpu_rel_vs_deck: perf_est::lookup_gpu_perf_vs_deck("NVIDIA GeForce RTX 4070 SUPER").0,
+            gpu_matched: true,
+            supports_dlss: true,
+            supports_dlss_fg: true,
+            supports_fsr_fg: true,
+            cpu_name: "AMD Ryzen 7 7800X3D".into(),
+            cpu_threads: 16,
+            cpu_rel_vs_deck: perf_est::lookup_cpu_perf_vs_deck("AMD Ryzen 7 7800X3D", 16),
+            ram_gb: 32.0,
+            res_w: 2560,
+            res_h: 1440,
+            refresh_hz: 165,
+            max_drive_free_gb: 450.0,
+        };
+        let rec = vec![
+            ("Memory".into(), "16 GB RAM".into()),
+            ("Graphics".into(), "RTX 2060 SUPER (8 GB)".into()),
+            ("Storage".into(), "70 GB available space".into()),
+        ];
+        let est = perf_est::estimate_rig_performance(&rig, Some(&stats), &[], &rec);
+        let low = est.native_low.unwrap();
+        let high = est.native_high.unwrap();
+        assert!(low >= 85 && high <= 185, "unexpected Cyberpunk 1440p band: {low}-{high}");
+        assert!(est.upscaled_label.as_deref().unwrap().contains("DLSS Q"));
+        assert!(est.fg_label.as_deref().unwrap().contains("DLSS FG"));
+        assert_eq!(est.vram_status, perf_est::FitStatus::Ok);
+        assert_eq!(est.ram_status, perf_est::FitStatus::Ok);
+        assert_eq!(est.disk_status, perf_est::FitStatus::Ok);
+
+        // Saturated light game (Hades: 98% @ 90 FPS on OLED) -> Monitor Cap
+        let hades_json = r#"{"response":{"frame_rates":[{"clusterid":"4","report_days":31,"report_count":"605411","mean_frame_rate":89,"frame_rate_histogram":[0,0,0,0,0,0,0,0,0,1.1,0,0,0,0,0,0,0,0,98.3,0,0,0,0,0,0]}]}}"#;
+        let hstats = perf_est::parse_valve_framerate_stats_json(1145360, hades_json).unwrap();
+        let hest = perf_est::estimate_rig_performance(&rig, Some(&hstats), &[], &[]);
+        assert!(hest.deck_saturated);
+        assert!(hest.headline.contains("Monitor Cap"));
     }
 
     #[test]

@@ -16,13 +16,16 @@ pub fn view(s: &AppState) -> El {
         StoreView::Dossier => dossier_view(s, gp),
     };
 
-    col()
+    let mut root = col()
         .key("store-root")
         .w_full()
         .h_full()
         .fill(rgba(9, 11, 15, 168))
-        .child(store_top_frame(s, gp))
-        .child(el().w_full().grow(1.0).min_h(0.0).child(content))
+        .child(store_top_frame(s, gp));
+    if let Some(strip) = crate::ui::top_bar::top_strip(s) {
+        root = root.child(strip);
+    }
+    root.child(el().w_full().grow(1.0).min_h(0.0).child(content))
 }
 
 /// Persistent ghosted top navigation rail shared across all Store stages & sub-views.
@@ -366,8 +369,8 @@ fn sentinel_tick(sec: u8, label: &'static str, active: bool, gp: GamePalette) ->
 /// Stage 01: Asymmetric Spotlight Feature (~476px tall so Stage 02 peeks cleanly at bottom of 780px viewport)
 /// Right ~66% hero art with soft horizontal `.clip_fade(230.0)` + diagonal 108° scrim.
 fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
-    let spots = s.store_visible_spotlights();
-    let Some(item) = spots.get(s.store.spotlight_idx).or_else(|| spots.first()).cloned() else {
+    let spots = s.store_visible_spotlights_refs();
+    let Some(item) = spots.get(s.store.spotlight_idx).or_else(|| spots.first()).copied() else {
         return el().w_full().h(120.0);
     };
 
@@ -680,8 +683,8 @@ fn stage01_spotlight(s: &AppState, gp: GamePalette) -> El {
 /// Features subtle gallery vertical stagger + whisper ±0.65° micro-tilt that springs flat to 0° on hover,
 /// dimming unfocused plates to 0.42 opacity while keeping all text level and razor-sharp.
 fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
-    let all_deals = s.store_visible_deals();
-    let slice = s.store_visible_deals_page();
+    let all_deals = s.store_visible_deals_refs();
+    let slice = s.store_visible_deals_page_refs();
     let total_deals = all_deals.len();
     let start_num = if total_deals == 0 {
         0
@@ -757,7 +760,7 @@ fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
             0.011
         };
 
-        let item_click = item.clone();
+        let item_click = (*item).clone();
 
         let mut art_plate = el()
             .key(format!("deal-plate-art-{slot}"))
@@ -765,7 +768,7 @@ fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
             .h(305.0)
             .rotate(tilt_rad)
             .rotate_motion(Spring::from_motion(0.24, 0.0))
-            .pixels_fit(&s.store.plate_slots[slot], SurfaceFit::Fill)
+            .fill(rgba(20, 24, 32, 210))
             .border(
                 1.0,
                 if is_hovered {
@@ -774,6 +777,9 @@ fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
                     rgba(255, 255, 255, 18)
                 },
             );
+        if let Some(ref slots) = s.store.plate_slots {
+            art_plate = art_plate.pixels_fit(&slots[slot], SurfaceFit::Fill);
+        }
 
         if item.discount_pct > 0 {
             art_plate = art_plate.child(
@@ -917,7 +923,7 @@ fn stage02_weekly_deals(s: &AppState, gp: GamePalette) -> El {
 /// Stage 03: Live Activity Pulse — Asymmetric Giant Concurrent Counter + Hairline Leaderboard.
 /// Text-only rows consume 0 extra GPU atlas slots; hovering swaps the ambient Aurora + hero backdrop.
 fn stage03_live_pulse(s: &AppState, gp: GamePalette) -> El {
-    let list = s.store_visible_pulse();
+    let list = s.store_visible_pulse_refs();
 
     let header = row()
         .w_full()
@@ -1018,7 +1024,7 @@ fn stage03_live_pulse(s: &AppState, gp: GamePalette) -> El {
     for (idx, item) in list.iter().take(10).enumerate() {
         let hovered = s.store.hovered_pulse_idx == Some(idx);
         let owned = s.is_owned_appid(item.appid);
-        let item_click = item.clone();
+        let item_click = (*item).clone();
 
         let metric = if item.peak_players > 0 {
             format!("{} IN GAME", format_commas(item.peak_players))
@@ -1165,6 +1171,7 @@ fn search_view(s: &AppState, gp: GamePalette) -> El {
         .iter()
         .filter(|i| !s.store.hide_owned || !s.is_owned_appid(i.appid))
         .collect();
+    let visible_count = visible.len();
     let mut list = col().w_full();
     if s.store.searching {
         list = list.child(
@@ -1231,7 +1238,7 @@ fn search_view(s: &AppState, gp: GamePalette) -> El {
                     text(format!(
                         "SEARCH RESULTS  //  \"{}\"  ({} FOUND)",
                         s.store.last_search_query.to_uppercase(),
-                        s.store.search_results.len()
+                        visible_count
                     ))
                     .font(typo::STORE_STAGE_NUM)
                     .color(gp.primary),
@@ -1779,7 +1786,28 @@ fn dossier_view(s: &AppState, gp: GamePalette) -> El {
                                 .font(typo::BUTTON)
                                 .color(if in_wl { gp.primary } else { palette::TEXT }),
                         ),
-                ),
+                )
+                .child(if !owned {
+                    row()
+                        .key("dossier-sync-owned")
+                        .h(40.0)
+                        .px(13.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(999.0)
+                        .fill(rgba(255, 255, 255, 10))
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.refresh_library())
+                        .child(svg(&icons::REFRESH, 12.0, palette::TEXT_SECONDARY))
+                        .child(
+                            text("SYNC OWNED")
+                                .font(typo::BADGE)
+                                .color(palette::TEXT_SECONDARY),
+                        )
+                } else {
+                    el()
+                }),
         )
         .child(
             text(format!(
@@ -1932,27 +1960,287 @@ fn dossier_overview_tab(
             extra
                 .and_then(|e| e.anticheat_note.clone())
                 .unwrap_or_else(|| "None / Unlisted".into()),
-            if extra.and_then(|e| e.anticheat_note.as_ref()).is_some() {
+            if extra.is_some_and(|e| e.anticheat_broken) {
+                palette::DANGER_RED
+            } else if extra.is_some_and(|e| e.anticheat_supported) {
+                palette::PLAYABLE_GREEN
+            } else if extra.and_then(|e| e.anticheat_note.as_ref()).is_some() {
                 palette::UPDATE_AMBER
             } else {
                 palette::PLAYABLE_GREEN
             },
         ));
 
+    // Pre-Purchase Linux Truth & Value strip (Price/hr, Historical Low, Est. Rig FPS, DRM/Launcher traps, Key features)
+    let mut intel_chips = row().w_full().gap(8.0).center_y();
+    let mut has_intel = false;
+    let chip = |lbl: String, fg: rune::Color, bg: rune::Color, brd: rune::Color| -> El {
+        row()
+            .px(10.0)
+            .py(5.0)
+            .radius(6.0)
+            .fill(bg)
+            .border(1.0, brd)
+            .child(text(lbl).font(typo::BADGE).color(fg))
+    };
+
+    if let Some(est) = extra.and_then(|e| e.rig_estimate.as_ref()) {
+        if est.native_low.is_some() {
+            has_intel = true;
+            intel_chips = intel_chips.child(
+                row()
+                    .key("dossier-jump-fps")
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(gp.accent_soft)
+                    .border(1.0, gp.accent_border)
+                    .hover(palette::HOVER_WHITE)
+                    .on_press(|s: &mut AppState| s.store.dossier_tab = DossierTab::System)
+                    .child(text(est.headline.clone()).font(typo::BADGE).color(gp.primary)),
+            );
+        }
+    }
+    if let Some(h) = extra.and_then(|e| e.hltb_hours).filter(|&h| h >= 1.0) {
+        if item.final_cents > 0 {
+            has_intel = true;
+            let per_hr = (item.final_cents as f32 / 100.0) / h;
+            let cur = if item.currency.is_empty() {
+                "$"
+            } else {
+                item.currency.as_str()
+            };
+            intel_chips = intel_chips.child(chip(
+                format!("{cur} {per_hr:.2} / HR"),
+                palette::TEXT,
+                rgba(255, 255, 255, 10),
+                palette::HAIRLINE_SOFT,
+            ));
+        }
+    }
+    if let Some(low_usd) = extra.and_then(|e| e.historical_low_usd) {
+        has_intel = true;
+        let is_atl = item.final_cents > 0 && (item.final_cents as f32 / 100.0) <= low_usd * 1.12;
+        intel_chips = intel_chips.child(chip(
+            if is_atl {
+                format!("ALL-TIME LOW (~${low_usd:.2})")
+            } else {
+                format!("HIST. LOW: ${low_usd:.2}")
+            },
+            if is_atl {
+                palette::PLAYABLE_GREEN
+            } else {
+                palette::TEXT_SECONDARY
+            },
+            if is_atl {
+                palette::PLAYABLE_GREEN_BG
+            } else {
+                rgba(255, 255, 255, 10)
+            },
+            if is_atl {
+                palette::PLAYABLE_GREEN.alpha(0.45)
+            } else {
+                palette::HAIRLINE_SOFT
+            },
+        ));
+    }
+    if let Some(drm) = extra.and_then(|e| e.drm_notice.as_deref()) {
+        has_intel = true;
+        let base = drm.split('(').next().unwrap_or(drm).trim();
+        let short: String = if base.chars().count() > 30 {
+            format!("{}…", base.chars().take(29).collect::<String>().trim_end())
+        } else {
+            base.to_string()
+        };
+        intel_chips = intel_chips.child(chip(
+            format!("DRM: {short}"),
+            palette::DANGER_RED,
+            rgba(235, 75, 90, 28),
+            palette::DANGER_RED.alpha(0.55),
+        ));
+    }
+    if let Some(acc) = extra.and_then(|e| e.third_party_account.as_deref()) {
+        has_intel = true;
+        let base = acc.split('(').next().unwrap_or(acc).trim();
+        let short: String = if base.chars().count() > 30 {
+            format!("{}…", base.chars().take(29).collect::<String>().trim_end())
+        } else {
+            base.to_string()
+        };
+        intel_chips = intel_chips.child(chip(
+            format!("3RD-PARTY: {short}"),
+            palette::UPDATE_AMBER,
+            rgba(245, 185, 65, 24),
+            palette::UPDATE_AMBER.alpha(0.50),
+        ));
+    }
+    if let Some(e) = extra {
+        if e.dlc_count > 0 {
+            has_intel = true;
+            intel_chips = intel_chips.child(chip(
+                format!("{} DLC", e.dlc_count),
+                palette::TEXT_MUTED,
+                rgba(255, 255, 255, 8),
+                palette::HAIRLINE_SOFT,
+            ));
+        }
+    }
+
+    // Compact capability strip (Co-op / Split-screen / Controller / Cloud / Workshop / Genres)
+    let mut feat_chips = row().w_full().gap(6.0).center_y();
+    let mut has_feats = false;
+    if let Some(e) = extra {
+        for g in e.genres.iter().take(3) {
+            has_feats = true;
+            feat_chips = feat_chips.child(chip(
+                g.to_uppercase(),
+                gp.primary,
+                rgba(255, 255, 255, 8),
+                palette::HAIRLINE_SOFT,
+            ));
+        }
+        for c in &e.categories {
+            let low = c.to_lowercase();
+            let keep = low.contains("co-op")
+                || low.contains("split")
+                || low.contains("controller")
+                || low.contains("cloud")
+                || low.contains("workshop")
+                || low.contains("family")
+                || low.contains("single-player")
+                || low.contains("pvp");
+            if keep {
+                has_feats = true;
+                feat_chips = feat_chips.child(chip(
+                    c.clone(),
+                    palette::TEXT_SECONDARY,
+                    rgba(0, 0, 0, 58),
+                    palette::HAIRLINE_SOFT,
+                ));
+            }
+        }
+    }
+
+    // Optional expanded interactive screenshot lightbox (clicking any thumbnail previews it large)
+    let lightbox = s.store.active_media_idx.and_then(|idx| {
+        let slots = s.store.media_slots.as_ref()?;
+        let shot_count = extra.map(|e| e.screenshots.len().min(4)).unwrap_or(0);
+        if idx >= shot_count {
+            return None;
+        }
+        Some(
+            col()
+                .key("dossier-shot-lightbox")
+                .w_full()
+                .gap(8.0)
+                .padding(12.0)
+                .radius(10.0)
+                .fill(rgba(0, 0, 0, 145))
+                .border(1.0, gp.accent_border)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .child(
+                            text(format!("CAPTURE  {} / {}", idx + 1, shot_count))
+                                .font(typo::BADGE)
+                                .color(gp.primary),
+                        )
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    row()
+                                        .key("lb-prev")
+                                        .px(8.0)
+                                        .py(4.0)
+                                        .radius(5.0)
+                                        .fill(rgba(255, 255, 255, 12))
+                                        .hover(palette::HOVER_WHITE)
+                                        .on_press(move |s: &mut AppState| {
+                                            let prev = if idx == 0 {
+                                                shot_count.saturating_sub(1)
+                                            } else {
+                                                idx - 1
+                                            };
+                                            s.store.active_media_idx = Some(prev);
+                                        })
+                                        .child(svg(&icons::CHEVRON_LEFT, 12.0, palette::TEXT)),
+                                )
+                                .child(
+                                    row()
+                                        .key("lb-next")
+                                        .px(8.0)
+                                        .py(4.0)
+                                        .radius(5.0)
+                                        .fill(rgba(255, 255, 255, 12))
+                                        .hover(palette::HOVER_WHITE)
+                                        .on_press(move |s: &mut AppState| {
+                                            s.store.active_media_idx =
+                                                Some((idx + 1) % shot_count.max(1));
+                                        })
+                                        .child(svg(&icons::CHEVRON_RIGHT, 12.0, palette::TEXT)),
+                                )
+                                .child(
+                                    row()
+                                        .key("lb-close")
+                                        .px(8.0)
+                                        .py(4.0)
+                                        .radius(5.0)
+                                        .fill(rgba(255, 255, 255, 12))
+                                        .hover(palette::HOVER_WHITE)
+                                        .on_press(|s: &mut AppState| {
+                                            s.store.active_media_idx = None;
+                                        })
+                                        .child(svg(&icons::CLOSE, 12.0, palette::TEXT_SECONDARY)),
+                                ),
+                        ),
+                )
+                .child(
+                    el().w_full()
+                        .h(380.0)
+                        .radius(8.0)
+                        .clip_rounded(8.0)
+                        .pixels_fit(&slots[idx], SurfaceFit::Fit),
+                ),
+        )
+    });
+
     let mut media_slit = row().gap(14.0).center_y();
     let shot_count = extra.map(|e| e.screenshots.len().min(4)).unwrap_or(0);
     for slot in 0..shot_count {
         let loaded = s.store.media_loaded[slot];
-        media_slit = media_slit.child(
-            el().key(format!("dossier-shot-{slot}"))
-                .w(310.0)
-                .h(174.0)
-                .radius(6.0)
-                .clip_rounded(6.0)
-                .border(1.0, palette::HAIRLINE)
-                .opacity(if loaded { 1.0 } else { 0.65 })
-                .pixels_fit(&s.store.media_slots[slot], SurfaceFit::Fill),
-        );
+        let is_selected = s.store.active_media_idx == Some(slot);
+        let mut shot_el = el()
+            .key(format!("dossier-shot-{slot}"))
+            .w(310.0)
+            .h(174.0)
+            .radius(6.0)
+            .clip_rounded(6.0)
+            .fill(rgba(18, 22, 30, 210))
+            .border(
+                if is_selected { 2.0 } else { 1.0 },
+                if is_selected {
+                    gp.primary
+                } else {
+                    palette::HAIRLINE
+                },
+            )
+            .opacity(if loaded { 1.0 } else { 0.65 })
+            .hover(palette::HOVER_WHITE)
+            .on_press(move |s: &mut AppState| {
+                s.store.active_media_idx = if s.store.active_media_idx == Some(slot) {
+                    None
+                } else {
+                    Some(slot)
+                };
+            });
+        if let Some(ref slots) = s.store.media_slots {
+            shot_el = shot_el.pixels_fit(&slots[slot], SurfaceFit::Fill);
+        }
+        media_slit = media_slit.child(shot_el);
     }
 
     let tr_url = extra
@@ -1988,39 +2276,58 @@ fn dossier_overview_tab(
             ),
     );
 
-    col()
+    let mut ov_col = col()
         .w_full()
-        .gap(16.0)
+        .gap(14.0)
         .child(
             text(desc.to_string())
                 .font(typo::STORE_QUOTE_LG)
                 .color(rgba(232, 236, 244, 232))
                 .wrap(),
         )
-        .child(decision_row)
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(svg(&icons::SLASH, 11.0, gp.primary))
-                        .child(
-                            text("MEDIA SLIT · DIRECT IN-GAME CAPTURES")
-                                .font(typo::STORE_STAGE_NUM)
-                                .color(palette::TEXT_MUTED),
-                        ),
-                )
-                .child(
-                    el().key("dossier-media-slit-scroll")
-                        .w_full()
-                        .scroll_x()
-                        .scroll_edge_fade(28.0)
-                        .child(media_slit),
-                ),
-        )
+        .child(decision_row);
+    if has_intel {
+        ov_col = ov_col.child(
+            el().w_full()
+                .scroll_x()
+                .scroll_edge_fade(18.0)
+                .child(intel_chips),
+        );
+    }
+    if has_feats {
+        ov_col = ov_col.child(
+            el().w_full()
+                .scroll_x()
+                .scroll_edge_fade(18.0)
+                .child(feat_chips),
+        );
+    }
+    if let Some(lb) = lightbox {
+        ov_col = ov_col.child(lb);
+    }
+    ov_col.child(
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(svg(&icons::SLASH, 11.0, gp.primary))
+                    .child(
+                        text("MEDIA SLIT · CLICK ANY CAPTURE TO EXPAND")
+                            .font(typo::STORE_STAGE_NUM)
+                            .color(palette::TEXT_MUTED),
+                    ),
+            )
+            .child(
+                el().key("dossier-media-slit-scroll")
+                    .w_full()
+                    .scroll_x()
+                    .scroll_edge_fade(28.0)
+                    .child(media_slit),
+            ),
+    )
 }
 
 fn dossier_reviews_tab(
@@ -2187,6 +2494,191 @@ fn dossier_system_tab(
     };
 
     let mut out = col().w_full().gap(14.0);
+
+    // Performance & Hardware Fit (Valve Live Telemetry -> Local Rig Scaling Estimate)
+    if let Some(est) = extra.and_then(|e| e.rig_estimate.as_ref()) {
+        use crate::perf_est::FitStatus;
+        let fit_color = |st: FitStatus| match st {
+            FitStatus::Ok => palette::PLAYABLE_GREEN,
+            FitStatus::Tight => palette::UPDATE_AMBER,
+            FitStatus::Short => palette::DANGER_RED,
+            FitStatus::Unknown => palette::TEXT_MUTED,
+        };
+
+        let mut mod_row = row().gap(8.0).center_y();
+        if let Some(ref up) = est.upscaled_label {
+            mod_row = mod_row.child(
+                row()
+                    .px(9.0)
+                    .py(4.0)
+                    .radius(5.0)
+                    .fill(rgba(255, 255, 255, 10))
+                    .border(1.0, palette::HAIRLINE_SOFT)
+                    .child(text(up.clone()).font(typo::MONO_SM).color(palette::TEXT)),
+            );
+        }
+        if let Some(ref fg) = est.fg_label {
+            mod_row = mod_row.child(
+                row()
+                    .px(9.0)
+                    .py(4.0)
+                    .radius(5.0)
+                    .fill(gp.accent_soft)
+                    .border(1.0, gp.accent_border)
+                    .child(text(fg.clone()).font(typo::MONO_SM).color(gp.primary)),
+            );
+        }
+
+        let fit_row = row()
+            .gap(8.0)
+            .center_y()
+            .child(
+                row()
+                    .px(9.0)
+                    .py(4.0)
+                    .radius(5.0)
+                    .fill(rgba(0, 0, 0, 72))
+                    .border(1.0, fit_color(est.vram_status).alpha(0.45))
+                    .child(
+                        text(est.vram_note.clone())
+                            .font(typo::BADGE)
+                            .color(fit_color(est.vram_status)),
+                    ),
+            )
+            .child(
+                row()
+                    .px(9.0)
+                    .py(4.0)
+                    .radius(5.0)
+                    .fill(rgba(0, 0, 0, 72))
+                    .border(1.0, fit_color(est.ram_status).alpha(0.45))
+                    .child(
+                        text(est.ram_note.clone())
+                            .font(typo::BADGE)
+                            .color(fit_color(est.ram_status)),
+                    ),
+            )
+            .child(
+                row()
+                    .px(9.0)
+                    .py(4.0)
+                    .radius(5.0)
+                    .fill(rgba(0, 0, 0, 72))
+                    .border(1.0, fit_color(est.disk_status).alpha(0.45))
+                    .child(
+                        text(est.disk_note.clone())
+                            .font(typo::BADGE)
+                            .color(fit_color(est.disk_status)),
+                    ),
+            );
+
+        // Mini Valve Deck 5-FPS histogram bar strip (from live GetGameFrameRateStats)
+        let mut hist_strip = row().gap(3.0).items_end().h(38.0);
+        if let Some(deck) = extra
+            .and_then(|e| e.valve_fps.as_ref())
+            .and_then(|v| v.preferred_deck())
+        {
+            let max_pct = deck
+                .histogram
+                .iter()
+                .take(20)
+                .copied()
+                .fold(1.0f32, f32::max);
+            for (b, &pct) in deck.histogram.iter().take(20).enumerate() {
+                let h_px = ((pct / max_pct) * 34.0).clamp(2.0, 34.0);
+                let is_dom = (b as u32) * 5 == deck.dominant_fps;
+                hist_strip = hist_strip.child(
+                    el().w(8.0)
+                        .h(h_px)
+                        .radius(2.0)
+                        .fill(if is_dom {
+                            gp.primary
+                        } else if pct >= 5.0 {
+                            gp.primary.alpha(0.48)
+                        } else {
+                            rgba(255, 255, 255, 22)
+                        }),
+                );
+            }
+        }
+
+        out = out.child(
+            col()
+                .key("dossier-perf-panel")
+                .w_full()
+                .padding(16.0)
+                .gap(10.0)
+                .radius(10.0)
+                .fill(rgba(0, 0, 0, 86))
+                .border(1.0, gp.accent_border)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(svg(&icons::SLASH, 12.0, gp.primary))
+                                .child(
+                                    text("PERFORMANCE ESTIMATE  ·  VALVE TELEMETRY → YOUR RIG")
+                                        .font(typo::STORE_STAGE_NUM)
+                                        .color(gp.primary),
+                                ),
+                        )
+                        .child(
+                            text(est.rig_summary.clone())
+                                .font(typo::MONO_SM)
+                                .color(palette::TEXT_MUTED),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(18.0)
+                        .center_y()
+                        .justify_between()
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(5.0)
+                                .child(
+                                    text(est.headline.clone())
+                                        .font(typo::STORE_PRICE)
+                                        .color(palette::TEXT),
+                                )
+                                .child(
+                                    text(est.note.clone())
+                                        .font(typo::MONO_SM)
+                                        .color(palette::TEXT_SECONDARY)
+                                        .wrap(),
+                                )
+                                .child(mod_row),
+                        )
+                        .child(
+                            col()
+                                .gap(5.0)
+                                .items_end()
+                                .child(
+                                    text("VALVE LIVE DECK HISTOGRAM (0–95 FPS)")
+                                        .font(typo::BADGE)
+                                        .color(palette::TEXT_MUTED),
+                                )
+                                .child(hist_strip)
+                                .child(
+                                    text(est.deck_anchor_summary.clone())
+                                        .font(typo::MONO_SM)
+                                        .color(palette::TEXT_SECONDARY),
+                                ),
+                        ),
+                )
+                .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+                .child(fit_row),
+        );
+    }
+
     if !lx_specs.is_empty() {
         out = out.child(render_ledger("NATIVE LINUX SPECIFICATION", lx_specs));
     }

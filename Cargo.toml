@@ -13,3 +13,8 @@ wgpu-hal = { path = "../rune/vendor/wgpu-hal" }
 winit = { path = "../rune/vendor/winit" }
 parley_engine = { path = "../rune/vendor/parley_engine" }
 accesskit_windows = { path = "../rune/vendor/accesskit_windows" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

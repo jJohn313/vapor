@@ -48,6 +48,14 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         root = root.child(launch_wizard_modal(s, gp));
     }
 
+    if s.storage_hygiene_open {
+        root = root.child(storage_hygiene_modal(s, gp));
+    }
+
+    if s.crash_autopsy.is_some() {
+        root = root.child(crash_autopsy_modal(s, gp));
+    }
+
     if let Some((msg, _)) = &s.status_toast {
         let toast = row()
             .key("status-toast")
@@ -157,9 +165,7 @@ fn account_auth_modal(s: &AppState, gp: GamePalette) -> El {
                     )
                     .hover(palette::HOVER_WHITE)
                     .on_press(move |s: &mut AppState| {
-                        s.active_account_idx = i;
-                        let name = s.accounts[i].persona_name.clone();
-                        s.toast(format!("Active shim identity set to {name}"));
+                        s.switch_account(i);
                     })
                     .child(
                         col()
@@ -1881,4 +1887,249 @@ fn wizard_step_nav_row(step_idx: usize, already_on: bool, is_choice: bool, gp: G
                 ),
         )
         .child(right)
+}
+
+/// Linux Storage Hygiene modal: surfaces orphaned `compatdata` (Wine prefixes) and `shadercache`
+/// folders left behind after uninstalling games, with a save-presence guard and 1-click reclaim.
+fn storage_hygiene_modal(s: &AppState, gp: GamePalette) -> El {
+    let total_mb: f32 = s.orphan_bloat.iter().map(|e| e.size_mb).sum();
+    let total_lbl = if total_mb >= 1024.0 {
+        format!("{:.2} GB reclaimable", total_mb / 1024.0)
+    } else {
+        format!("{:.0} MB reclaimable", total_mb)
+    };
+
+    let mut list = col()
+        .w_full()
+        .max_h(340.0)
+        .gap(6.0)
+        .scroll(ScrollSpec { stick_bottom: false });
+
+    if s.orphan_bloat.is_empty() {
+        list = list.child(
+            el().w_full().py(24.0).center().child(
+                text("No orphaned Proton prefixes or shader caches detected — your libraries are clean.")
+                    .font(typo::BODY)
+                    .color(palette::PLAYABLE_GREEN),
+            ),
+        );
+    } else {
+        for (i, item) in s.orphan_bloat.iter().enumerate() {
+            let sz_str = if item.size_mb >= 1024.0 {
+                format!("{:.2} GB", item.size_mb / 1024.0)
+            } else {
+                format!("{:.0} MB", item.size_mb)
+            };
+            let title_hint = s
+                .games
+                .iter()
+                .find(|g| g.appid == item.appid)
+                .map(|g| format!("{} ({})", g.title, item.appid))
+                .unwrap_or_else(|| format!("AppID {}", item.appid));
+            let path_for_open = item.path.to_string_lossy().into_owned();
+            list = list.child(
+                row()
+                    .key(format!("orphan-row-{i}"))
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .gap(10.0)
+                    .center_y()
+                    .justify_between()
+                    .radius(8.0)
+                    .fill(rgba(0, 0, 0, 62))
+                    .border(1.0, palette::HAIRLINE_SOFT)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                row()
+                                    .gap(8.0)
+                                    .center_y()
+                                    .child(
+                                        text(item.kind.to_uppercase())
+                                            .font(typo::BADGE)
+                                            .color(gp.primary),
+                                    )
+                                    .child(
+                                        text(title_hint)
+                                            .font(typo::MONO_SM)
+                                            .color(palette::TEXT)
+                                            .truncate(),
+                                    )
+                                    .child(if item.has_saves {
+                                        row()
+                                            .px(6.0)
+                                            .py(2.0)
+                                            .radius(4.0)
+                                            .fill(palette::UPDATE_AMBER_BG)
+                                            .child(
+                                                text("HAS SAVES")
+                                                    .font(typo::BADGE)
+                                                    .color(palette::UPDATE_AMBER),
+                                            )
+                                    } else {
+                                        el()
+                                    }),
+                            )
+                            .child(
+                                text(item.path.to_string_lossy().into_owned())
+                                    .font(typo::MONO_SM)
+                                    .color(palette::TEXT_MUTED)
+                                    .truncate_middle(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(text(sz_str).font(typo::MONO_SM).color(palette::TEXT_SECONDARY))
+                            .child(
+                                row()
+                                    .key(format!("orphan-open-{i}"))
+                                    .px(8.0)
+                                    .py(5.0)
+                                    .radius(6.0)
+                                    .fill(rgba(255, 255, 255, 10))
+                                    .hover(palette::HOVER_WHITE)
+                                    .on_press(move |s: &mut AppState| {
+                                        s.open_folder(&path_for_open, "orphan folder")
+                                    })
+                                    .child(svg(&icons::FOLDER, 12.0, palette::TEXT_SECONDARY)),
+                            )
+                            .child(
+                                row()
+                                    .key(format!("orphan-del-{i}"))
+                                    .px(10.0)
+                                    .py(5.0)
+                                    .radius(6.0)
+                                    .fill(palette::DANGER_RED_BG)
+                                    .border(1.0, palette::DANGER_RED.alpha(0.45))
+                                    .hover(palette::HOVER_WHITE)
+                                    .on_press(move |s: &mut AppState| s.reclaim_orphan_bloat(i))
+                                    .child(
+                                        text("RECLAIM")
+                                            .font(typo::BADGE)
+                                            .color(palette::DANGER_RED),
+                                    ),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    let card = col()
+        .key("storage-hygiene-card")
+        .w(680.0)
+        .padding(22.0)
+        .gap(13.0)
+        .radius(14.0)
+        .fill(gp.glass_strong)
+        .border_gradient(1.5, gp.primary.alpha(0.75), gp.secondary.alpha(0.45))
+        .backdrop_blur(20.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(svg(&icons::TRASH, 15.0, gp.primary))
+                        .child(
+                            text(format!("LINUX STORAGE HYGIENE  ·  {total_lbl}"))
+                                .font(typo::LABEL)
+                                .color(gp.primary),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("close-hygiene-modal")
+                        .padding(6.0)
+                        .radius(6.0)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.storage_hygiene_open = false)
+                        .child(svg(&icons::CLOSE, 13.0, palette::TEXT_SECONDARY)),
+                ),
+        )
+        .child(
+            text("Orphaned Wine prefixes (compatdata) and Vulkan/DXVK shader caches left behind after uninstalls. Inspect any HAS SAVES folder before reclaiming.")
+                .font(typo::BODY)
+                .color(palette::TEXT_SECONDARY)
+                .wrap(),
+        )
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        .child(list);
+
+    el().key("storage-hygiene-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(rgba(4, 6, 10, 185))
+        .center()
+        .child(card)
+}
+
+/// 10-Second Crash Autopsy modal: pops automatically if a launched game dies within 20s with stderr/Proton logs.
+fn crash_autopsy_modal(s: &AppState, gp: GamePalette) -> El {
+    let Some((appid, title, tail)) = &s.crash_autopsy else {
+        return el();
+    };
+    let card = col()
+        .key("crash-autopsy-card")
+        .w(700.0)
+        .padding(22.0)
+        .gap(12.0)
+        .radius(14.0)
+        .fill(gp.glass_strong)
+        .border(1.5, palette::DANGER_RED.alpha(0.75))
+        .backdrop_blur(20.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    text(format!("CRASH AUTOPSY  ·  {} (APPID {})", title.to_uppercase(), appid))
+                        .font(typo::LABEL)
+                        .color(palette::DANGER_RED),
+                )
+                .child(
+                    row()
+                        .key("close-crash-modal")
+                        .padding(6.0)
+                        .radius(6.0)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.crash_autopsy = None)
+                        .child(svg(&icons::CLOSE, 13.0, palette::TEXT_SECONDARY)),
+                ),
+        )
+        .child(
+            text("Exited within seconds of launch. Last 25 log lines (stderr / Proton log):")
+                .font(typo::BODY)
+                .color(palette::TEXT_SECONDARY),
+        )
+        .child(
+            el().w_full()
+                .max_h(320.0)
+                .padding(12.0)
+                .radius(8.0)
+                .fill(rgba(0, 0, 0, 128))
+                .border(1.0, palette::HAIRLINE_SOFT)
+                .scroll(ScrollSpec { stick_bottom: true })
+                .child(
+                    text(tail.clone())
+                        .w_full()
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT)
+                        .wrap(),
+                ),
+        );
+
+    el().key("crash-autopsy-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(rgba(4, 6, 10, 185))
+        .center()
+        .child(card)
 }
