@@ -1093,7 +1093,11 @@ mod tests {
             steam::format_goldberg_save_root(p, false),
             r"Z:\home\player\.local\share\Steam\userdata\123456789"
         );
-        assert!(!steam::find_steam_binary().is_empty());
+        let steam_bin = steam::find_steam_binary();
+        assert!(!steam_bin.is_empty());
+        if std::path::Path::new("/usr/bin/steam").is_file() {
+            assert_eq!(steam_bin, "/usr/bin/steam");
+        }
         let _ = steam::detect_system_readiness();
     }
 

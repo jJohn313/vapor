@@ -5486,6 +5486,7 @@ impl AppState {
                     appid,
                     meta_items,
                     steam_reclaimed,
+                    error,
                 } => {
                     if self.workshop_sync_appid == Some(appid) {
                         self.workshop_sync_appid = None;
@@ -5517,7 +5518,9 @@ impl AppState {
                             g.mods = scanned;
                         }
                     }
-                    self.status_toast = Some((
+                    let toast_msg = if let Some(err) = error {
+                        err
+                    } else {
                         format!(
                             "Workshop synced — {installed_count} mod(s){}",
                             if steam_reclaimed {
@@ -5525,9 +5528,9 @@ impl AppState {
                             } else {
                                 ""
                             }
-                        ),
-                        t + 4.5,
-                    ));
+                        )
+                    };
+                    self.status_toast = Some((toast_msg, t + 4.5));
                     changed = true;
                 }
             }

@@ -183,25 +183,28 @@ pub struct UserGameOverride {
 use std::sync::OnceLock;
 
 /// Locate the native Linux `steam` launcher binary across Arch, Fedora, Debian/Ubuntu (`/usr/games/steam`),
-/// and NixOS (`$PATH`), cached once per process.
+/// and NixOS (`/run/current-system/sw/bin/steam` or `$PATH`), cached once per process.
+/// Canonical distro paths are checked BEFORE `$PATH` so user-local wrappers (e.g. `~/.local/bin/steam`)
+/// never hijack `steam-rust-backend.service`'s main PID or spawn competing Steam daemons.
 pub fn find_steam_binary() -> &'static str {
     static BIN: OnceLock<String> = OnceLock::new();
     BIN.get_or_init(|| {
+        for cand in [
+            "/usr/bin/steam",
+            "/usr/games/steam",
+            "/run/current-system/sw/bin/steam",
+            "/usr/local/bin/steam",
+        ] {
+            if Path::new(cand).is_file() {
+                return cand.to_string();
+            }
+        }
         if let Ok(out) = Command::new("which").arg("steam").output() {
             if out.status.success() {
                 let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !s.is_empty() && Path::new(&s).is_file() {
                     return s;
                 }
-            }
-        }
-        for cand in [
-            "/usr/bin/steam",
-            "/usr/games/steam",
-            "/usr/local/bin/steam",
-        ] {
-            if Path::new(cand).is_file() {
-                return cand.to_string();
             }
         }
         "steam".to_string()
@@ -465,11 +468,13 @@ pub fn patch_loginusers_most_recent(raw: &str, target_sid64: Option<u64>) -> Str
                     "0"
                 };
                 out.push_str(&format!("{field_indent}\"MostRecent\"\t\t\"{val}\"\n"));
-            } else if key == "AllowAutoLogin"
-                && current_sid.is_some()
-                && current_sid == target_sid64
-            {
-                out.push_str(&format!("{field_indent}\"AllowAutoLogin\"\t\t\"1\"\n"));
+            } else if key == "AllowAutoLogin" || key == "AutoLogin" {
+                let val = if current_sid.is_some() && current_sid == target_sid64 {
+                    "1"
+                } else {
+                    "0"
+                };
+                out.push_str(&format!("{field_indent}\"{key}\"\t\t\"{val}\"\n"));
             } else {
                 out.push_str(line);
                 out.push('\n');
@@ -2763,7 +2768,7 @@ pub fn apply_download_region_live_cdp(cell_id: u32) -> bool {
     }
     let b64 = encode_download_region_setting_b64(cell_id);
     let js = format!(
-        "(async () => {{ try {{ if (typeof SteamClient !== 'undefined' && SteamClient.Settings && SteamClient.Settings.SetSetting) {{ await SteamClient.Settings.SetSetting('{b64}'); if (SteamClient.Downloads && SteamClient.Downloads.EnableAllDownloads) SteamClient.Downloads.EnableAllDownloads(true); return 'ok'; }} return 'no-api'; }} catch(e) {{ return 'err:' + e; }} }})()"
+        "(async () => {{ try {{ if (typeof SteamClient !== 'undefined' && SteamClient.Settings && SteamClient.Settings.SetSetting) {{ await SteamClient.Settings.SetSetting('{b64}'); try {{ if (SteamClient.Downloads && SteamClient.Downloads.EnableAllDownloads) SteamClient.Downloads.EnableAllDownloads(true, '0'); }} catch(_) {{}} return 'ok'; }} return 'no-api'; }} catch(e) {{ return 'err:' + e; }} }})()"
     );
     cdp_eval_shared(&js)
         .map(|r| r.contains("ok"))
@@ -2772,8 +2777,8 @@ pub fn apply_download_region_live_cdp(cell_id: u32) -> bool {
 
 /// Start Steam natively in minimal headless mode (zero GUI, GPU-disabled CEF, capped JS heap)
 /// and block up to 30s until BOTH `SharedJSContext` AND Steam's logged-in `appStore` +
-/// `SteamClient.Downloads` are fully initialized. 100% standalone (no steam-tui).
-pub fn ensure_headless_steam_ready(offline: bool) {
+/// `SteamClient.Downloads` are fully initialized. Returns `true` when logged-in CDP is ready.
+pub fn ensure_headless_steam_ready(offline: bool) -> bool {
     let already_up = Command::new("pgrep")
         .args(["-x", "steam"])
         .stdout(Stdio::null())
@@ -2814,13 +2819,14 @@ pub fn ensure_headless_steam_ready(offline: bool) {
                             let _ = isolate_steamwebhelper_pids();
                             let _ = reclaim_steamwebhelper_cgroup(false);
                         });
-                        return;
+                        return true;
                     }
                 }
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(400));
     }
+    false
 }
 
 /// Metrics returned by one-shot `cgroup v2` proactive memory reclaim of `steamwebhelper`.
@@ -4427,7 +4433,7 @@ pub fn dispatch_real_download_sync(
                     if (manager && typeof manager.ResetInstallState === 'function') {{
                         manager.ResetInstallState();
                     }}
-                    SteamClient.Downloads.EnableAllDownloads(true);
+                    try {{ SteamClient.Downloads.EnableAllDownloads(true, '0'); }} catch(_) {{}}
                     SteamClient.Downloads.ResumeAppUpdate({appid}, '0');
                     return status;
                 }} catch(e) {{
@@ -4448,7 +4454,7 @@ pub fn dispatch_real_download_sync(
     } else {
         // Retry up to 4 times so cold-start CM logon lag can never swallow the update command
         let js = format!(
-            "(async () => {{ try {{ SteamClient.Downloads.EnableAllDownloads(true); SteamClient.Downloads.QueueAppUpdate({appid}, '0'); SteamClient.Downloads.ResumeAppUpdate({appid}, '0'); return 'ok'; }} catch(e) {{ return 'err:' + e; }} }})()"
+            "(async () => {{ try {{ try {{ SteamClient.Downloads.EnableAllDownloads(true, '0'); }} catch(_) {{}} SteamClient.Downloads.QueueAppUpdate({appid}, '0'); SteamClient.Downloads.ResumeAppUpdate({appid}, '0'); return 'ok'; }} catch(e) {{ return 'err:' + e; }} }})()"
         );
         for attempt in 0..4 {
             let _ = cdp_eval_shared(&js);
@@ -4733,6 +4739,7 @@ pub enum WorkshopSyncEvent {
         appid: u32,
         meta_items: Vec<WorkshopItemMeta>,
         steam_reclaimed: bool,
+        error: Option<String>,
     },
 }
 
@@ -4763,10 +4770,29 @@ pub fn sync_workshop_subscriptions_headless(
                 disk_changed: false,
             });
         }
-        ensure_headless_steam_ready(false);
+        let steam_ready = ensure_headless_steam_ready(false);
+        if !steam_ready {
+            let mut reclaimed = false;
+            if !keep_steam_open || switch_to_alt.is_some() {
+                shutdown_steam_reclaim_vram();
+                reclaimed = true;
+                if let Some((pri_acc, pri_sid)) = restore_primary {
+                    let _ = switch_steam_autologin_on_disk(&pri_acc, pri_sid);
+                }
+            }
+            on_event(WorkshopSyncEvent::Done {
+                appid,
+                meta_items: Vec::new(),
+                steam_reclaimed: reclaimed,
+                error: Some(
+                    "Headless Steam did not sign in — verify the account is logged in".into(),
+                ),
+            });
+            return;
+        }
 
         let kick_js = format!(
-            "(async () => {{ try {{ SteamClient.Downloads.EnableAllDownloads(true); SteamClient.Downloads.QueueAppUpdate({appid}, '0'); SteamClient.Downloads.ResumeAppUpdate({appid}, '0'); return 'ok'; }} catch(e) {{ return 'err:' + e; }} }})()"
+            "(async () => {{ try {{ try {{ SteamClient.Downloads.EnableAllDownloads(true, '0'); }} catch(_) {{}} SteamClient.Downloads.QueueAppUpdate({appid}, '0'); SteamClient.Downloads.ResumeAppUpdate({appid}, '0'); return 'ok'; }} catch(e) {{ return 'err:' + e; }} }})()"
         );
         let _ = cdp_eval_shared(&kick_js);
 
@@ -4793,6 +4819,7 @@ pub fn sync_workshop_subscriptions_headless(
 
         let mut prev_count = count_entries(&workshop_content_dir);
         let mut idle_ticks = 0u32;
+        let mut second_kick_sent = false;
         let started = std::time::Instant::now();
         let max_wait = std::time::Duration::from_secs(20 * 60);
 
@@ -4811,6 +4838,13 @@ pub fn sync_workshop_subscriptions_headless(
                 || dl.net_bytes_per_sec > 0
                 || dl.disc_bytes_per_sec > 0
                 || dl_dir_busy;
+
+            // Valve's CM Workshop item change feed takes ~3-5s after login to queue subscribed items
+            if !active && !second_kick_sent && started.elapsed() >= std::time::Duration::from_secs(4)
+            {
+                second_kick_sent = true;
+                let _ = cdp_eval_shared(&kick_js);
+            }
 
             let label = if let Some(pct) = dl.percent_complete {
                 if dl.net_bytes_per_sec > 0 {
@@ -4841,7 +4875,7 @@ pub fn sync_workshop_subscriptions_headless(
 
             if active || disk_changed {
                 idle_ticks = 0;
-            } else if started.elapsed() >= std::time::Duration::from_secs(7) {
+            } else if started.elapsed() >= std::time::Duration::from_secs(10) {
                 idle_ticks += 1;
                 if idle_ticks >= 4 {
                     break;
@@ -4885,6 +4919,7 @@ pub fn sync_workshop_subscriptions_headless(
             appid,
             meta_items,
             steam_reclaimed: reclaimed,
+            error: None,
         });
     });
 }
