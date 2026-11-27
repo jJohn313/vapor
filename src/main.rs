@@ -575,6 +575,7 @@ fn main() {
         }),
     ];
 
+    rune::set_app_id("steam-rust");
     rune::run(AppSpec::<AppState> {
         min_size: Some((960.0, 620.0)),
         scenes,

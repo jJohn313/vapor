@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <!-- Deep obsidian squircle base -->
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#191E28"/>
+      <stop offset="55%" stop-color="#10141C"/>
+      <stop offset="100%" stop-color="#090C11"/>
+    </linearGradient>
+
+    <!-- Subtle Matugen-style copper + dusk aurora glow -->
+    <radialGradient id="aurora-warm" cx="72%" cy="28%" r="60%">
+      <stop offset="0%" stop-color="#E87448" stop-opacity="0.28"/>
+      <stop offset="55%" stop-color="#C95232" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#090C11" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="aurora-cool" cx="22%" cy="82%" r="55%">
+      <stop offset="0%" stop-color="#6A7FD6" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#090C11" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Forged rust-copper -> warm peach metal gradient -->
+    <linearGradient id="copper" x1="20%" y1="10%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#F7BA90"/>
+      <stop offset="48%" stop-color="#E47144"/>
+      <stop offset="100%" stop-color="#B94124"/>
+    </linearGradient>
+
+    <!-- Subtle metallic ring gradient -->
+    <linearGradient id="gear-ring" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F2A479" stop-opacity="0.48"/>
+      <stop offset="55%" stop-color="#C75C38" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#7B3E31" stop-opacity="0.18"/>
+    </linearGradient>
+
+    <!-- Inner rim border -->
+    <linearGradient id="rim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+    </linearGradient>
+
+    <!-- Soft drop shadow behind crank -->
+    <filter id="crank-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+
+    <clipPath id="squircle-clip">
+      <rect x="12" y="12" width="232" height="232" rx="56" ry="56"/>
+    </clipPath>
+  </defs>
+
+  <!-- Base squircle + aurora layers -->
+  <g clip-path="url(#squircle-clip)">
+    <rect x="12" y="12" width="232" height="232" rx="56" ry="56" fill="url(#bg-grad)"/>
+    <rect x="12" y="12" width="232" height="232" fill="url(#aurora-warm)"/>
+    <rect x="12" y="12" width="232" height="232" fill="url(#aurora-cool)"/>
+
+    <!-- Subtle precision gear ring (Rust homage) -->
+    <g transform="translate(128, 128)" opacity="0.92">
+      <circle r="79" fill="none" stroke="url(#gear-ring)" stroke-width="5"/>
+      <!-- 12 crisp gear lugs -->
+      <g fill="url(#gear-ring)">
+        <rect x="-6" y="-91" width="12" height="11" rx="3"/>
+        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(30)"/>
+        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(60)"/>
+        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(90)"/>
+        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(120)"/>
+        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(150)"/>
+        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(180)"/>
+        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(210)"/>
+        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(240)"/>
+        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(270)"/>
+        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(300)"/>
+        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(330)"/>
+      </g>
+    </g>
+
+    <!-- Forged Copper Crank / Piston Linkage (Steam homage) -->
+    <g filter="url(#crank-shadow)">
+      <!-- Left piston drive arm entering from edge -->
+      <line x1="28" y1="128" x2="100" y2="162" stroke="url(#copper)" stroke-width="20" stroke-linecap="round"/>
+
+      <!-- Tapered forged connecting rod from lower pivot (100,162) to main drive wheel (156,98) -->
+      <polygon points="88,151 134,82 174,114 114,173" fill="url(#copper)"/>
+
+      <!-- Main upper-right drive wheel -->
+      <circle cx="156" cy="98" r="34" fill="#10141C" stroke="url(#copper)" stroke-width="11"/>
+      <circle cx="156" cy="98" r="13" fill="url(#copper)"/>
+
+      <!-- Lower-left pivot wheel -->
+      <circle cx="100" cy="162" r="24" fill="#10141C" stroke="url(#copper)" stroke-width="9"/>
+      <circle cx="100" cy="162" r="9.5" fill="url(#copper)"/>
+    </g>
+  </g>
+
+  <!-- Crisp glass rim -->
+  <rect x="13" y="13" width="230" height="230" rx="55" ry="55" fill="none" stroke="url(#rim)" stroke-width="2"/>
+</svg>
