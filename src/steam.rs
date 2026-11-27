@@ -4377,3 +4377,301 @@ pub fn trigger_steam_cloud_push(appid: u32) {
         .stderr(Stdio::null())
         .spawn();
 }
+
+/// Owned DLC entry attached to a base game in Tier 2 Overview.
+#[derive(Clone, Debug)]
+pub struct GameDlcEntry {
+    pub appid: u32,
+    pub name: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AppInfoDlcCatalog {
+    pub game_dlcs: HashMap<u32, Vec<u32>>,
+    pub dlc_names: HashMap<u32, String>,
+}
+
+fn read_u32_le(data: &[u8], pos: &mut usize) -> Option<u32> {
+    let end = pos.checked_add(4)?;
+    let bytes: [u8; 4] = data.get(*pos..end)?.try_into().ok()?;
+    *pos = end;
+    Some(u32::from_le_bytes(bytes))
+}
+
+fn read_u64_le(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let end = pos.checked_add(8)?;
+    let bytes: [u8; 8] = data.get(*pos..end)?.try_into().ok()?;
+    *pos = end;
+    Some(u64::from_le_bytes(bytes))
+}
+
+fn read_cstr_ref<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a str> {
+    let rest = data.get(*pos..)?;
+    let nul = rest.iter().position(|&b| b == 0)?;
+    let s = std::str::from_utf8(&rest[..nul]).unwrap_or("");
+    *pos += nul + 1;
+    Some(s)
+}
+
+/// Walk a Steam binary VDF object (inline C-string keys) collecting all u32 values inside `appids`.
+fn walk_pkg_bvdf(data: &[u8], pos: &mut usize, in_appids: bool, out: &mut HashSet<u32>) -> Option<()> {
+    while *pos < data.len() {
+        let ty = *data.get(*pos)?;
+        *pos += 1;
+        if ty == 8 {
+            return Some(());
+        }
+        let key = read_cstr_ref(data, pos)?;
+        match ty {
+            0 => walk_pkg_bvdf(data, pos, in_appids || key == "appids", out)?,
+            1 => {
+                let _ = read_cstr_ref(data, pos)?;
+            }
+            2 => {
+                let val = read_u32_le(data, pos)?;
+                if in_appids && val > 0 {
+                    out.insert(val);
+                }
+            }
+            3 => {
+                let _ = read_u32_le(data, pos)?;
+            }
+            7 => {
+                let _ = read_u64_le(data, pos)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+/// Parse Steam's local `appcache/packageinfo.vdf` (v27/v28 binary VDF) to recover EVERY AppID
+/// owned by the local account — including ALL DLCs (which `GetOwnedGames` omits).
+pub fn parse_packageinfo_owned_appids(data: &[u8]) -> HashSet<u32> {
+    let mut owned = HashSet::new();
+    let mut pos = 0usize;
+    let Some(magic) = read_u32_le(data, &mut pos) else {
+        return owned;
+    };
+    let Some(_universe) = read_u32_le(data, &mut pos) else {
+        return owned;
+    };
+    // 0x06565528 includes an 8-byte pics token per package entry; 0x06565527 omits it.
+    let has_token = match magic {
+        0x0656_5528 => true,
+        0x0656_5527 => false,
+        _ => return owned,
+    };
+
+    while pos + 4 <= data.len() {
+        let Some(pkg_id) = read_u32_le(data, &mut pos) else {
+            break;
+        };
+        if pkg_id == 0xFFFF_FFFF {
+            break;
+        }
+        // 20-byte SHA + 4-byte changenumber (+ optional 8-byte token)
+        let hdr_extra = if has_token { 32 } else { 24 };
+        if pos + hdr_extra > data.len() {
+            break;
+        }
+        pos += hdr_extra;
+        if walk_pkg_bvdf(data, &mut pos, false, &mut owned).is_none() {
+            break;
+        }
+    }
+    owned
+}
+
+pub fn load_owned_package_appids() -> HashSet<u32> {
+    if cfg!(test) {
+        return HashSet::new();
+    }
+    let path = steam_root().join("appcache/packageinfo.vdf");
+    fs::read(path)
+        .map(|b| parse_packageinfo_owned_appids(&b))
+        .unwrap_or_default()
+}
+
+fn walk_appinfo_bvdf<'a>(
+    data: &'a [u8],
+    pos: &mut usize,
+    strings: Option<&[&'a str]>,
+    section: u8, // 0=root, 1=common, 2=extended, 3=other
+    out_name: &mut Option<String>,
+    out_listofdlc: &mut Option<String>,
+) -> Option<()> {
+    while *pos < data.len() {
+        let ty = *data.get(*pos)?;
+        *pos += 1;
+        if ty == 8 {
+            return Some(());
+        }
+        let key: &str = if let Some(tbl) = strings {
+            let idx = read_u32_le(data, pos)? as usize;
+            *tbl.get(idx)?
+        } else {
+            read_cstr_ref(data, pos)?
+        };
+        match ty {
+            0 => {
+                let next_sec = match (section, key) {
+                    (0, "appinfo") => 0,
+                    (0, "common") => 1,
+                    (0, "extended") => 2,
+                    _ => 3,
+                };
+                walk_appinfo_bvdf(data, pos, strings, next_sec, out_name, out_listofdlc)?;
+            }
+            1 => {
+                let val = read_cstr_ref(data, pos)?;
+                if section == 1 && key == "name" && out_name.is_none() && !val.is_empty() {
+                    *out_name = Some(val.to_string());
+                } else if section == 2 && key == "listofdlc" && !val.is_empty() {
+                    *out_listofdlc = Some(val.to_string());
+                }
+            }
+            2 | 3 => {
+                let _ = read_u32_le(data, pos)?;
+            }
+            7 => {
+                let _ = read_u64_le(data, pos)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+/// Parse Steam's local `appcache/appinfo.vdf` (v28/v29 binary VDF) offline to map each base
+/// game's `extended.listofdlc` and human-readable DLC titles (`common.name`).
+pub fn parse_appinfo_dlc_catalog(data: &[u8]) -> AppInfoDlcCatalog {
+    let mut catalog = AppInfoDlcCatalog::default();
+    let mut pos = 0usize;
+    let Some(magic) = read_u32_le(data, &mut pos) else {
+        return catalog;
+    };
+    let Some(_universe) = read_u32_le(data, &mut pos) else {
+        return catalog;
+    };
+
+    let (limit, string_table): (usize, Option<Vec<&str>>) = match magic {
+        0x0756_4429 => {
+            let Some(off) = read_u64_le(data, &mut pos) else {
+                return catalog;
+            };
+            let str_off = off as usize;
+            if str_off >= data.len() {
+                return catalog;
+            }
+            let mut sp = str_off;
+            let Some(count) = read_u32_le(data, &mut sp) else {
+                return catalog;
+            };
+            let mut tbl = Vec::with_capacity((count as usize).min(65536));
+            for _ in 0..count {
+                let Some(s) = read_cstr_ref(data, &mut sp) else {
+                    break;
+                };
+                tbl.push(s);
+            }
+            (str_off, Some(tbl))
+        }
+        0x0756_4428 => (data.len(), None),
+        _ => return catalog,
+    };
+
+    let tbl_slice = string_table.as_deref();
+    while pos + 8 <= limit {
+        let Some(appid) = read_u32_le(data, &mut pos) else {
+            break;
+        };
+        if appid == 0 {
+            break;
+        }
+        let Some(size) = read_u32_le(data, &mut pos) else {
+            break;
+        };
+        let next_pos = pos.saturating_add(size as usize);
+        if next_pos > limit || size < 60 {
+            break;
+        }
+        let mut entry_pos = pos + 60;
+        let mut name = None;
+        let mut listofdlc = None;
+        if walk_appinfo_bvdf(data, &mut entry_pos, tbl_slice, 0, &mut name, &mut listofdlc).is_some()
+        {
+            if let Some(n) = name {
+                catalog.dlc_names.insert(appid, n);
+            }
+            if let Some(raw_list) = listofdlc {
+                let ids: Vec<u32> = raw_list
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<u32>().ok())
+                    .filter(|&id| id > 0)
+                    .collect();
+                if !ids.is_empty() {
+                    catalog.game_dlcs.insert(appid, ids);
+                }
+            }
+        }
+        pos = next_pos;
+    }
+
+    catalog
+}
+
+pub fn load_appinfo_dlc_catalog() -> AppInfoDlcCatalog {
+    if cfg!(test) {
+        return AppInfoDlcCatalog::default();
+    }
+    let path = steam_root().join("appcache/appinfo.vdf");
+    fs::read(path)
+        .map(|b| parse_appinfo_dlc_catalog(&b))
+        .unwrap_or_default()
+}
+
+/// Read Steam's `"DisabledDLC"` comma-separated AppIDs from `appmanifest_<appid>.acf`'s `UserConfig`.
+pub fn read_disabled_dlcs_for_app(manifest_path: &Path) -> HashSet<u32> {
+    let mut disabled = HashSet::new();
+    let Ok(raw) = fs::read_to_string(manifest_path) else {
+        return disabled;
+    };
+    for line in raw.lines() {
+        let toks = parse_vdf_quoted_tokens(line.trim());
+        if toks.len() >= 2 && toks[0].eq_ignore_ascii_case("DisabledDLC") {
+            for part in toks[1].split(',') {
+                if let Ok(id) = part.trim().parse::<u32>() {
+                    if id > 0 {
+                        disabled.insert(id);
+                    }
+                }
+            }
+        }
+    }
+    disabled
+}
+
+/// Toggle a specific DLC install/uninstall state on Steam via headless CDP (`SteamClient.Apps.SetDLCEnabled`).
+pub fn dispatch_toggle_dlc(base_appid: u32, dlc_appid: u32, enable: bool, offline: bool) {
+    if cfg!(test) {
+        return;
+    }
+    std::thread::spawn(move || {
+        ensure_headless_steam_ready(offline);
+        let flag = if enable { "true" } else { "false" };
+        let js = format!(
+            "(() => {{ \
+                try {{ \
+                    if (typeof SteamClient !== 'undefined' && SteamClient.Apps && SteamClient.Apps.SetDLCEnabled) {{ \
+                        SteamClient.Apps.SetDLCEnabled({base_appid}, {dlc_appid}, {flag}); \
+                        return 'ok'; \
+                    }} \
+                }} catch (e) {{}} \
+                return 'unavailable'; \
+            }})()"
+        );
+        let _ = cdp_eval_shared(&js);
+    });
+}

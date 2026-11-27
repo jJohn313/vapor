@@ -23,24 +23,25 @@ use crate::launch_opts::{
     merge_toggles_preserving_disabled, parse_launch_tokens, prune_redundant_wizard_steps,
 };
 use crate::steam::{
-    CachedStoreMeta, CloudStateRaw, CloudSyncReport, InstallDriveOption, LaunchContext,
-    LiveDownloadTelemetry, LocalModEntry, OrphanBloatEntry, OwnedGameStub, SteamAccount,
-    UserGameOverride,
+    CachedStoreMeta, CloudStateRaw, CloudSyncReport, GameDlcEntry, InstallDriveOption,
+    LaunchContext, LiveDownloadTelemetry, LocalModEntry, OrphanBloatEntry, OwnedGameStub,
+    SteamAccount, UserGameOverride,
     delete_local_mod_on_disk, delete_orphan_dir, discover_install_drives, discover_proton_runtimes,
     dispatch_real_download, dispatch_real_game_launch, dispatch_real_uninstall,
-    ensure_steam_library_skeleton, fetch_live_steam_telemetry, format_relative_timestamp, home_dir,
-    inspect_install_binary_and_ac, inspect_steam_cloud_and_saves, install_workshop_mod_real,
-    is_game_or_launcher_alive, launch_official_steam_login, list_game_executables,
+    dispatch_toggle_dlc, ensure_steam_library_skeleton, fetch_live_steam_telemetry,
+    format_relative_timestamp, home_dir, inspect_install_binary_and_ac,
+    inspect_steam_cloud_and_saves, install_workshop_mod_real, is_game_or_launcher_alive,
+    launch_official_steam_login, list_game_executables, load_appinfo_dlc_catalog,
     load_awacy_anticheat_map, load_cached_workshop_details, load_goldberg_unlocked_achievements,
     load_local_achievements, load_local_app_configs, load_owned_games_catalog_ext,
-    load_steam_accounts, load_user_overrides, measure_game_linux_disk_bloat, open_path_or_url,
-    pause_or_stop_download_on_steam, poll_live_download_telemetry, query_gpu_vram_mb,
-    read_config_key, read_game_crash_log_tail, save_config_keys, save_user_overrides,
-    scan_installed_manifests, scan_local_mods, scan_orphaned_linux_bloat,
-    shutdown_steam_reclaim_vram, snapshot_save_directory, stop_active_session_and_reclaim,
-    sync_awacy_if_stale, toggle_local_mod_on_disk, toggle_workshop_mod_on_disk,
-    trigger_steam_cloud_push, uninstall_workshop_mod_on_disk, write_steam_compat_tool,
-    write_steam_launch_options,
+    load_owned_package_appids, load_steam_accounts, load_user_overrides,
+    measure_game_linux_disk_bloat, open_path_or_url, pause_or_stop_download_on_steam,
+    poll_live_download_telemetry, query_gpu_vram_mb, read_config_key, read_disabled_dlcs_for_app,
+    read_game_crash_log_tail, save_config_keys, save_user_overrides, scan_installed_manifests,
+    scan_local_mods, scan_orphaned_linux_bloat, shutdown_steam_reclaim_vram,
+    snapshot_save_directory, stop_active_session_and_reclaim, sync_awacy_if_stale,
+    toggle_local_mod_on_disk, toggle_workshop_mod_on_disk, trigger_steam_cloud_push,
+    uninstall_workshop_mod_on_disk, write_steam_compat_tool, write_steam_launch_options,
 };
 use crate::theme::GamePalette;
 use crate::video::{EmbeddedVideoPlayer, VIDEO_H, VIDEO_W, VideoStatus};
@@ -220,6 +221,7 @@ pub struct GameEntry {
     pub workshop_supported: bool,
     pub mods: Vec<WorkshopMod>,
     pub local_mods: Vec<LocalModEntry>,
+    pub dlcs: Vec<GameDlcEntry>,
     pub palette: GamePalette,
 }
 
@@ -809,6 +811,8 @@ pub struct AppState {
     pub launch_wizard: Option<LaunchWizardState>,
     pub sys_launch_profile: SystemLaunchProfile,
     pub games: Vec<GameEntry>,
+    /// All AppIDs (base games + owned DLCs) parsed offline from Steam's `appcache/packageinfo.vdf`
+    pub owned_package_appids: HashSet<u32>,
     // Single fixed-size GPU texture slots (reused in-place so Rune ImageAtlas never leaks pages)
     pub active_banner: Pixels,
     pub active_logo: Pixels,
@@ -887,12 +891,14 @@ impl AppState {
         let available_runtimes = discover_proton_runtimes();
         let has_steam_api_key = read_config_key("STEAM_API_KEY").is_some();
         let has_sgdb_api_key = read_config_key("STEAMGRIDDB_API_KEY").is_some();
+        let owned_package_appids = load_owned_package_appids();
 
         let real_games = build_real_library(
             active_uid,
             active_sid64,
             &overrides,
             &available_runtimes,
+            &owned_package_appids,
             false,
         );
         let mut games = if real_games.is_empty() {
@@ -1030,6 +1036,7 @@ impl AppState {
             launch_wizard: None,
             sys_launch_profile,
             games,
+            owned_package_appids,
             active_banner,
             active_logo,
             active_logo_visible,
@@ -1115,7 +1122,9 @@ impl AppState {
     }
 
     pub fn is_owned_appid(&self, appid: u32) -> bool {
-        appid > 0 && self.games.iter().any(|g| g.appid == appid)
+        appid > 0
+            && (self.owned_package_appids.contains(&appid)
+                || self.games.iter().any(|g| g.appid == appid))
     }
 
     /// Pure visual filter helpers (zero API changes): hide games already in the user's library when `hide_owned` is on.
@@ -3219,11 +3228,13 @@ impl AppState {
         let uid = self.active_account().map(|a| a.account_id32);
         let sid64 = self.active_account().map(|a| a.steamid64);
         let prev_appid = self.games.get(self.selected_idx).map(|g| g.appid);
+        self.owned_package_appids = load_owned_package_appids();
         let real = build_real_library(
             uid,
             sid64,
             &self.overrides,
             &self.available_runtimes,
+            &self.owned_package_appids,
             force_owned_refresh,
         );
         if !real.is_empty() {
@@ -3917,6 +3928,29 @@ impl AppState {
         self.proton_picker_open = false;
         if let Some(msg) = toast_msg {
             self.toast(msg);
+        }
+    }
+
+    pub fn toggle_game_dlc(&mut self, dlc_appid: u32) {
+        let idx = self.selected_idx;
+        let offline = self.offline_mode;
+        let mut toast_msg = None;
+        if let Some(game) = self.games.get_mut(idx) {
+            let base_appid = game.appid;
+            if let Some(dlc) = game.dlcs.iter_mut().find(|d| d.appid == dlc_appid) {
+                dlc.enabled = !dlc.enabled;
+                let enable = dlc.enabled;
+                let name = dlc.name.clone();
+                dispatch_toggle_dlc(base_appid, dlc_appid, enable, offline);
+                toast_msg = Some(if enable {
+                    format!("Enabled DLC '{name}' — Steam will install/sync")
+                } else {
+                    format!("Disabled DLC '{name}' — Steam will remove DLC files")
+                });
+            }
+        }
+        if let Some(m) = toast_msg {
+            self.toast(m);
         }
     }
 
@@ -4682,6 +4716,7 @@ fn build_real_library(
     steamid64: Option<u64>,
     overrides: &HashMap<u32, UserGameOverride>,
     available_runtimes: &[String],
+    owned_package_appids: &HashSet<u32>,
     force_owned_refresh: bool,
 ) -> Vec<GameEntry> {
     if cfg!(test) {
@@ -4694,6 +4729,7 @@ fn build_real_library(
     }
     let app_configs = load_local_app_configs(account_id32);
     let awacy_map = load_awacy_anticheat_map();
+    let dlc_catalog = load_appinfo_dlc_catalog();
     let default_proton = available_runtimes
         .first()
         .cloned()
@@ -4800,6 +4836,27 @@ fn build_real_library(
             .join(appid.to_string());
         let workshop_supported = cached.has_workshop.unwrap_or_else(|| workshop_dir.is_dir());
         let workshop_mods = scan_subscribed_workshop_items(appid, &workshop_dir);
+        let manifest_path = mf
+            .library_root
+            .join(format!("steamapps/appmanifest_{appid}.acf"));
+        let disabled_dlcs = read_disabled_dlcs_for_app(&manifest_path);
+        let mut dlcs: Vec<GameDlcEntry> = dlc_catalog
+            .game_dlcs
+            .get(&appid)
+            .into_iter()
+            .flatten()
+            .filter(|dlc_id| owned_package_appids.contains(dlc_id))
+            .map(|&dlc_id| GameDlcEntry {
+                appid: dlc_id,
+                name: dlc_catalog
+                    .dlc_names
+                    .get(&dlc_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("DLC {dlc_id}")),
+                enabled: !disabled_dlcs.contains(&dlc_id),
+            })
+            .collect();
+        dlcs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
 
         let seed = (idx as u32) + 1;
         let palette = make_fallback_palette(default_seed_colors(seed));
@@ -4833,6 +4890,7 @@ fn build_real_library(
             workshop_supported,
             mods: workshop_mods,
             local_mods,
+            dlcs,
             palette,
         });
     }
@@ -4913,6 +4971,7 @@ fn build_uninstalled_game_entry(
         workshop_supported: cached.has_workshop.unwrap_or(false),
         mods: Vec::new(),
         local_mods: Vec::new(),
+        dlcs: Vec::new(),
         palette,
     }
 }
@@ -5250,6 +5309,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
                     path: PathBuf::from("~/Games/Sekiro/mods/.disabled/Resurrection_Overhaul"),
                 },
             ],
+            dlcs: Vec::new(),
             palette: pal1,
         },
         GameEntry {
@@ -5282,6 +5342,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             workshop_supported: false,
             mods: Vec::new(),
             local_mods: Vec::new(),
+            dlcs: Vec::new(),
             palette: pal2,
         },
         GameEntry {
@@ -5330,6 +5391,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
                 },
             ],
             local_mods: Vec::new(),
+            dlcs: Vec::new(),
             palette: pal3,
         },
     ]

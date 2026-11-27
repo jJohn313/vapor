@@ -643,6 +643,70 @@ mod tests {
     }
 
     #[test]
+    fn packageinfo_and_appinfo_bvdf_parsers_extract_owned_dlcs() {
+        // Synthetic packageinfo.vdf v28 containing Cyberpunk 2077 (1091500) + Phantom Liberty DLC (2138330)
+        let mut pkg = Vec::new();
+        pkg.extend_from_slice(&0x0656_5528u32.to_le_bytes()); // magic
+        pkg.extend_from_slice(&1u32.to_le_bytes()); // universe
+        pkg.extend_from_slice(&999u32.to_le_bytes()); // package id
+        pkg.extend_from_slice(&[0u8; 32]); // sha(20) + change(4) + token(8)
+        pkg.push(0); pkg.extend_from_slice(b"999\0");
+        pkg.push(0); pkg.extend_from_slice(b"appids\0");
+        pkg.push(2); pkg.extend_from_slice(b"0\0"); pkg.extend_from_slice(&1091500u32.to_le_bytes());
+        pkg.push(2); pkg.extend_from_slice(b"1\0"); pkg.extend_from_slice(&2138330u32.to_le_bytes());
+        pkg.push(8); // end appids
+        pkg.push(8); // end 999
+        pkg.push(8); // end root
+        pkg.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let owned = steam::parse_packageinfo_owned_appids(&pkg);
+        assert!(owned.contains(&1091500));
+        assert!(owned.contains(&2138330));
+
+        // Synthetic appinfo.vdf v29 with string table mapping 1091500 -> listofdlc "2138330" and 2138330 -> name
+        let strings = ["appinfo", "common", "name", "extended", "listofdlc"];
+        let mut entries = Vec::new();
+        // Entry 1: 1091500
+        let mut body1 = Vec::new();
+        body1.push(0); body1.extend_from_slice(&0u32.to_le_bytes()); // appinfo
+        body1.push(0); body1.extend_from_slice(&3u32.to_le_bytes()); // extended
+        body1.push(1); body1.extend_from_slice(&4u32.to_le_bytes()); body1.extend_from_slice(b"2138330\0");
+        body1.push(8); body1.push(8); body1.push(8);
+        entries.extend_from_slice(&1091500u32.to_le_bytes());
+        entries.extend_from_slice(&((60 + body1.len()) as u32).to_le_bytes());
+        entries.extend_from_slice(&[0u8; 60]);
+        entries.extend_from_slice(&body1);
+        // Entry 2: 2138330
+        let mut body2 = Vec::new();
+        body2.push(0); body2.extend_from_slice(&0u32.to_le_bytes()); // appinfo
+        body2.push(0); body2.extend_from_slice(&1u32.to_le_bytes()); // common
+        body2.push(1); body2.extend_from_slice(&2u32.to_le_bytes()); body2.extend_from_slice(b"Cyberpunk 2077: Phantom Liberty\0");
+        body2.push(8); body2.push(8); body2.push(8);
+        entries.extend_from_slice(&2138330u32.to_le_bytes());
+        entries.extend_from_slice(&((60 + body2.len()) as u32).to_le_bytes());
+        entries.extend_from_slice(&[0u8; 60]);
+        entries.extend_from_slice(&body2);
+        entries.extend_from_slice(&0u32.to_le_bytes());
+
+        let str_off = (16 + entries.len()) as u64;
+        let mut appinfo = Vec::new();
+        appinfo.extend_from_slice(&0x0756_4429u32.to_le_bytes());
+        appinfo.extend_from_slice(&1u32.to_le_bytes());
+        appinfo.extend_from_slice(&str_off.to_le_bytes());
+        appinfo.extend_from_slice(&entries);
+        appinfo.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        for s in strings {
+            appinfo.extend_from_slice(s.as_bytes());
+            appinfo.push(0);
+        }
+        let cat = steam::parse_appinfo_dlc_catalog(&appinfo);
+        assert_eq!(cat.game_dlcs.get(&1091500), Some(&vec![2138330]));
+        assert_eq!(
+            cat.dlc_names.get(&2138330).map(String::as_str),
+            Some("Cyberpunk 2077: Phantom Liberty")
+        );
+    }
+
+    #[test]
     fn compat_tool_vdf_removes_entry_when_restoring_native_linux() {
         let sample = "\"InstallConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"CompatToolMapping\"\n\t\t\t\t{\n\t\t\t\t\t\"221100\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"name\"\t\t\"GE-Proton11-7-x86_64\"\n\t\t\t\t\t\t\"config\"\t\t\"\"\n\t\t\t\t\t\t\"priority\"\t\t\"250\"\n\t\t\t\t\t}\n\t\t\t\t\t\"730\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"name\"\t\t\"GE-Proton11-7-x86_64\"\n\t\t\t\t\t\t\"config\"\t\t\"\"\n\t\t\t\t\t\t\"priority\"\t\t\"250\"\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n";
         let cleared = steam::patch_compat_tool_vdf(sample, 730, "").expect("removed 730");

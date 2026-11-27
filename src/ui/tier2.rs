@@ -942,7 +942,9 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
         .grow(1.0)
         .h_full()
         .min_w(0.0)
+        .min_h(0.0)
         .gap(14.0)
+        .scroll(ScrollSpec { stick_bottom: false })
         .child(
             col()
                 .gap(6.0)
@@ -1018,6 +1020,92 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
     }
 
     right = right.child(ach_preview);
+
+    if !game.dlcs.is_empty() {
+        let enabled_cnt = game.dlcs.iter().filter(|d| d.enabled).count();
+        let mut dlc_col = col()
+            .key("overview-dlcs")
+            .w_full()
+            .gap(6.0)
+            .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+            .child(
+                row()
+                    .w_full()
+                    .pt(4.0)
+                    .justify_between()
+                    .center_y()
+                    .child(
+                        text(format!("OWNED DLCs  ({enabled_cnt} / {})", game.dlcs.len()))
+                            .font(typo::LABEL)
+                            .color(gp.primary),
+                    )
+                    .child(
+                        text("Toggle to install / uninstall via Steam")
+                            .font(typo::MONO_SM)
+                            .color(palette::TEXT_MUTED),
+                    ),
+            );
+        for dlc in &game.dlcs {
+            let did = dlc.appid;
+            let on = dlc.enabled;
+            dlc_col = dlc_col.child(
+                row()
+                    .key(format!("dlc-row-{did}"))
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(10.0)
+                    .center_y()
+                    .justify_between()
+                    .radius(7.0)
+                    .fill(if on { gp.glass } else { rgba(255, 255, 255, 4) })
+                    .border(1.0, palette::HAIRLINE_SOFT)
+                    .hover(palette::HOVER_WHITE)
+                    .on_press(move |s: &mut AppState| s.toggle_game_dlc(did))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text(dlc.name.clone())
+                                    .font(typo::ROW_TITLE)
+                                    .color(if on {
+                                        palette::TEXT
+                                    } else {
+                                        palette::TEXT_MUTED
+                                    })
+                                    .truncate(),
+                            )
+                            .child(
+                                text(format!(
+                                    "AppID {did}  ·  {}",
+                                    if on { "Installed / Enabled" } else { "Disabled" }
+                                ))
+                                .font(typo::MONO_SM)
+                                .color(palette::TEXT_MUTED),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w(32.0)
+                            .h(18.0)
+                            .px(2.0)
+                            .center_y()
+                            .radius(999.0)
+                            .fill(if on {
+                                palette::PLAYABLE_GREEN
+                            } else {
+                                rgba(255, 255, 255, 24)
+                            })
+                            .child(if on { spacer() } else { el() })
+                            .child(el().size(14.0, 14.0).radius(999.0).fill(palette::TEXT))
+                            .child(if on { el() } else { spacer() }),
+                    ),
+            );
+        }
+        right = right.child(dlc_col);
+    }
 
     row()
         .key("tab-overview-body")
