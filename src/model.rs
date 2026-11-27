@@ -292,6 +292,7 @@ pub struct DownloadJob {
     pub phase: String,
     pub is_install: bool,
     pub target_library: Option<PathBuf>,
+    pub switch_account: Option<(String, u64)>,
     pub dispatched: bool,
     pub prev_bytes: u64,
     pub prev_poll_t: f64,
@@ -2912,6 +2913,22 @@ impl AppState {
         };
         let title = game.title.clone();
         let appid = game.appid;
+        let primary_sid = self.active_account().map(|a| a.steamid64);
+        let alt_switch = if game.is_alt_owned {
+            game.owner_steamid64
+                .and_then(|sid| self.accounts.iter().find(|a| a.steamid64 == sid))
+                .filter(|a| primary_sid.is_none_or(|psid| psid != a.steamid64))
+                .map(|a| (a.account_name.clone(), a.steamid64, a.persona_name.clone()))
+        } else {
+            None
+        };
+        if alt_switch.is_some() && self.active_session.is_some() {
+            self.toast(
+                "Stop active game before switching accounts to install an alt-owned game".into(),
+            );
+            return;
+        }
+        let switch_account = alt_switch.as_ref().map(|(acc, sid, _)| (acc.clone(), *sid));
         let is_front = self.download_queue.is_empty();
         self.download_queue.push_back(DownloadJob {
             appid,
@@ -2922,9 +2939,13 @@ impl AppState {
             disc_mb_s: 0.0,
             pct_override: None,
             eta_override_secs: None,
-            phase: "Starting Steam…".into(),
+            phase: match &alt_switch {
+                Some((acc, _, _)) => format!("Switching to @{acc}…"),
+                None => "Starting Steam…".into(),
+            },
             is_install,
             target_library: target_library.clone(),
+            switch_account: switch_account.clone(),
             dispatched: is_front && !self.downloads_paused,
             prev_bytes: 0,
             prev_poll_t: self.last_poll_t,
@@ -2932,15 +2953,22 @@ impl AppState {
             probe_in_flight: false,
         });
         if is_front && !self.downloads_paused && !cfg!(test) {
-            dispatch_real_download(appid, is_install, target_library);
+            dispatch_real_download(appid, is_install, target_library, switch_account);
         }
         let pos = self.download_queue.len() - 1;
         if pos == 0 {
-            self.toast(format!(
-                "{} {} via headless Steam",
-                if is_install { "Installing" } else { "Updating" },
-                title
-            ));
+            if let Some((_, _, persona)) = alt_switch {
+                self.toast(format!(
+                    "Auto-switching Steam to {persona} · {} {title}",
+                    if is_install { "installing" } else { "updating" }
+                ));
+            } else {
+                self.toast(format!(
+                    "{} {} via headless Steam",
+                    if is_install { "Installing" } else { "Updating" },
+                    title
+                ));
+            }
         } else {
             self.toast(format!("Queued {title} (#{pos} in queue)"));
         }
@@ -2954,7 +2982,12 @@ impl AppState {
                     pause_or_stop_download_on_steam(front.appid, false);
                 } else {
                     front.dispatched = true;
-                    dispatch_real_download(front.appid, front.is_install, front.target_library.clone());
+                    dispatch_real_download(
+                        front.appid,
+                        front.is_install,
+                        front.target_library.clone(),
+                        front.switch_account.clone(),
+                    );
                 }
             }
         }
@@ -2974,10 +3007,27 @@ impl AppState {
             }
             if !cfg!(test) {
                 pause_or_stop_download_on_steam(job.appid, empty_now);
+                if empty_now && job.switch_account.is_some() && self.active_session.is_none() {
+                    if let Some(primary) = self
+                        .active_account()
+                        .map(|a| (a.account_name.clone(), a.steamid64))
+                    {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            shutdown_steam_reclaim_vram();
+                            let _ = switch_steam_autologin_on_disk(&primary.0, primary.1);
+                        });
+                    }
+                }
                 if let Some(next) = self.download_queue.front_mut() {
                     if !self.downloads_paused && !next.dispatched {
                         next.dispatched = true;
-                        dispatch_real_download(next.appid, next.is_install, next.target_library.clone());
+                        dispatch_real_download(
+                            next.appid,
+                            next.is_install,
+                            next.target_library.clone(),
+                            next.switch_account.clone(),
+                        );
                     }
                 }
             }
@@ -5055,10 +5105,22 @@ impl AppState {
                             next.appid,
                             next.is_install,
                             next.target_library.clone(),
+                            next.switch_account.clone(),
                         );
                     }
                 } else if self.active_session.is_none() {
-                    std::thread::spawn(shutdown_steam_reclaim_vram);
+                    let restore_primary = if done.switch_account.is_some() {
+                        self.active_account()
+                            .map(|a| (a.account_name.clone(), a.steamid64))
+                    } else {
+                        None
+                    };
+                    std::thread::spawn(move || {
+                        shutdown_steam_reclaim_vram();
+                        if let Some((acc, sid)) = restore_primary {
+                            let _ = switch_steam_autologin_on_disk(&acc, sid);
+                        }
+                    });
                 }
                 self.status_toast = Some((format!("{} ready to play", done.title), t + 3.5));
                 changed = true;
@@ -5283,6 +5345,7 @@ impl AppState {
                         front.appid,
                         front.is_install,
                         front.target_library.clone(),
+                        front.switch_account.clone(),
                     );
                 }
                 if !front.probe_in_flight && (t - front.prev_poll_t) >= 1.0 {

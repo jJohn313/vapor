@@ -3627,17 +3627,31 @@ pub fn stop_active_session_and_reclaim(
 ///   `StartRequestedInstall()` + `ResumeAppUpdate(appid, '0')`.
 /// - For updates (`is_install == false`): calls `EnableAllDownloads(true)`, `QueueAppUpdate`, and
 ///   `ResumeAppUpdate(appid, '0')`, retrying up to 4 times until Steam's manifest enters active download/complete.
-pub fn dispatch_real_download(appid: u32, is_install: bool, target_library: Option<PathBuf>) {
+pub fn dispatch_real_download(
+    appid: u32,
+    is_install: bool,
+    target_library: Option<PathBuf>,
+    switch_to_account: Option<(String, u64)>,
+) {
     std::thread::spawn(move || {
-        dispatch_real_download_sync(appid, is_install, target_library);
+        dispatch_real_download_sync(appid, is_install, target_library, switch_to_account);
     });
 }
 
-pub fn dispatch_real_download_sync(appid: u32, is_install: bool, target_library: Option<PathBuf>) {
+pub fn dispatch_real_download_sync(
+    appid: u32,
+    is_install: bool,
+    target_library: Option<PathBuf>,
+    switch_to_account: Option<(String, u64)>,
+) {
     if is_install {
         if let Some(ref lib_path) = target_library {
             let _ = ensure_steam_library_skeleton(lib_path);
         }
+    }
+    if let Some((ref acc_name, sid64)) = switch_to_account {
+        shutdown_steam_reclaim_vram();
+        let _ = switch_steam_autologin_on_disk(acc_name, sid64);
     }
     ensure_headless_steam_ready(false);
 

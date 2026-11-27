@@ -224,6 +224,7 @@ fn main() {
                     phase: "Downloading".into(),
                     is_install: matches!(g.install_state, model::InstallState::Uninstalled { .. }),
                     target_library: None,
+                    switch_account: None,
                     dispatched: true,
                     prev_bytes: 0,
                     prev_poll_t: 0.0,
@@ -1456,7 +1457,7 @@ mod tests {
             .unwrap_or(105600);
         let before = steam::poll_manifest_download_progress(appid);
         println!("BEFORE appid={appid}: {:?}", before);
-        steam::dispatch_real_download_sync(appid, false, None);
+        steam::dispatch_real_download_sync(appid, false, None, None);
         for i in 0..15 {
             let mp = steam::poll_manifest_download_progress(appid);
             println!("POLL {i}: {:?}", mp);
