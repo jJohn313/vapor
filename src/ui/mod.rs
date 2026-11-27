@@ -596,11 +596,97 @@ fn account_auth_modal(s: &AppState, gp: GamePalette) -> El {
         .child(region_row1)
         .child(region_row2);
 
+    // Compact System Readiness Strip (helps first-run Linux users spot optional deps immediately)
+    let sr = s.system_readiness;
+    let ready_chip = |lbl: &'static str, ok: bool| {
+        row()
+            .px(8.0)
+            .py(3.0)
+            .gap(5.0)
+            .center_y()
+            .radius(999.0)
+            .fill(if ok {
+                palette::PLAYABLE_GREEN_BG
+            } else {
+                palette::UPDATE_AMBER_BG
+            })
+            .child(svg(
+                &icons::DOT,
+                6.0,
+                if ok {
+                    palette::PLAYABLE_GREEN
+                } else {
+                    palette::UPDATE_AMBER
+                },
+            ))
+            .child(
+                text(lbl)
+                    .font(typo::MONO_SM)
+                    .color(if ok {
+                        palette::PLAYABLE_GREEN
+                    } else {
+                        palette::UPDATE_AMBER
+                    }),
+            )
+    };
+    let all_ready = sr.steam_ok
+        && sr.goldberg_shim_ok
+        && sr.libmpv_ok
+        && sr.archive_ok
+        && sr.picker_ok
+        && sr.cgroup_reclaim_ok;
+    let mut readiness_section = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    text("SYSTEM READINESS")
+                        .font(typo::LABEL)
+                        .color(palette::TEXT_SECONDARY),
+                )
+                .child(
+                    text(if all_ready {
+                        "All Linux features active"
+                    } else {
+                        "Amber items are optional — features degrade cleanly"
+                    })
+                    .font(typo::MONO_SM)
+                    .color(if all_ready {
+                        palette::PLAYABLE_GREEN
+                    } else {
+                        palette::UPDATE_AMBER
+                    }),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(ready_chip("Steam", sr.steam_ok))
+                .child(ready_chip("0 MB Shim", sr.goldberg_shim_ok))
+                .child(ready_chip("libmpv", sr.libmpv_ok))
+                .child(ready_chip("Archives", sr.archive_ok))
+                .child(ready_chip("Picker", sr.picker_ok))
+                .child(ready_chip("cgroup v2", sr.cgroup_reclaim_ok)),
+        );
+    if !sr.goldberg_shim_ok {
+        readiness_section = readiness_section.child(
+            text("Optional 0 MB Shim: place Goldberg binaries in ~/.local/share/steam-rust/shim/")
+                .font(typo::MONO_SM)
+                .color(palette::TEXT_MUTED),
+        );
+    }
+
     let modal = col()
         .key("account-modal-card")
         .w(620.0)
         .padding(24.0)
-        .gap(15.0)
+        .gap(14.0)
         .radius(16.0)
         .fill(gp.bg_deep.alpha(0.95))
         .border(1.0, gp.accent_border)
@@ -611,6 +697,8 @@ fn account_auth_modal(s: &AppState, gp: GamePalette) -> El {
         .child(account_actions)
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
         .child(region_section)
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        .child(readiness_section)
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
         .child(api_section);
 

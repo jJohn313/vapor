@@ -180,6 +180,70 @@ pub struct UserGameOverride {
     pub custom_exe: Option<String>,
 }
 
+use std::sync::OnceLock;
+
+/// Locate the native Linux `steam` launcher binary across Arch, Fedora, Debian/Ubuntu (`/usr/games/steam`),
+/// and NixOS (`$PATH`), cached once per process.
+pub fn find_steam_binary() -> &'static str {
+    static BIN: OnceLock<String> = OnceLock::new();
+    BIN.get_or_init(|| {
+        if let Ok(out) = Command::new("which").arg("steam").output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() && Path::new(&s).is_file() {
+                    return s;
+                }
+            }
+        }
+        for cand in [
+            "/usr/bin/steam",
+            "/usr/games/steam",
+            "/usr/local/bin/steam",
+        ] {
+            if Path::new(cand).is_file() {
+                return cand.to_string();
+            }
+        }
+        "steam".to_string()
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemReadiness {
+    pub steam_ok: bool,
+    pub goldberg_shim_ok: bool,
+    pub libmpv_ok: bool,
+    pub archive_ok: bool,
+    pub picker_ok: bool,
+    pub cgroup_reclaim_ok: bool,
+}
+
+fn has_cli_on_path(bin: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
+        .unwrap_or(false)
+}
+
+/// Fast (<1ms, zero network) Linux environment readiness check for the Settings modal.
+pub fn detect_system_readiness() -> SystemReadiness {
+    let steam_bin = find_steam_binary();
+    let steam_ok = Path::new(steam_bin).is_file() || has_cli_on_path("steam");
+    let goldberg_shim_ok = find_shim_dir().is_some();
+    let libmpv_ok = crate::video::is_libmpv_available_on_disk();
+    let archive_ok = has_cli_on_path("bsdtar") || has_cli_on_path("unzip") || has_cli_on_path("7z");
+    let picker_ok = has_cli_on_path("zenity") || has_cli_on_path("kdialog");
+    let cgroup_reclaim_ok = has_cli_on_path("systemd-run")
+        && Path::new("/sys/fs/cgroup/cgroup.controllers").is_file();
+    SystemReadiness {
+        steam_ok,
+        goldberg_shim_ok,
+        libmpv_ok,
+        archive_ok,
+        picker_ok,
+        cgroup_reclaim_ok,
+    }
+}
+
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -2429,7 +2493,7 @@ pub fn shutdown_steam_reclaim_vram() {
         .map(|s| s.success())
         .unwrap_or(false);
     if steam_running {
-        let _ = Command::new("/usr/bin/steam")
+        let _ = Command::new(find_steam_binary())
             .arg("-shutdown")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2866,13 +2930,14 @@ pub fn spawn_headless_steam_in_cgroup(offline: bool) {
             .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
             .collect::<Vec<_>>()
             .join(" ");
+        let steam_bin = find_steam_binary();
         let bootstrap = format!(
             "CG=\"/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)\"; \
              mkdir -p \"$CG/core\" \"$CG/webhelper\" 2>/dev/null || true; \
              echo $BASHPID > \"$CG/core/cgroup.procs\" 2>/dev/null || true; \
              (echo '+memory +cpu' > \"$CG/cgroup.subtree_control\" 2>/dev/null || echo '+memory' > \"$CG/cgroup.subtree_control\" 2>/dev/null || true); \
              echo 10 > \"$CG/webhelper/cpu.weight\" 2>/dev/null || true; \
-             exec /usr/bin/steam {quoted_args}"
+             exec '{steam_bin}' {quoted_args}"
         );
 
         let mut cmd = Command::new("systemd-run");
@@ -2911,7 +2976,7 @@ pub fn spawn_headless_steam_in_cgroup(offline: bool) {
     }
 
     // Fallback: direct spawn (non-systemd or missing delegation)
-    let mut cmd = Command::new("/usr/bin/steam");
+    let mut cmd = Command::new(find_steam_binary());
     cmd.args(&steam_args)
         .env("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0")
         .stdin(Stdio::null())
@@ -2992,7 +3057,7 @@ pub fn launch_official_steam_login(on_finished: impl FnOnce() + Send + 'static) 
             shutdown_steam_reclaim_vram();
         }
 
-        let _ = Command::new("/usr/bin/steam")
+        let _ = Command::new(find_steam_binary())
             .arg("steam://open/main")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -3065,7 +3130,7 @@ pub fn launch_official_steam_add_account(
         shutdown_steam_reclaim_vram();
         let _ = prepare_steam_add_account_on_disk();
 
-        let _ = Command::new("/usr/bin/steam")
+        let _ = Command::new(find_steam_binary())
             .arg("steam://open/main")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -3173,11 +3238,12 @@ pub fn dispatch_real_game_launch(ctx: &LaunchContext) -> Result<(u32, bool), Str
         spawn_headless_steam_in_cgroup(offline);
     }
 
+    let steam_bin = find_steam_binary();
     let child = Command::new("/bin/sh")
         .arg("-c")
         .arg(format!(
             "for i in $(seq 1 30); do curl -fsL http://127.0.0.1:8080/json >/dev/null 2>&1 && break; sleep 0.5; done; \
-             exec /usr/bin/steam -silent {} -applaunch {appid}",
+             exec '{steam_bin}' -silent {} -applaunch {appid}",
             if offline { "-offline" } else { "" },
         ))
         .stdin(Stdio::null())
@@ -3991,7 +4057,7 @@ pub fn dispatch_real_download_sync(
                 break;
             }
             if attempt == 3 {
-                let _ = Command::new("/usr/bin/steam")
+                let _ = Command::new(find_steam_binary())
                     .args(["-silent", &format!("steam://install/{appid}")])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -4159,7 +4225,7 @@ pub fn pause_or_stop_download_on_steam(appid: u32, shutdown_if_idle: bool) {
             format!("try {{ SteamClient.Downloads.PauseAppUpdate({appid}, '0'); }} catch(e) {{}}")
         };
         let _ = cdp_eval_shared(&js);
-        let _ = Command::new("/usr/bin/steam")
+        let _ = Command::new(find_steam_binary())
             .args(["-silent", "+app_stop", &appid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -4176,7 +4242,7 @@ pub fn pause_or_stop_download_on_steam(appid: u32, shutdown_if_idle: bool) {
 pub fn dispatch_real_uninstall(appid: u32) {
     std::thread::spawn(move || {
         ensure_headless_steam_ready(false);
-        let _ = Command::new("/usr/bin/steam")
+        let _ = Command::new(find_steam_binary())
             .args(["-silent", "+app_uninstall", &appid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -5460,16 +5526,17 @@ pub fn load_goldberg_unlocked_achievements(account_id32: u32, appid: u32) -> Has
 
 /// Trigger a lightweight headless Steam Cloud sync for an appid after a 0 MB Shim session.
 pub fn trigger_steam_cloud_push(appid: u32) {
+    let steam_bin = find_steam_binary();
     let _ = Command::new("/bin/sh")
         .arg("-c")
         .arg(format!(
             "steam_flags='-silent -nofriendsui -nochatui -noverifyfiles -cef-disable-gpu -cef-disable-gpu-compositing -cef-in-process-gpu'; \
              if ! pgrep -x steam >/dev/null 2>&1; then \
-               /usr/bin/steam $steam_flags >/dev/null 2>&1 & \
+               '{steam_bin}' $steam_flags >/dev/null 2>&1 & \
                sleep 10; \
-               /usr/bin/steam -shutdown >/dev/null 2>&1; \
+               '{steam_bin}' -shutdown >/dev/null 2>&1; \
              else \
-               /usr/bin/steam steam://validate/{appid} >/dev/null 2>&1; \
+               '{steam_bin}' steam://validate/{appid} >/dev/null 2>&1; \
              fi"
         ))
         .stdin(Stdio::null())

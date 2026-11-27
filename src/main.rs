@@ -1039,15 +1039,17 @@ mod tests {
 
     #[test]
     fn goldberg_save_root_formats_linux_and_wine_paths() {
-        let p = std::path::Path::new("/home/john/.local/share/Steam/userdata/384899101");
+        let p = std::path::Path::new("/home/player/.local/share/Steam/userdata/123456789");
         assert_eq!(
             steam::format_goldberg_save_root(p, true),
-            "/home/john/.local/share/Steam/userdata/384899101"
+            "/home/player/.local/share/Steam/userdata/123456789"
         );
         assert_eq!(
             steam::format_goldberg_save_root(p, false),
-            r"Z:\home\john\.local\share\Steam\userdata\384899101"
+            r"Z:\home\player\.local\share\Steam\userdata\123456789"
         );
+        assert!(!steam::find_steam_binary().is_empty());
+        let _ = steam::detect_system_readiness();
     }
 
     #[test]
@@ -1367,9 +1369,8 @@ mod tests {
         if !video::is_libmpv_available_on_disk() {
             return;
         }
-        let sample = std::path::Path::new(
-            "/home/john/1_Projects/rune/crates/rune/tests/fixtures/rgbw.mp4",
-        );
+        let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../rune/crates/rune/tests/fixtures/rgbw.mp4");
         if !sample.is_file() {
             return;
         }
