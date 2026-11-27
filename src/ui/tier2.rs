@@ -628,31 +628,85 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
 
     let runtime_sub = if game.is_native_linux && game.runtime == "Native Linux" {
         "Native Linux ELF".to_string()
+    } else if game.has_forced_proton_on_native() {
+        format!("{}  (Proton forced on Native Linux!)", game.runtime)
     } else {
         game.runtime.clone()
+    };
+    let runtime_color = if game.has_forced_proton_on_native() {
+        palette::UPDATE_AMBER
+    } else {
+        gp.secondary
     };
     left = left.child(editorial_row(
         "cfg-proton",
         "Compatibility Runtime",
         runtime_sub,
-        gp.secondary,
+        runtime_color,
         Some(&icons::SETTINGS),
         |s: &mut AppState| s.proton_picker_open = !s.proton_picker_open,
     ));
+
+    if game.has_forced_proton_on_native() {
+        let warn_msg = if game.blocks_proton_for_anticheat() {
+            "Proton is forced on this Native Linux VAC / Anti-Cheat title — Windows stubs fail signature checks and block VAC servers."
+        } else {
+            "Proton is forced on a Native Linux title — Steam downloads the Windows depot instead of native Linux binaries."
+        };
+        left = left.child(
+            row()
+                .key("native-vac-recovery")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(12.0)
+                .center_y()
+                .justify_between()
+                .radius(8.0)
+                .fill(palette::UPDATE_AMBER_BG)
+                .border(1.0, palette::UPDATE_AMBER.alpha(0.45))
+                .child(
+                    text(warn_msg)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .font(typo::MONO_SM)
+                        .color(palette::UPDATE_AMBER)
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .key("btn-restore-native")
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(6.0)
+                        .fill(palette::UPDATE_AMBER)
+                        .hover(palette::UPDATE_AMBER.alpha(0.85))
+                        .on_press(|s: &mut AppState| {
+                            s.set_proton_version("Native Linux".to_string())
+                        })
+                        .child(
+                            text("Restore Native Linux")
+                                .font(typo::BADGE)
+                                .color(rgba(14, 16, 20, 255)),
+                        ),
+                ),
+        );
+    }
 
     if s.proton_picker_open {
         let mut picker = row().key("proton-list").w_full().py(4.0).gap(6.0).flex_wrap();
         let mut choices: Vec<String> = Vec::new();
         if game.is_native_linux {
             choices.push("Native Linux".to_string());
-        }
-        for ver in &s.available_runtimes {
-            if !choices.iter().any(|c| c == ver) {
-                choices.push(ver.clone());
-            }
-        }
-        if choices.is_empty() {
+        } else {
             choices.push("Steam Default".to_string());
+        }
+        if !game.blocks_proton_for_anticheat() {
+            for ver in &s.available_runtimes {
+                if !choices.iter().any(|c| c == ver) {
+                    choices.push(ver.clone());
+                }
+            }
         }
         for ver in &choices {
             let active = &game.runtime == ver;
@@ -686,6 +740,21 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
             );
         }
         left = left.child(picker);
+        if game.blocks_proton_for_anticheat() {
+            left = left.child(
+                text("Proton runtimes are locked out on Native Linux VAC / Anti-Cheat titles so Steam keeps signed native Linux binaries.")
+                    .font(typo::MONO_SM)
+                    .color(palette::TEXT_MUTED)
+                    .wrap(),
+            );
+        } else if game.is_native_linux {
+            left = left.child(
+                text("Native Linux build detected — selecting Proton makes Steam swap to the Windows depot.")
+                    .font(typo::MONO_SM)
+                    .color(palette::TEXT_MUTED)
+                    .wrap(),
+            );
+        }
     }
 
     if game.is_installed() && game.engine_mode.supports_shim() {

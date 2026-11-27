@@ -228,6 +228,21 @@ impl GameEntry {
         !matches!(self.install_state, InstallState::Uninstalled { .. })
     }
 
+    /// True when a Native Linux game also carries Anti-Cheat (VAC / EAC / BattlEye):
+    /// forcing Proton swaps to Windows binaries and fails anti-cheat signature checks.
+    pub fn blocks_proton_for_anticheat(&self) -> bool {
+        self.is_native_linux
+            && matches!(self.engine_mode, EngineMode::AntiCheatOptionalOffline { .. })
+    }
+
+    /// True when a Native Linux game currently has a forced Proton runtime in Steam/overrides.
+    pub fn has_forced_proton_on_native(&self) -> bool {
+        self.is_native_linux
+            && !self.runtime.eq_ignore_ascii_case("Native Linux")
+            && !self.runtime.eq_ignore_ascii_case("Steam Default")
+            && !self.runtime.trim().is_empty()
+    }
+
     pub fn unlocked_count(&self) -> usize {
         self.achievements.iter().filter(|a| a.unlocked).count()
     }
@@ -3801,7 +3816,8 @@ impl AppState {
         if let Some(g) = self.games.iter_mut().find(|g| g.appid == appid) {
             g.install_state = InstallState::Playable;
             if let Some(mf) = mf {
-                let insp = inspect_install_binary_and_ac(&mf.name, &mf.install_path, &awacy_map);
+                let insp =
+                    inspect_install_binary_and_ac(appid, &mf.name, &mf.install_path, &awacy_map);
                 let is_native = insp.is_native;
                 g.is_native_linux = is_native;
                 g.engine_mode = if let Some(reason) = insp.steamstub_drm {
@@ -3856,17 +3872,52 @@ impl AppState {
 
     pub fn set_proton_version(&mut self, version: String) {
         let idx = self.selected_idx;
+        let is_clear = version.eq_ignore_ascii_case("Native Linux")
+            || version.eq_ignore_ascii_case("Steam Default")
+            || version.trim().is_empty();
+        let mut toast_msg: Option<String> = None;
         if let Some(game) = self.games.get_mut(idx) {
+            if !is_clear && game.blocks_proton_for_anticheat() {
+                self.proton_picker_open = false;
+                let title = game.title.clone();
+                self.toast(format!(
+                    "Proton blocked for {title} — Native Linux is required for VAC / Anti-Cheat"
+                ));
+                return;
+            }
             let appid = game.appid;
-            game.runtime = version.clone();
-            self.overrides.entry(appid).or_default().runtime = Some(version.clone());
+            let effective = if is_clear {
+                if game.is_native_linux {
+                    "Native Linux".to_string()
+                } else {
+                    "Steam Default".to_string()
+                }
+            } else {
+                version.clone()
+            };
+            game.runtime = effective.clone();
+            if is_clear {
+                if let Some(ov) = self.overrides.get_mut(&appid) {
+                    ov.runtime = None;
+                }
+                toast_msg = Some(if game.is_native_linux {
+                    "Restored Native Linux (removed Proton from config.vdf — VAC-safe)".into()
+                } else {
+                    "Reset to Steam Default (cleared config.vdf override)".into()
+                });
+            } else {
+                self.overrides.entry(appid).or_default().runtime = Some(effective.clone());
+                toast_msg = Some(format!("Runtime set to {effective} (synced to config.vdf)"));
+            }
             save_user_overrides(&self.overrides);
             if !cfg!(test) {
-                write_steam_compat_tool(appid, &version);
+                write_steam_compat_tool(appid, &effective);
             }
         }
         self.proton_picker_open = false;
-        self.toast(format!("Runtime set to {version} (synced to config.vdf)"));
+        if let Some(msg) = toast_msg {
+            self.toast(msg);
+        }
     }
 
     pub fn open_target(&mut self, path_or_url: &str, label: &str) {
@@ -4658,7 +4709,7 @@ fn build_real_library(
         let cfg = app_configs.get(&appid);
         let ov = overrides.get(&appid);
 
-        let insp = inspect_install_binary_and_ac(&mf.name, &mf.install_path, &awacy_map);
+        let insp = inspect_install_binary_and_ac(appid, &mf.name, &mf.install_path, &awacy_map);
         let is_native = insp.is_native;
         let engine_mode = if let Some(reason) = insp.steamstub_drm {
             EngineMode::SteamStubRequired { reason }

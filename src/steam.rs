@@ -728,28 +728,48 @@ pub fn load_awacy_anticheat_map() -> HashMap<String, String> {
 /// Distinguishes HARD Steam-binary blockers (Valve SteamStub `.bind` DRM, which crashes without
 /// the real Steam client) from ONLINE-ONLY Anti-Cheat (EAC / BattlEye / VAC / AWACY dataset),
 /// which can safely run offline single-player through the 0 MB Shim without triggering bans!
+/// Well-known Valve/Source Native Linux titles protected by VAC where forcing Proton
+/// swaps to Windows binaries and breaks VAC Authenticode signature verification.
+const KNOWN_NATIVE_LINUX_VAC_APPIDS: &[u32] = &[
+    10,   // Counter-Strike 1.6
+    240,  // Counter-Strike: Source
+    300,  // Day of Defeat: Source
+    320,  // Half-Life 2: Deathmatch
+    440,  // Team Fortress 2
+    550,  // Left 4 Dead 2
+    570,  // Dota 2
+    730,  // Counter-Strike 2
+    4000, // Garry's Mod
+];
+
 pub fn inspect_install_binary_and_ac(
+    appid: u32,
     game_title: &str,
     install_path: &Path,
     awacy_map: &HashMap<String, String>,
 ) -> BinaryInspection {
     let mut anticheat: Option<String> = awacy_map.get(&game_title.trim().to_lowercase()).cloned();
+    let is_known_native_vac = KNOWN_NATIVE_LINUX_VAC_APPIDS.contains(&appid);
+    if is_known_native_vac {
+        anticheat.get_or_insert_with(|| "Valve Anti-Cheat (VAC)".into());
+    }
     let mut steamstub_drm: Option<&'static str> = None;
 
     if !install_path.is_dir() {
         return BinaryInspection {
-            is_native: false,
+            is_native: is_known_native_vac,
             steamstub_drm,
             anticheat,
         };
     }
 
     let mut found_elf = false;
+    let mut found_linux_dir = false;
     let mut found_exe = false;
 
     let mut dirs_to_scan = vec![(install_path.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = dirs_to_scan.pop() {
-        if depth > 2 {
+        if depth > 3 {
             continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -764,16 +784,23 @@ pub fn inspect_install_binary_and_ac(
                 .to_lowercase();
 
             if p.is_dir() {
+                if name_low == "linuxsteamrt64" || name_low == "linux64" || name_low == "linux32" {
+                    found_linux_dir = true;
+                }
                 if name_low == "easyanticheat" || name_low == "eac" || name_low == "easyanticheat_eos" {
                     anticheat = Some("Easy Anti-Cheat (EAC)".into());
                 } else if name_low == "battleye" {
                     anticheat = Some("BattlEye Anti-Cheat".into());
                 } else if name_low.contains("gameguard") || name_low.contains("nprotect") {
                     anticheat = Some("nProtect GameGuard".into());
-                } else if depth < 2
+                }
+                if depth < 3
                     && !name_low.starts_with('.')
                     && name_low != "mono"
                     && name_low != "data"
+                    && name_low != "maps"
+                    && name_low != "sounds"
+                    && name_low != "textures"
                 {
                     dirs_to_scan.push((p, depth + 1));
                 }
@@ -784,6 +811,8 @@ pub fn inspect_install_binary_and_ac(
                 anticheat.get_or_insert_with(|| "Easy Anti-Cheat (EAC)".into());
             } else if name_low.contains("beservice") || name_low.contains("beclient") {
                 anticheat.get_or_insert_with(|| "BattlEye Anti-Cheat".into());
+            } else if name_low == "vac.dll" || name_low == "libvac.so" {
+                anticheat.get_or_insert_with(|| "Valve Anti-Cheat (VAC)".into());
             }
 
             if name_low.ends_with(".exe")
@@ -804,7 +833,9 @@ pub fn inspect_install_binary_and_ac(
         }
     }
 
-    let is_native = found_elf && !found_exe;
+    // Native Linux if an actual ELF binary is present, a Linux runtime dir (e.g. linuxsteamrt64)
+    // exists, or the title is a known Native Linux VAC game (even if Proton temporarily swapped win64).
+    let is_native = found_elf || found_linux_dir || is_known_native_vac || (!found_exe && found_elf);
     BinaryInspection {
         is_native,
         steamstub_drm,
@@ -1681,13 +1712,11 @@ pub fn write_steam_launch_options(account_id32: Option<u32>, appid: u32, launch_
     }
 }
 
-/// Write Proton compatibility tool override back to Steam's `config/config.vdf` (`CompatToolMapping`).
-pub fn write_steam_compat_tool(appid: u32, runtime_display: &str) {
-    let vdf_path = steam_root().join("config/config.vdf");
-    let Ok(raw) = fs::read_to_string(&vdf_path) else {
-        return;
-    };
-    let tool_id = map_runtime_display_to_vdf_name(runtime_display);
+/// Patch Steam's `config/config.vdf` `CompatToolMapping` section in memory.
+/// - Non-empty `tool_id`: updates `"name"` for `appid` or inserts a new mapping block.
+/// - Empty `tool_id` (`"Native Linux"` / `"Steam Default"`): cleanly deletes the `"<appid>" { ... }`
+///   block so Steam un-forces Proton and restores Native Linux / default runtime behavior.
+pub fn patch_compat_tool_vdf(raw: &str, appid: u32, tool_id: &str) -> Option<String> {
     let appid_str = appid.to_string();
     let lines: Vec<&str> = raw.lines().collect();
     let mut out: Vec<String> = Vec::with_capacity(lines.len() + 8);
@@ -1695,14 +1724,43 @@ pub fn write_steam_compat_tool(appid: u32, runtime_display: &str) {
     let mut in_mapping = false;
     let mut map_depth = 0i32;
     let mut in_target = false;
+    let mut skipping_target = false;
     let mut target_depth = 0i32;
-    let mut replaced = false;
+    let mut changed = false;
     let mut depth = 0i32;
     let mut pending_key = String::new();
+    let mut held_key_line: Option<String> = None;
 
     for line in &lines {
         let t = line.trim();
         let toks = parse_vdf_quoted_tokens(t);
+
+        if skipping_target {
+            if t == "{" {
+                depth += 1;
+            } else if t == "}" {
+                if depth == target_depth {
+                    skipping_target = false;
+                }
+                depth -= 1;
+            }
+            continue;
+        }
+
+        if let Some(held) = held_key_line.take() {
+            if t == "{" && tool_id.is_empty() && in_mapping && depth == map_depth {
+                // Delete the entire "<appid>" { ... } block cleanly
+                depth += 1;
+                skipping_target = true;
+                target_depth = depth;
+                pending_key.clear();
+                changed = true;
+                continue;
+            } else {
+                out.push(held);
+            }
+        }
+
         if t == "{" {
             depth += 1;
             if pending_key == "CompatToolMapping" && !in_mapping {
@@ -1721,14 +1779,14 @@ pub fn write_steam_compat_tool(appid: u32, runtime_display: &str) {
                 in_target = false;
             }
             if in_mapping && depth == map_depth {
-                if !replaced && !tool_id.is_empty() {
+                if !changed && !tool_id.is_empty() {
                     out.push(format!("\t\t\t\t\t\"{appid_str}\""));
                     out.push("\t\t\t\t\t{".to_string());
                     out.push(format!("\t\t\t\t\t\t\"name\"\t\t\"{tool_id}\""));
                     out.push("\t\t\t\t\t\t\"config\"\t\t\"\"".to_string());
                     out.push("\t\t\t\t\t\t\"priority\"\t\t\"250\"".to_string());
                     out.push("\t\t\t\t\t}".to_string());
-                    replaced = true;
+                    changed = true;
                 }
                 in_mapping = false;
             }
@@ -1738,18 +1796,39 @@ pub fn write_steam_compat_tool(appid: u32, runtime_display: &str) {
         }
         if toks.len() == 1 {
             pending_key = toks[0].clone();
+            if tool_id.is_empty() && in_mapping && depth == map_depth && toks[0] == appid_str {
+                held_key_line = Some((*line).to_string());
+                continue;
+            }
         } else if in_target && depth == target_depth && toks.len() >= 2 && toks[0] == "name" {
             let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
             out.push(format!("{indent}\"name\"\t\t\"{tool_id}\""));
-            replaced = true;
+            changed = true;
             continue;
         }
         out.push((*line).to_string());
     }
+    if let Some(held) = held_key_line {
+        out.push(held);
+    }
 
-    if replaced {
+    if changed {
+        Some(out.join("\n") + "\n")
+    } else {
+        None
+    }
+}
+
+/// Write or remove Proton compatibility tool override in Steam's `config/config.vdf` (`CompatToolMapping`).
+pub fn write_steam_compat_tool(appid: u32, runtime_display: &str) {
+    let vdf_path = steam_root().join("config/config.vdf");
+    let Ok(raw) = fs::read_to_string(&vdf_path) else {
+        return;
+    };
+    let tool_id = map_runtime_display_to_vdf_name(runtime_display);
+    if let Some(patched) = patch_compat_tool_vdf(&raw, appid, &tool_id) {
         let _ = fs::copy(&vdf_path, vdf_path.with_extension("vdf.bak"));
-        let _ = fs::write(&vdf_path, out.join("\n") + "\n");
+        let _ = fs::write(&vdf_path, patched);
     }
 }
 

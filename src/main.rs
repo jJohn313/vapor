@@ -642,6 +642,39 @@ mod tests {
     }
 
     #[test]
+    fn compat_tool_vdf_removes_entry_when_restoring_native_linux() {
+        let sample = "\"InstallConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"CompatToolMapping\"\n\t\t\t\t{\n\t\t\t\t\t\"221100\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"name\"\t\t\"GE-Proton11-7-x86_64\"\n\t\t\t\t\t\t\"config\"\t\t\"\"\n\t\t\t\t\t\t\"priority\"\t\t\"250\"\n\t\t\t\t\t}\n\t\t\t\t\t\"730\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"name\"\t\t\"GE-Proton11-7-x86_64\"\n\t\t\t\t\t\t\"config\"\t\t\"\"\n\t\t\t\t\t\t\"priority\"\t\t\"250\"\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n";
+        let cleared = steam::patch_compat_tool_vdf(sample, 730, "").expect("removed 730");
+        assert!(!cleared.contains("\"730\""), "730 block must be fully deleted:\n{cleared}");
+        assert!(cleared.contains("\"221100\""), "sibling 221100 must stay intact");
+        assert!(steam::patch_compat_tool_vdf(&cleared, 730, "").is_none());
+
+        let readded = steam::patch_compat_tool_vdf(&cleared, 1245620, "proton_experimental")
+            .expect("inserted 1245620");
+        assert!(readded.contains("\"1245620\""));
+        assert!(readded.contains("\"proton_experimental\""));
+    }
+
+    #[test]
+    fn native_linux_inspection_detects_depth3_source2_elf_and_vac() {
+        let tmp = std::env::temp_dir().join(format!("steam_rust_native_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let bin_dir = tmp.join("game/bin/linuxsteamrt64");
+        fs::create_dir_all(&bin_dir).unwrap();
+        // Minimal ELF magic header at depth 3 (matches CS2 / Source 2 layout)
+        fs::write(bin_dir.join("cs2"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        let insp = steam::inspect_install_binary_and_ac(
+            730,
+            "Counter-Strike 2",
+            &tmp,
+            &std::collections::HashMap::new(),
+        );
+        assert!(insp.is_native, "depth-3 Source 2 ELF must be detected as native Linux");
+        assert!(insp.anticheat.as_deref().unwrap_or("").contains("VAC"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn shim_shell_cmd_supports_leading_env_vars() {
         let cmd = steam::build_shim_shell_cmd(
             "PROTON_ENABLE_NVAPI=1 PROTON_ENABLE_NGX_UPDATER=1 %command%",
