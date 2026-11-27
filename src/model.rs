@@ -292,7 +292,8 @@ pub struct DownloadJob {
     pub phase: String,
     pub is_install: bool,
     pub target_library: Option<PathBuf>,
-    pub switch_account: Option<(String, u64)>,
+    pub owner_account: Option<(String, u64)>,
+    pub is_alt_account: bool,
     pub dispatched: bool,
     pub prev_bytes: u64,
     pub prev_poll_t: f64,
@@ -2914,21 +2915,24 @@ impl AppState {
         let title = game.title.clone();
         let appid = game.appid;
         let primary_sid = self.active_account().map(|a| a.steamid64);
-        let alt_switch = if game.is_alt_owned {
-            game.owner_steamid64
-                .and_then(|sid| self.accounts.iter().find(|a| a.steamid64 == sid))
-                .filter(|a| primary_sid.is_none_or(|psid| psid != a.steamid64))
-                .map(|a| (a.account_name.clone(), a.steamid64, a.persona_name.clone()))
-        } else {
-            None
-        };
-        if alt_switch.is_some() && self.active_session.is_some() {
+        let owner_acc = game
+            .owner_steamid64
+            .and_then(|sid| self.accounts.iter().find(|a| a.steamid64 == sid))
+            .or_else(|| self.active_account())
+            .map(|a| (a.account_name.clone(), a.steamid64, a.persona_name.clone()));
+        let is_alt_account = game.is_alt_owned
+            && owner_acc
+                .as_ref()
+                .zip(primary_sid)
+                .is_some_and(|((_, sid, _), psid)| *sid != psid);
+        let owner_account = owner_acc.as_ref().map(|(acc, sid, _)| (acc.clone(), *sid));
+
+        if is_alt_account && self.active_session.is_some() {
             self.toast(
                 "Stop active game before switching accounts to install an alt-owned game".into(),
             );
             return;
         }
-        let switch_account = alt_switch.as_ref().map(|(acc, sid, _)| (acc.clone(), *sid));
         let is_front = self.download_queue.is_empty();
         self.download_queue.push_back(DownloadJob {
             appid,
@@ -2939,13 +2943,14 @@ impl AppState {
             disc_mb_s: 0.0,
             pct_override: None,
             eta_override_secs: None,
-            phase: match &alt_switch {
-                Some((acc, _, _)) => format!("Switching to @{acc}…"),
-                None => "Starting Steam…".into(),
+            phase: match (&owner_acc, is_alt_account) {
+                (Some((acc, _, _)), true) if is_front => format!("Switching to @{acc}…"),
+                _ => "Starting Steam…".into(),
             },
             is_install,
             target_library: target_library.clone(),
-            switch_account: switch_account.clone(),
+            owner_account: owner_account.clone(),
+            is_alt_account,
             dispatched: is_front && !self.downloads_paused,
             prev_bytes: 0,
             prev_poll_t: self.last_poll_t,
@@ -2953,15 +2958,17 @@ impl AppState {
             probe_in_flight: false,
         });
         if is_front && !self.downloads_paused && !cfg!(test) {
-            dispatch_real_download(appid, is_install, target_library, switch_account);
+            dispatch_real_download(appid, is_install, target_library, owner_account);
         }
         let pos = self.download_queue.len() - 1;
         if pos == 0 {
-            if let Some((_, _, persona)) = alt_switch {
-                self.toast(format!(
-                    "Auto-switching Steam to {persona} · {} {title}",
-                    if is_install { "installing" } else { "updating" }
-                ));
+            if is_alt_account {
+                if let Some((_, _, persona)) = owner_acc {
+                    self.toast(format!(
+                        "Auto-switching Steam to {persona} · {} {title}",
+                        if is_install { "installing" } else { "updating" }
+                    ));
+                }
             } else {
                 self.toast(format!(
                     "{} {} via headless Steam",
@@ -2970,7 +2977,9 @@ impl AppState {
                 ));
             }
         } else {
-            self.toast(format!("Queued {title} (#{pos} in queue)"));
+            self.toast(format!(
+                "Queued {title} (#{pos} in queue — will auto-switch account on handoff)"
+            ));
         }
     }
 
@@ -2986,7 +2995,7 @@ impl AppState {
                         front.appid,
                         front.is_install,
                         front.target_library.clone(),
-                        front.switch_account.clone(),
+                        front.owner_account.clone(),
                     );
                 }
             }
@@ -3007,7 +3016,7 @@ impl AppState {
             }
             if !cfg!(test) {
                 pause_or_stop_download_on_steam(job.appid, empty_now);
-                if empty_now && job.switch_account.is_some() && self.active_session.is_none() {
+                if empty_now && job.is_alt_account && self.active_session.is_none() {
                     if let Some(primary) = self
                         .active_account()
                         .map(|a| (a.account_name.clone(), a.steamid64))
@@ -3026,7 +3035,7 @@ impl AppState {
                             next.appid,
                             next.is_install,
                             next.target_library.clone(),
-                            next.switch_account.clone(),
+                            next.owner_account.clone(),
                         );
                     }
                 }
@@ -3117,6 +3126,20 @@ impl AppState {
             .unwrap_or_else(|| ("Player".into(), 0, 0, String::new(), false));
         let is_alt_launch =
             game.is_alt_owned && primary_sid64.is_some_and(|psid| psid != steamid64 && steamid64 != 0);
+        // Safeguard: never collide Play (Steam) with an active download belonging to a different account
+        if !use_shim && !self.downloads_paused {
+            if let Some(front_dl) = self.download_queue.front() {
+                if let Some((dl_acc, dl_sid)) = &front_dl.owner_account {
+                    if steamid64 != 0 && *dl_sid != steamid64 {
+                        self.toast(format!(
+                            "Wait for/pause {} (@{dl_acc}) download first — or use Play (Shim · Offline)",
+                            front_dl.title
+                        ));
+                        return;
+                    }
+                }
+            }
+        }
         let needs_account_switch = !use_shim && is_alt_launch;
 
         let ctx = LaunchContext {
@@ -5105,11 +5128,11 @@ impl AppState {
                             next.appid,
                             next.is_install,
                             next.target_library.clone(),
-                            next.switch_account.clone(),
+                            next.owner_account.clone(),
                         );
                     }
                 } else if self.active_session.is_none() {
-                    let restore_primary = if done.switch_account.is_some() {
+                    let restore_primary = if done.is_alt_account {
                         self.active_account()
                             .map(|a| (a.account_name.clone(), a.steamid64))
                     } else {
@@ -5345,7 +5368,7 @@ impl AppState {
                         front.appid,
                         front.is_install,
                         front.target_library.clone(),
-                        front.switch_account.clone(),
+                        front.owner_account.clone(),
                     );
                 }
                 if !front.probe_in_flight && (t - front.prev_poll_t) >= 1.0 {

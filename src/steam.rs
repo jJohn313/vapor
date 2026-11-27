@@ -418,6 +418,40 @@ pub fn patch_loginusers_most_recent(raw: &str, target_sid64: Option<u64>) -> Str
     out
 }
 
+/// Inspect which `(AccountName, SteamID64)` is currently set as active auto-login on disk
+/// (`~/.steam/registry.vdf` `AutoLoginUser` + `config/loginusers.vdf` `MostRecent=1`).
+pub fn current_autologin_account_on_disk() -> Option<(String, u64)> {
+    let reg_user = fs::read_to_string(steam_registry_vdf_path())
+        .ok()
+        .and_then(|raw| {
+            raw.lines().find_map(|line| {
+                let toks = parse_vdf_quoted_tokens(line.trim());
+                (toks.len() >= 2 && toks[0] == "AutoLoginUser" && !toks[1].is_empty())
+                    .then(|| toks[1].clone())
+            })
+        });
+    let accounts = load_steam_accounts();
+    let mr = accounts.into_iter().find(|a| a.most_recent)?;
+    match reg_user {
+        Some(ru) if ru.eq_ignore_ascii_case(&mr.account_name) => Some((mr.account_name, mr.steamid64)),
+        None => Some((mr.account_name, mr.steamid64)),
+        _ => None, // registry.vdf & loginusers.vdf disagree -> force clean sync
+    }
+}
+
+/// Pure helper: returns true when switching Steam to `target` requires restarting headless Steam.
+pub fn account_switch_required(
+    current_on_disk: Option<&(String, u64)>,
+    target: &(String, u64),
+) -> bool {
+    match current_on_disk {
+        Some((cur_acc, cur_sid)) => {
+            !cur_acc.eq_ignore_ascii_case(&target.0) || *cur_sid != target.1
+        }
+        None => true,
+    }
+}
+
 /// Atomically switch Linux Steam's auto-login target (`~/.steam/registry.vdf` + `config/loginusers.vdf`).
 /// Caller must ensure Steam is shut down first so Valve doesn't overwrite these files on exit.
 pub fn switch_steam_autologin_on_disk(account_name: &str, sid64: u64) -> Result<(), String> {
@@ -3642,16 +3676,19 @@ pub fn dispatch_real_download_sync(
     appid: u32,
     is_install: bool,
     target_library: Option<PathBuf>,
-    switch_to_account: Option<(String, u64)>,
+    target_account: Option<(String, u64)>,
 ) {
     if is_install {
         if let Some(ref lib_path) = target_library {
             let _ = ensure_steam_library_skeleton(lib_path);
         }
     }
-    if let Some((ref acc_name, sid64)) = switch_to_account {
-        shutdown_steam_reclaim_vram();
-        let _ = switch_steam_autologin_on_disk(acc_name, sid64);
+    if let Some(ref tgt) = target_account {
+        let cur = current_autologin_account_on_disk();
+        if account_switch_required(cur.as_ref(), tgt) {
+            shutdown_steam_reclaim_vram();
+            let _ = switch_steam_autologin_on_disk(&tgt.0, tgt.1);
+        }
     }
     ensure_headless_steam_ready(false);
 

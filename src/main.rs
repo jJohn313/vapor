@@ -224,7 +224,8 @@ fn main() {
                     phase: "Downloading".into(),
                     is_install: matches!(g.install_state, model::InstallState::Uninstalled { .. }),
                     target_library: None,
-                    switch_account: None,
+                    owner_account: None,
+                    is_alt_account: false,
                     dispatched: true,
                     prev_bytes: 0,
                     prev_poll_t: 0.0,
@@ -755,6 +756,17 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].appid, 1643320);
         assert_eq!(parsed[0].playtime_mins, 1356);
+
+        // Verify cross-account download handoff decision matrix (Primary<->Alt, AltA->AltB, Same->NoRestart)
+        let primary = ("jjohn313".to_string(), 76561198345164829u64);
+        let alt_a = ("alt_stalker".to_string(), 76561199318771974u64);
+        let alt_b = ("alt_cs2".to_string(), 76561199814069613u64);
+        assert!(!steam::account_switch_required(Some(&primary), &primary));
+        assert!(!steam::account_switch_required(Some(&alt_a), &alt_a));
+        assert!(steam::account_switch_required(Some(&alt_a), &primary));
+        assert!(steam::account_switch_required(Some(&primary), &alt_a));
+        assert!(steam::account_switch_required(Some(&alt_a), &alt_b));
+        assert!(steam::account_switch_required(None, &primary));
     }
 
     #[test]
