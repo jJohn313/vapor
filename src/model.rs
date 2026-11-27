@@ -22,11 +22,17 @@ use crate::launch_opts::{
     build_wizard_steps, compose_launch_string, fetch_dynamic_launch_intel, infer_exclusive_group,
     merge_toggles_preserving_disabled, parse_launch_tokens, prune_redundant_wizard_steps,
 };
+use crate::mod_manager::{
+    ArchiveInstallOutcome, GameModLayout, ModRoot, default_label_for_path,
+    delete_managed_local_mod, ensure_thunderstore_cache_async, install_mod_archive,
+    load_custom_mod_roots, pick_mod_archive_dialog, resolve_game_mod_layout,
+    save_custom_mod_roots, scan_game_local_mods, toggle_managed_local_mod,
+};
 use crate::steam::{
     CachedStoreMeta, CloudStateRaw, CloudSyncReport, GameDlcEntry, InstallDriveOption,
     LaunchContext, LiveDownloadTelemetry, LocalModEntry, OrphanBloatEntry, OwnedGameStub,
     SteamAccount, UserGameOverride,
-    delete_local_mod_on_disk, delete_orphan_dir, discover_install_drives, discover_proton_runtimes,
+    delete_orphan_dir, discover_install_drives, discover_proton_runtimes,
     dispatch_real_download, dispatch_real_game_launch, dispatch_real_uninstall,
     dispatch_toggle_dlc, ensure_steam_library_skeleton, fetch_live_steam_telemetry,
     format_relative_timestamp, home_dir, inspect_install_binary_and_ac,
@@ -38,9 +44,9 @@ use crate::steam::{
     measure_game_linux_disk_bloat, open_path_or_url, pause_or_stop_download_on_steam,
     poll_live_download_telemetry, query_gpu_vram_mb, read_config_key, read_disabled_dlcs_for_app,
     read_game_crash_log_tail, save_config_keys, save_user_overrides, scan_installed_manifests,
-    scan_local_mods, scan_orphaned_linux_bloat, shutdown_steam_reclaim_vram,
+    scan_orphaned_linux_bloat, shutdown_steam_reclaim_vram,
     snapshot_save_directory, stop_active_session_and_reclaim, sync_awacy_if_stale,
-    toggle_local_mod_on_disk, toggle_workshop_mod_on_disk, trigger_steam_cloud_push,
+    toggle_workshop_mod_on_disk, trigger_steam_cloud_push,
     uninstall_workshop_mod_on_disk, write_steam_compat_tool, write_steam_launch_options,
 };
 use crate::theme::GamePalette;
@@ -77,6 +83,7 @@ pub enum DetailTab {
 pub enum WorkshopFilter {
     Installed,
     Discover,
+    Local,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -225,6 +232,8 @@ pub struct GameEntry {
     pub game_path: String,
     pub saves_path: String,
     pub mods_dir: String,
+    pub mod_engine_hint: Option<String>,
+    pub mod_roots: Vec<ModRoot>,
     pub description: String,
     pub live_players: u32,
     pub hltb_hours: Option<f32>,
@@ -838,6 +847,7 @@ pub struct AppState {
     art_worker: Arc<(Mutex<ArtWorkerState>, Condvar)>,
     pub worker_waker: Arc<Mutex<Option<Waker>>>,
     pub overrides: HashMap<u32, UserGameOverride>,
+    pub custom_mod_roots: HashMap<u32, Vec<(String, String)>>,
     pub available_runtimes: Vec<String>,
     pub selected_idx: usize,
     pub tier: ViewTier,
@@ -845,6 +855,8 @@ pub struct AppState {
     pub workshop_filter: WorkshopFilter,
     pub mod_sort: ModSort,
     pub mod_search: TextEdit,
+    pub mod_root_filter: Option<String>,
+    pub mod_install_busy: bool,
     pub selected_mod_id: Option<u64>,
     pub mod_page_open: bool,
     pub editing_mods_dir: bool,
@@ -886,6 +898,8 @@ pub struct AppState {
     pub login_done_rx: Receiver<()>,
     pub quirks_tx: Sender<(u32, GameLaunchIntel)>,
     pub quirks_rx: Receiver<(u32, GameLaunchIntel)>,
+    mod_install_tx: Sender<(u32, Result<ArchiveInstallOutcome, String>)>,
+    mod_install_rx: Receiver<(u32, Result<ArchiveInstallOutcome, String>)>,
     net_io_tx: Sender<NetIoJob>,
     probe_io_tx: Sender<ProbeIoJob>,
     driver_pages_trimmed: bool,
@@ -898,11 +912,13 @@ pub struct AppState {
 impl AppState {
     pub fn new() -> Self {
         sync_awacy_if_stale();
+        ensure_thunderstore_cache_async();
         let accounts = load_steam_accounts();
         let active_uid = accounts.first().map(|a| a.account_id32);
         let active_sid64 = accounts.first().map(|a| a.steamid64);
         let offline_default = accounts.first().map(|a| a.wants_offline).unwrap_or(false);
         let overrides = load_user_overrides();
+        let custom_mod_roots = load_custom_mod_roots();
         let available_runtimes = discover_proton_runtimes();
         let has_steam_api_key = read_config_key("STEAM_API_KEY").is_some();
         let has_sgdb_api_key = read_config_key("STEAMGRIDDB_API_KEY").is_some();
@@ -912,6 +928,7 @@ impl AppState {
             active_uid,
             active_sid64,
             &overrides,
+            &custom_mod_roots,
             &available_runtimes,
             &owned_package_appids,
             false,
@@ -974,6 +991,7 @@ impl AppState {
         let (dl_tx, dl_rx) = channel();
         let (login_done_tx, login_done_rx) = channel();
         let (quirks_tx, quirks_rx) = channel();
+        let (mod_install_tx, mod_install_rx) = channel();
         let sys_launch_profile = SystemLaunchProfile::detect();
 
         // Single persistent background worker for hero art, neighbor prefetch, fast JPEG warming,
@@ -1067,6 +1085,7 @@ impl AppState {
             art_worker,
             worker_waker,
             overrides,
+            custom_mod_roots,
             available_runtimes,
             selected_idx: 0,
             tier: ViewTier::Tier1,
@@ -1074,6 +1093,8 @@ impl AppState {
             workshop_filter: WorkshopFilter::Installed,
             mod_sort: ModSort::Recent,
             mod_search: TextEdit::new(""),
+            mod_root_filter: None,
+            mod_install_busy: false,
             selected_mod_id: first_mod,
             mod_page_open: false,
             editing_mods_dir: false,
@@ -1113,6 +1134,8 @@ impl AppState {
             login_done_rx,
             quirks_tx,
             quirks_rx,
+            mod_install_tx,
+            mod_install_rx,
             net_io_tx,
             probe_io_tx,
             driver_pages_trimmed: false,
@@ -2563,6 +2586,14 @@ impl AppState {
             self.launch_opts_input = TextEdit::new(&self.games[idx].launch_options);
             self.mods_dir_input = TextEdit::new(&self.games[idx].mods_dir);
             self.mod_search = TextEdit::new("");
+            self.mod_root_filter = None;
+            if self.games[idx].workshop_supported
+                && self.workshop_filter == WorkshopFilter::Local
+                && self.games[idx].local_mods.is_empty()
+                && self.games[idx].mod_roots.len() < 2
+            {
+                self.workshop_filter = WorkshopFilter::Installed;
+            }
             self.ach_scroll_y.store(0, Ordering::Relaxed);
             self.selected_mod_id = self.games[idx]
                 .mods
@@ -3120,20 +3151,39 @@ impl AppState {
         }
     }
 
-    /// Universal folder/file mod enable/disable via `.disabled/` staging folder on disk!
+    fn current_game_mod_layout(&self, idx: usize) -> Option<(u32, PathBuf, GameModLayout)> {
+        let game = self.games.get(idx)?;
+        let install_path = expand_tilde(&game.game_path);
+        let legacy_ov = self
+            .overrides
+            .get(&game.appid)
+            .and_then(|o| o.mods_dir.as_deref());
+        let custom = self
+            .custom_mod_roots
+            .get(&game.appid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let layout = resolve_game_mod_layout(game.appid, &install_path, legacy_ov, custom);
+        Some((game.appid, install_path, layout))
+    }
+
+    /// Universal multi-root & staged-package mod enable/disable on disk.
     pub fn toggle_local_mod(&mut self, mod_id: u64) {
         let idx = self.selected_idx;
+        let Some((appid, install_path, layout)) = self.current_game_mod_layout(idx) else {
+            return;
+        };
         let Some(game) = self.games.get_mut(idx) else {
             return;
         };
-        let mods_path = expand_tilde(&game.mods_dir);
         let Some(entry) = game.local_mods.iter().find(|m| m.id == mod_id).cloned() else {
             return;
         };
-        match toggle_local_mod_on_disk(&mods_path, &entry) {
-            Ok(_) => {
-                let new_state = !entry.enabled;
-                game.local_mods = scan_local_mods(&mods_path);
+        match toggle_managed_local_mod(appid, &install_path, &entry) {
+            Ok(new_state) => {
+                game.mod_engine_hint = layout.engine_hint.clone();
+                game.mod_roots = layout.roots.clone();
+                game.local_mods = scan_game_local_mods(appid, &install_path, &layout);
                 self.toast(format!(
                     "{}: {}",
                     if new_state { "Enabled mod" } else { "Disabled mod" },
@@ -3146,16 +3196,20 @@ impl AppState {
 
     pub fn delete_local_mod(&mut self, mod_id: u64) {
         let idx = self.selected_idx;
+        let Some((appid, install_path, layout)) = self.current_game_mod_layout(idx) else {
+            return;
+        };
         let Some(game) = self.games.get_mut(idx) else {
             return;
         };
-        let mods_path = expand_tilde(&game.mods_dir);
         let Some(entry) = game.local_mods.iter().find(|m| m.id == mod_id).cloned() else {
             return;
         };
-        match delete_local_mod_on_disk(&entry) {
+        match delete_managed_local_mod(appid, &install_path, &entry) {
             Ok(()) => {
-                game.local_mods = scan_local_mods(&mods_path);
+                game.mod_engine_hint = layout.engine_hint.clone();
+                game.mod_roots = layout.roots.clone();
+                game.local_mods = scan_game_local_mods(appid, &install_path, &layout);
                 self.toast(format!("Removed local mod: {}", entry.name));
             }
             Err(e) => self.toast(format!("Delete failed: {e}")),
@@ -3164,17 +3218,65 @@ impl AppState {
 
     pub fn rescan_selected_local_mods(&mut self) {
         let idx = self.selected_idx;
+        let Some((appid, install_path, layout)) = self.current_game_mod_layout(idx) else {
+            return;
+        };
         let mut msg = None;
         if let Some(game) = self.games.get_mut(idx) {
-            let p = expand_tilde(&game.mods_dir);
-            let _ = fs::create_dir_all(&p);
-            game.local_mods = scan_local_mods(&p);
+            if let Some(first) = layout.roots.first() {
+                game.mods_dir = first.abs_path.to_string_lossy().into_owned();
+            }
+            game.mod_engine_hint = layout.engine_hint.clone();
+            game.mod_roots = layout.roots.clone();
+            game.local_mods = scan_game_local_mods(appid, &install_path, &layout);
             let count = game.local_mods.len();
-            msg = Some(format!("Scanned {count} mod folder(s) in {}", game.mods_dir));
+            let roots_n = game.mod_roots.len();
+            msg = Some(format!(
+                "Scanned {count} mod(s) across {roots_n} folder{}",
+                if roots_n == 1 { "" } else { "s" }
+            ));
         }
         if let Some(m) = msg {
             self.toast(m);
         }
+    }
+
+    /// Open native archive picker in background, sniff archive tree against the game's layout,
+    /// stage cleanly into `~/.local/share/steam-rust/mod_staging/<appid>/`, and hardlink-deploy.
+    pub fn pick_and_install_mod_archive(&mut self) {
+        if self.mod_install_busy {
+            return;
+        }
+        let idx = self.selected_idx;
+        let Some((appid, install_path, layout)) = self.current_game_mod_layout(idx) else {
+            return;
+        };
+        if !install_path.is_dir() {
+            self.toast("Game must be installed locally before installing mod archives".into());
+            return;
+        }
+        self.mod_install_busy = true;
+        let preferred_root = self.mod_root_filter.clone();
+        let tx = self.mod_install_tx.clone();
+        let waker = Arc::clone(&self.worker_waker);
+        std::thread::spawn(move || {
+            let outcome = match pick_mod_archive_dialog() {
+                Some(archive_path) => install_mod_archive(
+                    appid,
+                    &install_path,
+                    &layout,
+                    &archive_path,
+                    preferred_root.as_deref(),
+                ),
+                None => Err(String::new()), // User cancelled dialog silently
+            };
+            let _ = tx.send((appid, outcome));
+            if let Ok(guard) = waker.lock() {
+                if let Some(w) = guard.as_ref() {
+                    w();
+                }
+            }
+        });
     }
 
     pub fn rescan_local_mods(&mut self) {
@@ -3321,6 +3423,7 @@ impl AppState {
             uid,
             sid64,
             &self.overrides,
+            &self.custom_mod_roots,
             &self.available_runtimes,
             &self.owned_package_appids,
             force_owned_refresh,
@@ -3348,17 +3451,40 @@ impl AppState {
             self.editing_mods_dir = false;
             return;
         }
-        if let Some(game) = self.games.get_mut(idx) {
-            let appid = game.appid;
-            game.mods_dir = new_dir.clone();
-            let p = expand_tilde(&new_dir);
-            let _ = fs::create_dir_all(&p);
-            game.local_mods = scan_local_mods(&p);
-            self.overrides.entry(appid).or_default().mods_dir = Some(new_dir.clone());
-            save_user_overrides(&self.overrides);
+        let Some(appid) = self.games.get(idx).map(|g| g.appid) else {
+            self.editing_mods_dir = false;
+            return;
+        };
+        let install_path = expand_tilde(&self.games[idx].game_path);
+        let abs_new = if new_dir.starts_with('/') || new_dir.starts_with("~/") {
+            expand_tilde(&new_dir)
+        } else {
+            install_path.join(&new_dir)
+        };
+        let _ = fs::create_dir_all(&abs_new);
+        let label = default_label_for_path(&abs_new);
+        let entry_list = self.custom_mod_roots.entry(appid).or_default();
+        if !entry_list.iter().any(|(_, p)| p == &new_dir) {
+            entry_list.push((label.clone(), new_dir.clone()));
+            save_custom_mod_roots(&self.custom_mod_roots);
+        }
+        if let Some((_, ip, layout)) = self.current_game_mod_layout(idx) {
+            let added_key = layout
+                .roots
+                .iter()
+                .find(|r| r.abs_path == abs_new)
+                .map(|r| r.key.clone());
+            if let Some(game) = self.games.get_mut(idx) {
+                game.mod_engine_hint = layout.engine_hint.clone();
+                game.mod_roots = layout.roots.clone();
+                game.local_mods = scan_game_local_mods(appid, &ip, &layout);
+            }
+            if added_key.is_some() {
+                self.mod_root_filter = added_key;
+            }
         }
         self.editing_mods_dir = false;
-        self.toast(format!("Mods directory set to {new_dir}"));
+        self.toast(format!("Added mod folder '{label}' ({new_dir})"));
     }
 
     pub fn save_api_keys(&mut self) {
@@ -3940,9 +4066,24 @@ impl AppState {
                         appid
                     )
                 };
-                let mods_dir_path = mf.install_path.join("mods");
-                g.mods_dir = mods_dir_path.to_string_lossy().into_owned();
-                g.local_mods = scan_local_mods(&mods_dir_path);
+                let legacy_ov = self
+                    .overrides
+                    .get(&appid)
+                    .and_then(|o| o.mods_dir.as_deref());
+                let custom = self
+                    .custom_mod_roots
+                    .get(&appid)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let layout = resolve_game_mod_layout(appid, &mf.install_path, legacy_ov, custom);
+                g.mods_dir = layout
+                    .roots
+                    .first()
+                    .map(|r| r.abs_path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| mf.install_path.join("mods").to_string_lossy().into_owned());
+                g.mod_engine_hint = layout.engine_hint.clone();
+                g.mod_roots = layout.roots.clone();
+                g.local_mods = scan_game_local_mods(appid, &mf.install_path, &layout);
                 let disk_gb = (mf.size_on_disk as f64 / 1_073_741_824.0) as f32;
                 g.storage_gb = if disk_gb > 0.01 {
                     disk_gb
@@ -4669,6 +4810,39 @@ impl AppState {
             }
         }
 
+        // 1f. Drain async staged mod archive install results
+        while let Ok((appid, res)) = self.mod_install_rx.try_recv() {
+            self.mod_install_busy = false;
+            match res {
+                Ok(out) => {
+                    if let Some(g_idx) = self.games.iter().position(|g| g.appid == appid) {
+                        if let Some((_, ip, layout)) = self.current_game_mod_layout(g_idx) {
+                            if let Some(g) = self.games.get_mut(g_idx) {
+                                g.mod_engine_hint = layout.engine_hint.clone();
+                                g.mod_roots = layout.roots.clone();
+                                g.local_mods = scan_game_local_mods(appid, &ip, &layout);
+                            }
+                        }
+                    }
+                    self.status_toast = Some((
+                        format!(
+                            "Installed '{}' ({} file{} → {})",
+                            out.mod_name,
+                            out.file_count,
+                            if out.file_count == 1 { "" } else { "s" },
+                            out.location_summary
+                        ),
+                        t + 4.5,
+                    ));
+                }
+                Err(e) if !e.is_empty() => {
+                    self.status_toast = Some((format!("Archive install failed: {e}"), t + 4.5));
+                }
+                Err(_) => {}
+            }
+            changed = true;
+        }
+
         // 2. Smooth 3-color Matugen Aurora interpolation (dt-independent) + steady 60 FPS wave drift
         let lerp_k = (1.0 - (-18.0 * dt as f32).exp()).clamp(0.06, 0.55);
         let mut colors_moving = false;
@@ -4810,6 +4984,7 @@ fn build_real_library(
     account_id32: Option<u32>,
     steamid64: Option<u64>,
     overrides: &HashMap<u32, UserGameOverride>,
+    custom_mod_roots: &HashMap<u32, Vec<(String, String)>>,
     available_runtimes: &[String],
     owned_package_appids: &HashSet<u32>,
     force_owned_refresh: bool,
@@ -4890,10 +5065,22 @@ fn build_real_library(
                 appid
             )
         };
-        let mods_dir = ov
-            .and_then(|o| o.mods_dir.clone())
+        let custom_dirs = custom_mod_roots
+            .get(&appid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mod_layout = resolve_game_mod_layout(
+            appid,
+            &mf.install_path,
+            ov.and_then(|o| o.mods_dir.as_deref()),
+            custom_dirs,
+        );
+        let mods_dir = mod_layout
+            .roots
+            .first()
+            .map(|r| r.abs_path.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("{game_path_str}/mods"));
-        let local_mods = scan_local_mods(&expand_tilde(&mods_dir));
+        let local_mods = scan_game_local_mods(appid, &mf.install_path, &mod_layout);
 
         let raw_achs = load_local_achievements(appid, account_id32);
         let achievements: Vec<Achievement> = raw_achs
@@ -4978,6 +5165,8 @@ fn build_real_library(
             game_path: game_path_str,
             saves_path: saves_path_str,
             mods_dir,
+            mod_engine_hint: mod_layout.engine_hint,
+            mod_roots: mod_layout.roots,
             description: cached.short_desc.unwrap_or_else(|| {
                 "Installed locally in Steam library. Synopsis, live players, and global achievement rarity sync automatically on selection.".into()
             }),
@@ -5059,6 +5248,8 @@ fn build_uninstalled_game_entry(
         game_path: "Not installed locally".into(),
         saves_path: format!("~/.local/share/Steam/steamapps/compatdata/{appid}/pfx"),
         mods_dir: format!("~/.local/share/steam-rust/mods/{appid}"),
+        mod_engine_hint: None,
+        mod_roots: Vec::new(),
         description: cached.short_desc.unwrap_or_else(|| {
             "Owned in your Steam library (not currently installed on disk). Select to sync live store synopsis and artwork.".into()
         }),
@@ -5401,6 +5592,8 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             game_path: "~/Games/Sekiro".into(),
             saves_path: "~/.local/share/Steam/steamapps/compatdata/814380/pfx".into(),
             mods_dir: "~/Games/Sekiro/mods".into(),
+            mod_engine_hint: Some("FromSoftware".into()),
+            mod_roots: Vec::new(),
             description: "Carve your own clever path to vengeance in Sengoku-era Japan.".into(),
             live_players: 7842,
             hltb_hours: Some(30.0),
@@ -5421,6 +5614,11 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
                     is_dir: true,
                     modified_ts: 1_760_000_000,
                     path: PathBuf::from("~/Games/Sekiro/mods/Sekiro_FPS_Unlock_Ultrawide"),
+                    root_key: "mods".into(),
+                    root_label: "Mods".into(),
+                    rel_location: "mods".into(),
+                    root_dir: PathBuf::from("~/Games/Sekiro/mods"),
+                    staged_id: None,
                 },
                 LocalModEntry {
                     id: 102,
@@ -5430,6 +5628,11 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
                     is_dir: true,
                     modified_ts: 1_750_000_000,
                     path: PathBuf::from("~/Games/Sekiro/mods/.disabled/Resurrection_Overhaul"),
+                    root_key: "mods".into(),
+                    root_label: "Mods".into(),
+                    rel_location: "mods".into(),
+                    root_dir: PathBuf::from("~/Games/Sekiro/mods"),
+                    staged_id: None,
                 },
             ],
             dlcs: Vec::new(),
@@ -5455,6 +5658,8 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             game_path: "~/Games/ELDEN RING".into(),
             saves_path: "~/.local/share/Steam/steamapps/compatdata/1245620/pfx".into(),
             mods_dir: "~/Games/ELDEN RING/mods".into(),
+            mod_engine_hint: Some("FromSoftware".into()),
+            mod_roots: Vec::new(),
             description: "Rise, Tarnished, and be guided by grace to brandish the power of the Elden Ring.".into(),
             live_players: 46910,
             hltb_hours: Some(60.0),
@@ -5488,6 +5693,8 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             game_path: "~/Games/Terraria".into(),
             saves_path: "~/.local/share/Terraria".into(),
             mods_dir: "~/Games/Terraria/mods".into(),
+            mod_engine_hint: None,
+            mod_roots: Vec::new(),
             description: "Dig, fight, explore, build! The very world is at your fingertips.".into(),
             live_players: 31240,
             hltb_hours: Some(51.5),

@@ -1,6 +1,7 @@
 mod art;
 mod icons;
 mod launch_opts;
+mod mod_manager;
 mod model;
 mod perf_est;
 mod steam;
@@ -611,6 +612,119 @@ mod tests {
         assert!(tmp.join("NexusFPSUnlock").is_dir());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mod_manager_4layer_resolver_and_thunderstore_parser() {
+        // 1. Curated multi-root profile: Cyberpunk 2077 (1091500)
+        let tmp = std::env::temp_dir().join(format!("steam_rust_mm_resolve_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cp = mod_manager::resolve_game_mod_layout(1091500, &tmp, None, &[]);
+        assert_eq!(cp.engine_hint.as_deref(), Some("REDengine 4"));
+        assert!(cp.roots.iter().any(|r| r.key == "archives" && r.rel_path == "archive/pc/mod"));
+        assert!(cp.roots.iter().any(|r| r.key == "scripts" && r.rel_path == "r6/scripts"));
+        assert!(cp.roots.iter().any(|r| r.key == "cet"));
+
+        // 2. Engine auto-detection: generic unlisted Unreal Engine 5 game
+        let ue_dir = tmp.join("UE5Game");
+        fs::create_dir_all(ue_dir.join("MyGame/Content/Paks")).unwrap();
+        fs::create_dir_all(ue_dir.join("MyGame/Binaries/Win64/Mods")).unwrap();
+        let ue = mod_manager::resolve_game_mod_layout(9_999_991, &ue_dir, None, &[]);
+        assert_eq!(ue.engine_hint.as_deref(), Some("Unreal Engine"));
+        assert!(ue.roots.iter().any(|r| r.key == "paks" && r.rel_path == "MyGame/Content/Paks/~mods"));
+        assert!(ue.roots.iter().any(|r| r.key == "ue4ss" && r.rel_path == "MyGame/Binaries/Win64/Mods"));
+
+        // 3. Engine auto-detection: Unity + BepInEx
+        let unity_dir = tmp.join("UnityGame");
+        fs::create_dir_all(unity_dir.join("BepInEx/plugins")).unwrap();
+        let un = mod_manager::resolve_game_mod_layout(9_999_992, &unity_dir, None, &[]);
+        assert_eq!(un.engine_hint.as_deref(), Some("Unity / BepInEx"));
+        assert!(un.roots.iter().any(|r| r.rel_path == "BepInEx/plugins"));
+
+        // 4. Thunderstore ecosystem-schema JSON parser
+        let sample = r#"{"games":{"lethal-company":{"distributions":[{"platform":"steam","identifier":"1966720"}],"r2modman":[{"packageLoader":"bepinex"}]}}}"#;
+        let parsed = mod_manager::parse_thunderstore_steam_loaders(sample);
+        assert_eq!(parsed.get(&1966720).map(String::as_str), Some("bepinex"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mod_manager_multiroot_archive_sniff_stage_deploy_toggle_and_dedup() {
+        let appid = 9_876_543u32;
+        let tmp = std::env::temp_dir().join(format!("steam_rust_mm_stage_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let staging_dir = mod_manager::mod_staging_root(appid);
+        let _ = fs::remove_dir_all(&staging_dir);
+
+        let game_dir = tmp.join("Cyberpunk2077");
+        fs::create_dir_all(game_dir.join("archive/pc/mod")).unwrap();
+        fs::create_dir_all(game_dir.join("r6/tweaks")).unwrap();
+        // Add one loose mod alongside staged mods to verify deduplication doesn't hide loose mods
+        fs::write(game_dir.join("archive/pc/mod/loose_coat.archive"), b"loose").unwrap();
+
+        // Create a Nexus-style multi-folder zip with a wrapper folder
+        let src_dir = tmp.join("zip_src/CoolOverhaul-v1");
+        fs::create_dir_all(src_dir.join("archive/pc/mod")).unwrap();
+        fs::create_dir_all(src_dir.join("r6/tweaks")).unwrap();
+        fs::write(src_dir.join("archive/pc/mod/cool.archive"), b"arch-bytes").unwrap();
+        fs::write(src_dir.join("r6/tweaks/cool.yaml"), b"tweak: true\n").unwrap();
+        let archive = tmp.join("CoolOverhaul.zip");
+        let st = std::process::Command::new("bsdtar")
+            .args(["-a", "-cf"])
+            .arg(&archive)
+            .arg("-C")
+            .arg(tmp.join("zip_src"))
+            .arg("CoolOverhaul-v1")
+            .status()
+            .expect("bsdtar available");
+        assert!(st.success());
+
+        // Resolve Cyberpunk layout & install archive
+        let layout = mod_manager::resolve_game_mod_layout(1091500, &game_dir, None, &[]);
+        let outcome = mod_manager::install_mod_archive(appid, &game_dir, &layout, &archive, None)
+            .expect("install_mod_archive succeeds");
+        assert_eq!(outcome.file_count, 2);
+        assert!(game_dir.join("archive/pc/mod/cool.archive").is_file());
+        assert!(game_dir.join("r6/tweaks/cool.yaml").is_file());
+
+        // Scan must show 1 staged package + 1 loose mod (never double-counting the 2 deployed files!)
+        let scanned = mod_manager::scan_game_local_mods(appid, &game_dir, &layout);
+        assert_eq!(scanned.len(), 2);
+        let staged = scanned.iter().find(|m| m.staged_id.is_some()).expect("staged entry");
+        assert!(staged.enabled);
+        assert!(staged.root_label.contains("Multi (2 dirs)"));
+
+        // Disable staged mod -> removes BOTH deployed files from game tree, keeps loose mod intact!
+        assert_eq!(
+            mod_manager::toggle_managed_local_mod(appid, &game_dir, staged).unwrap(),
+            false
+        );
+        assert!(!game_dir.join("archive/pc/mod/cool.archive").exists());
+        assert!(!game_dir.join("r6/tweaks/cool.yaml").exists());
+        assert!(game_dir.join("archive/pc/mod/loose_coat.archive").is_file());
+
+        // Re-enable staged mod -> redeploys BOTH files cleanly!
+        let scanned_off = mod_manager::scan_game_local_mods(appid, &game_dir, &layout);
+        let staged_off = scanned_off.iter().find(|m| m.staged_id.is_some()).unwrap();
+        assert!(!staged_off.enabled);
+        assert_eq!(
+            mod_manager::toggle_managed_local_mod(appid, &game_dir, staged_off).unwrap(),
+            true
+        );
+        assert!(game_dir.join("archive/pc/mod/cool.archive").is_file());
+        assert!(game_dir.join("r6/tweaks/cool.yaml").is_file());
+
+        // Delete staged mod -> cleans up deployed files + staging dir
+        let scanned_on = mod_manager::scan_game_local_mods(appid, &game_dir, &layout);
+        let staged_on = scanned_on.iter().find(|m| m.staged_id.is_some()).unwrap();
+        mod_manager::delete_managed_local_mod(appid, &game_dir, staged_on).unwrap();
+        assert!(!game_dir.join("archive/pc/mod/cool.archive").exists());
+        assert!(!game_dir.join("r6/tweaks/cool.yaml").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&staging_dir);
     }
 
     #[test]

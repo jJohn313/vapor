@@ -54,6 +54,11 @@ pub struct LocalModEntry {
     pub is_dir: bool,
     pub modified_ts: u64,
     pub path: PathBuf,
+    pub root_key: String,
+    pub root_label: String,
+    pub rel_location: String,
+    pub root_dir: PathBuf,
+    pub staged_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1344,6 +1349,7 @@ fn read_cstr(b: &[u8], pos: &mut usize) -> Option<String> {
 /// - Disabled mods sit inside `<mods_dir>/.disabled/<entry>`
 /// Toggling moves the folder/file atomically between `<mods_dir>/` and `<mods_dir>/.disabled/`
 /// so every mod loader (UE4/5 pak, BepInEx, ModEngine, Cyberpunk archive, DLLs) obeys it!
+#[cfg(test)]
 pub fn scan_local_mods(mods_dir: &Path) -> Vec<LocalModEntry> {
     let mut entries = Vec::new();
     let mut next_id = 10_000u64;
@@ -1377,6 +1383,11 @@ pub fn scan_local_mods(mods_dir: &Path) -> Vec<LocalModEntry> {
                 is_dir,
                 modified_ts,
                 path: p,
+                root_key: "mods".into(),
+                root_label: "Mods".into(),
+                rel_location: mods_dir.to_string_lossy().into_owned(),
+                root_dir: mods_dir.to_path_buf(),
+                staged_id: None,
             });
             next_id += 1;
         }
@@ -1403,6 +1414,11 @@ pub fn scan_local_mods(mods_dir: &Path) -> Vec<LocalModEntry> {
                 is_dir,
                 modified_ts,
                 path: p,
+                root_key: "mods".into(),
+                root_label: "Mods".into(),
+                rel_location: mods_dir.to_string_lossy().into_owned(),
+                root_dir: mods_dir.to_path_buf(),
+                staged_id: None,
             });
             next_id += 1;
         }
@@ -1435,6 +1451,7 @@ pub fn delete_local_mod_on_disk(entry: &LocalModEntry) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
 fn compute_size_mb(p: &Path) -> u32 {
     if p.is_file() {
         let bytes = fs::metadata(p).map(|m| m.len()).unwrap_or(0);

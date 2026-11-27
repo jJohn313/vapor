@@ -1122,16 +1122,80 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
 }
 
 /// Tab 2: Adaptive Mods Tab:
-/// - If `game.workshop_supported`: Steam Workshop & Installed Mods browser + Mod Page sheet.
-/// - If `!game.workshop_supported`: Universal Local Mods Folder Manager (customizable folder path
-///   + `.disabled/` staging trick for Nexus/manual mod folders + Mod Page launcher).
+/// - Steam Workshop games: `Installed Mods`, `Steam Workshop`, and (when local/multi-root mods exist) `Local / Nexus`.
+/// - Non-Workshop / Local games: 4-Layer Multi-Root Mod Manager (Profile / Thunderstore / Engine / Custom),
+///   per-location filter tabs, `.zip`/`.7z` archive tree sniffing + hardlink staging, and `.disabled/` toggling.
 fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
     let game = s.selected_game();
-    let mods_folder = game.mods_dir.clone();
-    let installed_count = game.installed_mods_count();
+    let show_local_pill =
+        game.workshop_supported && (!game.local_mods.is_empty() || game.mod_roots.len() >= 2);
+    let showing_local = !game.workshop_supported || (show_local_pill && s.workshop_filter == WorkshopFilter::Local);
+
+    let active_root = s
+        .mod_root_filter
+        .as_deref()
+        .and_then(|rk| game.mod_roots.iter().find(|r| r.key == rk));
+    let mods_folder = active_root
+        .map(|r| r.abs_path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| game.mods_dir.clone());
+    let ws_installed_count = game.mods.iter().filter(|m| m.installed).count();
+    let local_count = game.local_mods.len();
     let total_count = game.mods.len();
 
-    let top_bar = if game.workshop_supported {
+    let top_bar = if s.editing_mods_dir {
+        // Inline custom Mod Folder adder (accepts relative paths like `r6/scripts` or absolute paths)
+        row()
+            .key("mods-dir-editor")
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .child(svg(&icons::FOLDER, 14.0, gp.primary))
+            .child(
+                row()
+                    .grow(1.0)
+                    .h(36.0)
+                    .px(12.0)
+                    .center_y()
+                    .radius(8.0)
+                    .fill(gp.glass_strong)
+                    .border(1.0, gp.accent_border)
+                    .child(
+                        text_input(&s.mods_dir_input, typo::MONO_SM)
+                            .key("mods-dir-field")
+                            .single_line()
+                            .w_full()
+                            .color(palette::TEXT)
+                            .placeholder(
+                                "Relative (e.g. r6/scripts) or full path (/path/to/mods)",
+                                palette::TEXT_MUTED,
+                            )
+                            .on_edit(|s: &mut AppState| &mut s.mods_dir_input)
+                            .on_submit(|s: &mut AppState, _| s.save_mods_dir()),
+                    ),
+            )
+            .child(
+                row()
+                    .px(12.0)
+                    .py(6.0)
+                    .radius(7.0)
+                    .fill(gp.primary)
+                    .on_press(|s: &mut AppState| s.save_mods_dir())
+                    .child(text("Add Folder").font(typo::BADGE).color(gp.accent_ink)),
+            )
+            .child(
+                row()
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(7.0)
+                    .hover(palette::HOVER_WHITE)
+                    .on_press(|s: &mut AppState| s.editing_mods_dir = false)
+                    .child(
+                        text("Cancel")
+                            .font(typo::BADGE)
+                            .color(palette::TEXT_SECONDARY),
+                    ),
+            )
+    } else if game.workshop_supported {
         let filter_pill = |label: String, mode: WorkshopFilter| {
             let active = s.workshop_filter == mode;
             row()
@@ -1161,120 +1225,171 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                 )
         };
 
+        let mut left_pills = row()
+            .gap(6.0)
+            .child(filter_pill(
+                format!("Installed Mods ({ws_installed_count})"),
+                WorkshopFilter::Installed,
+            ))
+            .child(filter_pill(
+                format!("Steam Workshop ({total_count})"),
+                WorkshopFilter::Discover,
+            ));
+        if show_local_pill {
+            left_pills = left_pills.child(filter_pill(
+                format!("Local / Nexus ({local_count})"),
+                WorkshopFilter::Local,
+            ));
+        }
+
+        let right_actions = if showing_local {
+            let mf_open = mods_folder.clone();
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    row()
+                        .key("btn-install-archive-ws")
+                        .px(11.0)
+                        .py(6.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(gp.primary)
+                        .hover(gp.primary.alpha(0.88))
+                        .on_press(|s: &mut AppState| s.pick_and_install_mod_archive())
+                        .child(svg(&icons::PLUS, 10.0, gp.accent_ink))
+                        .child(
+                            text(if s.mod_install_busy {
+                                "Installing…"
+                            } else {
+                                "Install Archive"
+                            })
+                            .font(typo::BADGE)
+                            .color(gp.accent_ink),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("btn-add-folder-ws")
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .fill(gp.glass)
+                        .border(1.0, palette::HAIRLINE)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| {
+                            s.mods_dir_input = rune::TextEdit::new("");
+                            s.mods_dir_input.focused = true;
+                            s.editing_mods_dir = true;
+                        })
+                        .child(text("+ Folder").font(typo::BADGE).color(palette::TEXT)),
+                )
+                .child(
+                    row()
+                        .key("btn-rescan-ws-local")
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .fill(gp.glass)
+                        .border(1.0, palette::HAIRLINE)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.rescan_local_mods())
+                        .child(text("Rescan").font(typo::BADGE).color(gp.secondary)),
+                )
+                .child(
+                    row()
+                        .key("btn-mods-folder-local")
+                        .px(11.0)
+                        .py(6.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(gp.glass)
+                        .border(1.0, palette::HAIRLINE)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(move |s: &mut AppState| {
+                            s.open_folder(&mf_open, "mods folder")
+                        })
+                        .child(svg(&icons::FOLDER, 12.0, gp.primary))
+                        .child(text("Open Folder").font(typo::MONO_SM).color(palette::TEXT)),
+                )
+        } else {
+            let mf_open = mods_folder.clone();
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    row()
+                        .key("btn-browse-workshop-hub")
+                        .px(12.0)
+                        .py(6.0)
+                        .gap(7.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(gp.primary)
+                        .hover(gp.primary.alpha(0.88))
+                        .on_press(|s: &mut AppState| s.open_steam_workshop_hub())
+                        .child(svg(&icons::GLOBE, 12.0, gp.accent_ink))
+                        .child(
+                            text("Browse Steam Workshop")
+                                .font(typo::BADGE)
+                                .color(gp.accent_ink),
+                        )
+                        .child(svg(&icons::EXTERNAL, 10.0, gp.accent_ink)),
+                )
+                .child(
+                    row()
+                        .key("btn-mods-folder")
+                        .px(12.0)
+                        .py(6.0)
+                        .gap(7.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(gp.glass)
+                        .border(1.0, palette::HAIRLINE)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(move |s: &mut AppState| {
+                            s.open_folder(&mf_open, "mods folder")
+                        })
+                        .child(svg(&icons::FOLDER, 12.0, gp.primary))
+                        .child(
+                            text("Open Mods Folder")
+                                .font(typo::MONO_SM)
+                                .color(palette::TEXT),
+                        ),
+                )
+        };
+
         row()
             .w_full()
             .center_y()
             .justify_between()
-            .child(
-                row()
-                    .gap(6.0)
-                    .child(filter_pill(
-                        format!("Installed Mods ({installed_count})"),
-                        WorkshopFilter::Installed,
-                    ))
-                    .child(filter_pill(
-                        format!("Steam Workshop ({total_count})"),
-                        WorkshopFilter::Discover,
-                    )),
-            )
-            .child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        row()
-                            .key("btn-browse-workshop-hub")
-                            .px(12.0)
-                            .py(6.0)
-                            .gap(7.0)
-                            .center_y()
-                            .radius(7.0)
-                            .fill(gp.primary)
-                            .hover(gp.primary.alpha(0.88))
-                            .on_press(|s: &mut AppState| s.open_steam_workshop_hub())
-                            .child(svg(&icons::GLOBE, 12.0, gp.accent_ink))
-                            .child(
-                                text("Browse Steam Workshop")
-                                    .font(typo::BADGE)
-                                    .color(gp.accent_ink),
-                            )
-                            .child(svg(&icons::EXTERNAL, 10.0, gp.accent_ink)),
-                    )
-                    .child(
-                        row()
-                            .key("btn-mods-folder")
-                            .px(12.0)
-                            .py(6.0)
-                            .gap(7.0)
-                            .center_y()
-                            .radius(7.0)
-                            .fill(gp.glass)
-                            .border(1.0, palette::HAIRLINE)
-                            .hover(palette::HOVER_WHITE)
-                            .on_press(move |s: &mut AppState| {
-                                s.open_folder(&mods_folder, "mods folder")
-                            })
-                            .child(svg(&icons::FOLDER, 12.0, gp.primary))
-                            .child(
-                                text("Open Mods Folder")
-                                    .font(typo::MONO_SM)
-                                    .color(palette::TEXT),
-                            ),
-                    ),
-            )
-    } else if s.editing_mods_dir {
-        // Inline custom Mods Folder path editor for non-Workshop / Nexus titles
-        row()
-            .key("mods-dir-editor")
-            .w_full()
-            .gap(10.0)
-            .center_y()
-            .child(svg(&icons::FOLDER, 14.0, gp.primary))
-            .child(
-                row()
-                    .grow(1.0)
-                    .h(36.0)
-                    .px(12.0)
-                    .center_y()
-                    .radius(8.0)
-                    .fill(gp.glass_strong)
-                    .border(1.0, gp.accent_border)
-                    .child(
-                        text_input(&s.mods_dir_input, typo::MONO_SM)
-                            .key("mods-dir-field")
-                            .single_line()
-                            .w_full()
-                            .color(palette::TEXT)
-                            .placeholder("/path/to/game/mods", palette::TEXT_MUTED)
-                            .on_edit(|s: &mut AppState| &mut s.mods_dir_input)
-                            .on_submit(|s: &mut AppState, _| s.save_mods_dir()),
-                    ),
-            )
-            .child(
-                row()
-                    .px(12.0)
-                    .py(6.0)
-                    .radius(7.0)
-                    .fill(gp.primary)
-                    .on_press(|s: &mut AppState| s.save_mods_dir())
-                    .child(text("Save Folder").font(typo::BADGE).color(gp.accent_ink)),
-            )
-            .child(
-                row()
-                    .px(10.0)
-                    .py(6.0)
-                    .radius(7.0)
-                    .hover(palette::HOVER_WHITE)
-                    .on_press(|s: &mut AppState| s.editing_mods_dir = false)
-                    .child(
-                        text("Cancel")
-                            .font(typo::BADGE)
-                            .color(palette::TEXT_SECONDARY),
-                    ),
-            )
+            .child(left_pills)
+            .child(right_actions)
     } else {
-        // Universal Local / Nexus Mod Folder Bar
+        // Universal Local / Nexus Multi-Root Mod Manager Bar
         let mf_open = mods_folder.clone();
+        let root_count = game.mod_roots.len();
+        let header_title = match (&game.mod_engine_hint, root_count) {
+            (Some(hint), n) if n >= 2 => {
+                format!("{}  ·  {n} MOD LOCATIONS", hint.to_uppercase())
+            }
+            (Some(hint), _) => format!("{}  ·  LOCAL / NEXUS MOD MANAGER", hint.to_uppercase()),
+            (None, n) if n >= 2 => format!("LOCAL / NEXUS MOD MANAGER  ·  {n} LOCATIONS"),
+            _ => "UNIVERSAL LOCAL / NEXUS MOD MANAGER".to_string(),
+        };
+        let subtitle = if let Some(ar) = active_root {
+            format!("{}  ({})", ar.abs_path.display(), ar.rel_path)
+        } else if root_count >= 2 {
+            format!(
+                "{}  ·  Drop .zip/.7z archives or manage loose folders across {root_count} roots",
+                game.game_path
+            )
+        } else {
+            format!("{mods_folder}  (Hardlink staging + .disabled/ toggle)")
+        };
+
         row()
             .key("local-mods-bar")
             .w_full()
@@ -1298,18 +1413,12 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                             .grow(1.0)
                             .min_w(0.0)
                             .gap(2.0)
+                            .child(text(header_title).font(typo::LABEL).color(gp.primary))
                             .child(
-                                text("NO STEAM WORKSHOP — UNIVERSAL LOCAL / NEXUS MOD FOLDER")
-                                    .font(typo::LABEL)
-                                    .color(gp.primary),
-                            )
-                            .child(
-                                text(format!(
-                                    "{mods_folder}  (Toggling moves folders to/from .disabled/)"
-                                ))
-                                .font(typo::MONO_SM)
-                                .color(palette::TEXT_SECONDARY)
-                                .truncate(),
+                                text(subtitle)
+                                    .font(typo::MONO_SM)
+                                    .color(palette::TEXT_SECONDARY)
+                                    .truncate(),
                             ),
                     ),
             )
@@ -1317,6 +1426,28 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                 row()
                     .gap(8.0)
                     .center_y()
+                    .child(
+                        row()
+                            .key("btn-install-archive")
+                            .px(11.0)
+                            .py(5.0)
+                            .gap(6.0)
+                            .center_y()
+                            .radius(6.0)
+                            .fill(gp.primary)
+                            .hover(gp.primary.alpha(0.88))
+                            .on_press(|s: &mut AppState| s.pick_and_install_mod_archive())
+                            .child(svg(&icons::PLUS, 10.0, gp.accent_ink))
+                            .child(
+                                text(if s.mod_install_busy {
+                                    "Installing…"
+                                } else {
+                                    "Install Archive"
+                                })
+                                .font(typo::BADGE)
+                                .color(gp.accent_ink),
+                            ),
+                    )
                     .child(
                         row()
                             .key("btn-set-mods-dir")
@@ -1327,16 +1458,11 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                             .border(1.0, palette::HAIRLINE)
                             .hover(gp.accent_soft)
                             .on_press(|s: &mut AppState| {
-                                let cur = s.selected_game().mods_dir.clone();
-                                s.mods_dir_input = rune::TextEdit::new(&cur);
+                                s.mods_dir_input = rune::TextEdit::new("");
                                 s.mods_dir_input.focused = true;
                                 s.editing_mods_dir = true;
                             })
-                            .child(
-                                text("Set Folder")
-                                    .font(typo::BADGE)
-                                    .color(palette::TEXT),
-                            ),
+                            .child(text("+ Folder").font(typo::BADGE).color(palette::TEXT)),
                     )
                     .child(
                         row()
@@ -1353,37 +1479,119 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                     .child(
                         row()
                             .key("btn-open-local-mods")
-                            .px(12.0)
+                            .px(10.0)
                             .py(5.0)
                             .gap(6.0)
                             .center_y()
                             .radius(6.0)
-                            .fill(gp.primary)
-                            .hover(gp.primary.alpha(0.88))
+                            .fill(gp.glass_strong)
+                            .border(1.0, palette::HAIRLINE)
+                            .hover(palette::HOVER_WHITE)
                             .on_press(move |s: &mut AppState| {
                                 s.open_folder(&mf_open, "mods folder")
                             })
-                            .child(svg(&icons::EXTERNAL, 11.0, gp.accent_ink))
-                            .child(
-                                text("Open Mods Folder")
-                                    .font(typo::BADGE)
-                                    .color(gp.accent_ink),
-                            ),
+                            .child(svg(&icons::EXTERNAL, 11.0, gp.primary))
+                            .child(text("Open Folder").font(typo::BADGE).color(palette::TEXT)),
                     ),
             )
     };
 
-    let unified_mods = collect_display_mods(game);
+    // Borderless per-location filter strip (ONLY rendered when in local view with >= 2 mod roots)
+    let multi_root_local = showing_local && game.mod_roots.len() >= 2;
+    let location_strip = if multi_root_local {
+        let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for lm in &game.local_mods {
+            *counts.entry(lm.root_key.as_str()).or_insert(0) += 1;
+        }
+        let has_any_mods = !game.local_mods.is_empty();
+        let mut tabs = row().key("mod-location-strip").w_full().gap(12.0).center_y();
+
+        let all_on = s.mod_root_filter.is_none();
+        tabs = tabs.child(
+            col()
+                .key("mod-loc-all")
+                .px(4.0)
+                .py(2.0)
+                .gap(2.0)
+                .radius(4.0)
+                .hover(palette::HOVER_WHITE)
+                .on_press(|s: &mut AppState| s.mod_root_filter = None)
+                .child(
+                    text(format!("ALL ({})", game.local_mods.len()))
+                        .font(typo::BADGE)
+                        .color(if all_on {
+                            gp.primary
+                        } else {
+                            palette::TEXT_MUTED
+                        }),
+                )
+                .child(el().w_full().h(1.5).fill(if all_on {
+                    gp.primary
+                } else {
+                    Color::TRANSPARENT
+                })),
+        );
+
+        for r in &game.mod_roots {
+            let cnt = counts.get(r.key.as_str()).copied().unwrap_or(0);
+            let is_custom = r.source == crate::mod_manager::ModRootSource::UserCustom;
+            let is_active = s.mod_root_filter.as_deref() == Some(r.key.as_str());
+            // Auto-prune empty roots once mods exist, while keeping custom/active roots visible;
+            // if 0 mods exist yet, display all detected roots so user sees every supported location.
+            if has_any_mods && cnt == 0 && !is_custom && !is_active {
+                continue;
+            }
+            let rk = r.key.clone();
+            let lbl = if cnt > 0 {
+                format!("{} ({cnt})", r.label.to_uppercase())
+            } else {
+                r.label.to_uppercase()
+            };
+            tabs = tabs.child(
+                col()
+                    .key(format!("mod-loc-{rk}"))
+                    .px(4.0)
+                    .py(2.0)
+                    .gap(2.0)
+                    .radius(4.0)
+                    .hover(palette::HOVER_WHITE)
+                    .on_press(move |s: &mut AppState| s.mod_root_filter = Some(rk.clone()))
+                    .child(
+                        text(lbl)
+                            .font(typo::BADGE)
+                            .color(if is_active {
+                                gp.primary
+                            } else {
+                                palette::TEXT_MUTED
+                            }),
+                    )
+                    .child(el().w_full().h(1.5).fill(if is_active {
+                        gp.primary
+                    } else {
+                        Color::TRANSPARENT
+                    })),
+            );
+        }
+        Some(tabs)
+    } else {
+        None
+    };
+
+    let unified_mods = collect_display_mods(game, showing_local);
     let q_low = s.mod_search.text.trim().to_lowercase();
     let mut visible_mods: Vec<_> = unified_mods
         .iter()
         .filter(|m| {
-            let tab_ok = if !game.workshop_supported {
-                true
+            let tab_ok = if showing_local {
+                match s.mod_root_filter.as_deref() {
+                    Some(rk) => m.root_key == rk,
+                    None => true,
+                }
             } else {
                 match s.workshop_filter {
                     WorkshopFilter::Installed => m.installed,
                     WorkshopFilter::Discover => true,
+                    WorkshopFilter::Local => true,
                 }
             };
             if !tab_ok {
@@ -1392,7 +1600,10 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
             if q_low.is_empty() {
                 true
             } else {
-                m.title.to_lowercase().contains(&q_low) || m.author.to_lowercase().contains(&q_low)
+                m.title.to_lowercase().contains(&q_low)
+                    || m.author.to_lowercase().contains(&q_low)
+                    || m.category.to_lowercase().contains(&q_low)
+                    || m.location_tag.to_lowercase().contains(&q_low)
             }
         })
         .collect();
@@ -1545,6 +1756,11 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                                     format!(
                                         "{}  ·  by {}  ·  {} MB  ·  Updated {}",
                                         m.category, m.author, m.size_mb, m.updated_label
+                                    )
+                                } else if !m.location_tag.is_empty() {
+                                    format!(
+                                        "{}  ·  {}  ·  {} MB  ·  {}",
+                                        m.category, m.location_tag, m.size_mb, m.updated_label
                                     )
                                 } else {
                                     format!(
@@ -1708,13 +1924,17 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                             ))
                             .child(
                                 text(if m.enabled {
-                                    if game.workshop_supported {
+                                    if !showing_local {
                                         "Enabled (Workshop)"
+                                    } else if m.is_staged {
+                                        "Deployed (Hardlink Staged)"
                                     } else {
                                         "Enabled in Mods Folder"
                                     }
-                                } else if game.workshop_supported {
+                                } else if !showing_local {
                                     "Disabled — Enable"
+                                } else if m.is_staged {
+                                    "Undeployed (Staged) — Enable"
                                 } else {
                                     "Staged in .disabled/ — Enable"
                                 })
@@ -1765,6 +1985,20 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
         )
     };
 
+    let mut left_col = col()
+        .grow(1.15)
+        .max_w(680.0)
+        .min_h(0.0)
+        .gap(10.0);
+    if let Some(strip) = location_strip {
+        left_col = left_col.child(strip);
+    }
+    left_col = left_col.child(filter_bar).child(
+        list.scroll(ScrollSpec { stick_bottom: false })
+            .grow(1.0)
+            .min_h(0.0),
+    );
+
     col()
         .key("tab-workshop-body")
         .w_full()
@@ -1780,71 +2014,128 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .gap(28.0)
-                .child(
-                    col()
-                        .grow(1.15)
-                        .max_w(680.0)
-                        .min_h(0.0)
-                        .gap(10.0)
-                        .child(filter_bar)
-                        .child(
-                            list.scroll(ScrollSpec { stick_bottom: false })
-                                .grow(1.0)
-                                .min_h(0.0),
-                        ),
-                )
+                .child(left_col)
                 .child(el().w(1.0).h_full().fill(palette::HAIRLINE))
                 .child(inspector),
         )
 }
 
-fn collect_display_mods(game: &crate::model::GameEntry) -> Vec<crate::model::WorkshopMod> {
-    if !game.workshop_supported && !game.local_mods.is_empty() {
+#[derive(Clone, Debug)]
+struct DisplayMod {
+    id: u64,
+    title: String,
+    author: String,
+    category: String,
+    rating: String,
+    summary: String,
+    size_mb: u32,
+    subscribers: u32,
+    favorited: u32,
+    views: u32,
+    updated_ts: u64,
+    updated_label: String,
+    installed: bool,
+    enabled: bool,
+    root_key: String,
+    location_tag: String,
+    is_staged: bool,
+}
+
+fn collect_display_mods(game: &crate::model::GameEntry, showing_local: bool) -> Vec<DisplayMod> {
+    if showing_local {
         return game
             .local_mods
             .iter()
-            .map(|lm| crate::model::WorkshopMod {
-                id: lm.id,
-                title: lm.name.clone(),
-                author: "Local / Nexus".to_string(),
-                category: if lm.is_dir {
+            .map(|lm| {
+                let is_staged = lm.staged_id.is_some();
+                let category = if is_staged {
+                    format!("Staged · {}", lm.root_label)
+                } else if !lm.root_label.is_empty() {
+                    lm.root_label.clone()
+                } else if lm.is_dir {
                     "Mod Folder".to_string()
                 } else {
                     "Mod File".to_string()
-                },
-                rating: if lm.enabled {
-                    "Active".to_string()
+                };
+                let summary = if is_staged {
+                    format!(
+                        "Hardlink-staged archive deployed to {}.\nToggling undeploys all files cleanly while keeping the pristine staged copy at {}.",
+                        lm.rel_location,
+                        lm.path.display()
+                    )
                 } else {
-                    "Disabled".to_string()
-                },
-                summary: format!(
-                    "Managed locally at {}.\nToggle moves this entry cleanly between the active mods directory and .disabled/ without deleting files.",
-                    lm.path.display()
-                ),
-                size_mb: lm.size_mb.max(1),
-                subscribers: 0,
-                favorited: 0,
-                views: 0,
-                updated_ts: lm.modified_ts,
-                updated_label: if lm.modified_ts > 0 {
-                    crate::steam::format_relative_timestamp(lm.modified_ts)
-                } else {
-                    "Local".to_string()
-                },
-                installed: true,
-                enabled: lm.enabled,
-                workshop_url: String::new(),
+                    format!(
+                        "Managed locally in {} ({}).\nToggle moves this entry cleanly between the active folder and .disabled/ without deleting files.",
+                        lm.rel_location,
+                        lm.path.display()
+                    )
+                };
+                DisplayMod {
+                    id: lm.id,
+                    title: lm.name.clone(),
+                    author: if is_staged {
+                        "Staged Archive".to_string()
+                    } else {
+                        "Local / Nexus".to_string()
+                    },
+                    category,
+                    rating: if lm.enabled {
+                        "Active".to_string()
+                    } else {
+                        "Disabled".to_string()
+                    },
+                    summary,
+                    size_mb: lm.size_mb.max(1),
+                    subscribers: 0,
+                    favorited: 0,
+                    views: 0,
+                    updated_ts: lm.modified_ts,
+                    updated_label: if lm.modified_ts > 0 {
+                        crate::steam::format_relative_timestamp(lm.modified_ts)
+                    } else {
+                        "Local".to_string()
+                    },
+                    installed: true,
+                    enabled: lm.enabled,
+                    root_key: lm.root_key.clone(),
+                    location_tag: lm.rel_location.clone(),
+                    is_staged,
+                }
             })
             .collect();
     }
-    game.mods.clone()
+    game.mods
+        .iter()
+        .map(|m| DisplayMod {
+            id: m.id,
+            title: m.title.clone(),
+            author: m.author.clone(),
+            category: m.category.clone(),
+            rating: m.rating.clone(),
+            summary: m.summary.clone(),
+            size_mb: m.size_mb,
+            subscribers: m.subscribers,
+            favorited: m.favorited,
+            views: m.views,
+            updated_ts: m.updated_ts,
+            updated_label: m.updated_label.clone(),
+            installed: m.installed,
+            enabled: m.enabled,
+            root_key: String::new(),
+            location_tag: String::new(),
+            is_staged: false,
+        })
+        .collect()
 }
 
 /// Full In-App Mod Page Sheet (Screenshots banner, installation & load-order guide,
 /// plus direct button to open external Steam Workshop / Nexus guide in browser).
 fn mod_full_page_sheet(s: &AppState, gp: GamePalette) -> El {
     let game = s.selected_game();
-    let unified = collect_display_mods(game);
+    let show_local_pill =
+        game.workshop_supported && (!game.local_mods.is_empty() || game.mod_roots.len() >= 2);
+    let showing_local = !game.workshop_supported || (show_local_pill && s.workshop_filter == WorkshopFilter::Local);
+    let unified = collect_display_mods(game, showing_local);
     let Some(m) = s
         .selected_mod_id
         .and_then(|id| unified.iter().find(|m| m.id == id))
