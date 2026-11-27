@@ -643,6 +643,71 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "live Steam cgroup v2 memory.reclaim benchmark (starts & shuts down headless Steam)"]
+    fn live_steamwebhelper_cgroup_reclaim_benchmark() {
+        steam::shutdown_steam_reclaim_vram();
+        steam::spawn_headless_steam_in_cgroup(false);
+        // Wait for Steam + steamwebhelper to finish booting SharedJSContext while isolating
+        // steamwebhelper PIDs into `webhelper/` as they spawn
+        for _ in 0..45 {
+            let _ = steam::isolate_steamwebhelper_pids();
+            if let Some(j) = std::process::Command::new("curl")
+                .args(["-fsSL", "--max-time", "1", "http://127.0.0.1:8080/json"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            {
+                if j.contains("SharedJSContext") {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        // Give Steam + Chromium ~8s to settle steady-state allocations while isolating webhelper PIDs
+        for _ in 0..16 {
+            let _ = steam::isolate_steamwebhelper_pids();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let zram_mm = | | -> (f64, f64) {
+            let s = fs::read_to_string("/sys/block/zram0/mm_stat").unwrap_or_default();
+            let mut it = s.split_whitespace().filter_map(|x| x.parse::<f64>().ok());
+            let orig = it.next().unwrap_or(0.0) / (1024.0 * 1024.0);
+            let compr = it.next().unwrap_or(0.0) / (1024.0 * 1024.0);
+            (orig, compr)
+        };
+        let (z_orig_0, z_compr_0) = zram_mm();
+        let stats = steam::reclaim_steamwebhelper_cgroup(false)
+            .expect("expected delegated steamwebhelper cgroup reclaim stats");
+        let (z_orig_1, z_compr_1) = zram_mm();
+        let pss_drop_mb =
+            stats.webhelper_before_kb.saturating_sub(stats.webhelper_after_kb) as f64 / 1024.0;
+        let zram_phys_delta_mb = (z_compr_1 - z_compr_0).max(0.0);
+        let net_phys_saved_mb = (pss_drop_mb - zram_phys_delta_mb).max(0.0);
+        eprintln!(
+            "STEAMWEBHELPER RECLAIM BENCHMARK (webhelper-only): pids={} | steam_core={:.1} MB -> {:.1} MB (untouched) | webhelper_pss={:.1} MB -> {:.1} MB (-{:.1} MB) | zram_orig={:.1}->{:.1} MB, zram_compressed_phys={:.1}->{:.1} MB (+{:.1} MB) | NET_PHYSICAL_RAM_SAVED={:.1} MB",
+            stats.webhelper_pids,
+            stats.core_before_kb as f64 / 1024.0,
+            stats.core_after_kb as f64 / 1024.0,
+            stats.webhelper_before_kb as f64 / 1024.0,
+            stats.webhelper_after_kb as f64 / 1024.0,
+            pss_drop_mb,
+            z_orig_0,
+            z_orig_1,
+            z_compr_0,
+            z_compr_1,
+            zram_phys_delta_mb,
+            net_phys_saved_mb,
+        );
+        steam::shutdown_steam_reclaim_vram();
+        assert!(stats.webhelper_pids > 0);
+        assert!(
+            stats.webhelper_after_kb < stats.webhelper_before_kb,
+            "expected steamwebhelper PSS to drop after memory.reclaim"
+        );
+    }
+
+    #[test]
     fn packageinfo_and_appinfo_bvdf_parsers_extract_owned_dlcs() {
         // Synthetic packageinfo.vdf v28 containing Cyberpunk 2077 (1091500) + Phantom Liberty DLC (2138330)
         let mut pkg = Vec::new();

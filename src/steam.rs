@@ -1957,28 +1957,43 @@ fn save_owned_cache_json(items: &[OwnedGameStub]) {
 
 /// Gracefully shut down Valve's Steam client and reclaim all GPU VRAM / RAM.
 pub fn shutdown_steam_reclaim_vram() {
-    let _ = Command::new("/usr/bin/steam")
-        .arg("-shutdown")
-        .stdin(Stdio::null())
+    let steam_running = Command::new("pgrep")
+        .args(["-x", "steam"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if steam_running {
+        let _ = Command::new("/usr/bin/steam")
+            .arg("-shutdown")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let still_up = Command::new("pgrep")
+                .args(["-x", "steam"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !still_up {
+                break;
+            }
+        }
+    }
+    // Reap any lingering steamwebhelper processes (exact comm match `-x`, never `-f`)
+    let _ = Command::new("pkill")
+        .args(["-TERM", "-x", "steamwebhelper"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    for _ in 0..20 {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        let still_up = Command::new("pgrep")
-            .args(["-x", "steam"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !still_up {
-            break;
-        }
-    }
-    // Reap any lingering steamwebhelper processes holding VRAM
-    let _ = Command::new("pkill")
-        .args(["-TERM", "-f", "steamwebhelper"])
+    let _ = Command::new("systemctl")
+        .args(["--user", "stop", "steam-rust-backend.service"])
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -2136,32 +2151,12 @@ pub fn ensure_headless_steam_ready(offline: bool) {
     }
 
     if !already_up || !debug_ready {
-        let _ = fs::remove_file(home_dir().join(".steampid"));
-        let mut cmd = Command::new("/usr/bin/steam");
-        cmd.arg("-silent");
-        if offline {
-            cmd.arg("-offline");
-        }
-        cmd.args([
-            "-nofriendsui",
-            "-nochatui",
-            "-noverifyfiles",
-            "-cef-disable-gpu",
-            "-cef-disable-gpu-compositing",
-            "-cef-in-process-gpu",
-            "-cef-disable-hang-timeouts",
-            "-cef-enable-debugging",
-            "-js-flags=--max-old-space-size=64 --lite-mode --optimize-for-size",
-        ])
-        .env("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-        let _ = cmd.spawn();
+        spawn_headless_steam_in_cgroup(offline);
     }
 
     // Wait up to 30s for SharedJSContext + logged-in SteamClient.Downloads + appStore initialization
     for _ in 0..45 {
+        let _ = isolate_steamwebhelper_pids();
         if let Some(j) = curl_get("http://127.0.0.1:8080/json") {
             if j.contains("SharedJSContext") {
                 if let Some(res) = cdp_eval_shared(
@@ -2170,16 +2165,234 @@ pub fn ensure_headless_steam_ready(offline: bool) {
                     if res.contains("\"value\":true") {
                         // Brief settle for CM logon & download scheduler handshake
                         std::thread::sleep(std::time::Duration::from_millis(800));
+                        let _ = reclaim_steamwebhelper_cgroup(false);
                         return;
                     }
                 }
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(650));
+        std::thread::sleep(std::time::Duration::from_millis(400));
     }
 }
 
-/// Open official Steam Client login/main GUI so Valve handles credentials/2FA directly.
+/// Metrics returned by one-shot `cgroup v2` proactive memory reclaim of `steamwebhelper`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub struct SteamReclaimStats {
+    pub webhelper_pids: usize,
+    pub core_before_kb: u64,
+    pub core_after_kb: u64,
+    pub webhelper_before_kb: u64,
+    pub webhelper_after_kb: u64,
+}
+
+fn read_pid_pss_kb(pid: u32) -> u64 {
+    let raw = fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+        .or_else(|_| fs::read_to_string(format!("/proc/{pid}/status")))
+        .unwrap_or_default();
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("Pss:") {
+            if let Some(val) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                return val;
+            }
+        }
+    }
+    0
+}
+
+fn find_pids_by_comm(target: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return out;
+    };
+    for ent in entries.flatten() {
+        let Ok(pid) = ent.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if let Ok(comm) = fs::read_to_string(ent.path().join("comm")) {
+            if comm.trim() == target {
+                out.push(pid);
+            }
+        }
+    }
+    out
+}
+
+fn find_steam_delegated_cgroup_root(steam_pids: &[u32]) -> Option<PathBuf> {
+    for &pid in steam_pids {
+        let Ok(cg) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+            continue;
+        };
+        for line in cg.lines() {
+            if let Some(rel) = line.strip_prefix("0::") {
+                let rel_trimmed = rel.trim().trim_end_matches("/core");
+                let root = PathBuf::from(format!("/sys/fs/cgroup{rel_trimmed}"));
+                if root.join("webhelper/memory.reclaim").exists()
+                    && root.join("webhelper/cgroup.procs").exists()
+                {
+                    return Some(root);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Spawn Valve's untouched headless Steam inside a delegated `cgroup v2` user service
+/// (`steam-rust-backend.service`) with two leaf sub-cgroups:
+/// - `core/` (`cpu.weight = 100`, uncapped RAM): holds `steam` (`steamclient.so`) + launched games
+/// - `webhelper/` (`cpu.weight = 10`): target for one-shot proactive `memory.reclaim` into zram0.
+/// Falls back cleanly to direct `/usr/bin/steam` spawn on non-systemd hosts.
+pub fn spawn_headless_steam_in_cgroup(offline: bool) {
+    let _ = fs::remove_file(home_dir().join(".steampid"));
+    let mut steam_args = vec![
+        "-silent",
+        "-nofriendsui",
+        "-nochatui",
+        "-noverifyfiles",
+        "-cef-disable-gpu",
+        "-cef-disable-gpu-compositing",
+        "-cef-in-process-gpu",
+        "-cef-disable-hang-timeouts",
+        "-cef-enable-debugging",
+        "-js-flags=--max-old-space-size=64 --lite-mode --optimize-for-size",
+    ];
+    if offline {
+        steam_args.insert(1, "-offline");
+    }
+
+    let has_systemd_run = Command::new("which")
+        .arg("systemd-run")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if has_systemd_run {
+        let _ = Command::new("systemctl")
+            .args(["--user", "reset-failed", "steam-rust-backend.service"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        let quoted_args: String = steam_args
+            .iter()
+            .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let bootstrap = format!(
+            "CG=\"/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)\"; \
+             mkdir -p \"$CG/core\" \"$CG/webhelper\" 2>/dev/null || true; \
+             echo $BASHPID > \"$CG/core/cgroup.procs\" 2>/dev/null || true; \
+             (echo '+memory +cpu' > \"$CG/cgroup.subtree_control\" 2>/dev/null || echo '+memory' > \"$CG/cgroup.subtree_control\" 2>/dev/null || true); \
+             echo 10 > \"$CG/webhelper/cpu.weight\" 2>/dev/null || true; \
+             exec /usr/bin/steam {quoted_args}"
+        );
+
+        let mut cmd = Command::new("systemd-run");
+        cmd.args([
+            "--user",
+            "--unit=steam-rust-backend",
+            "--collect",
+            "-p",
+            "Delegate=yes",
+            "-p",
+            "MemoryAccounting=yes",
+            "-E",
+            "SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=0",
+        ]);
+        for var in [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "XAUTHORITY",
+            "XDG_CURRENT_DESKTOP",
+        ] {
+            if let Ok(val) = std::env::var(var) {
+                if !val.is_empty() {
+                    cmd.arg("-E").arg(format!("{var}={val}"));
+                }
+            }
+        }
+        cmd.args(["--", "/bin/bash", "-c", &bootstrap])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if cmd.status().map(|s| s.success()).unwrap_or(false) {
+            return;
+        }
+    }
+
+    // Fallback: direct spawn (non-systemd or missing delegation)
+    let mut cmd = Command::new("/usr/bin/steam");
+    cmd.args(&steam_args)
+        .env("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _ = cmd.spawn();
+}
+
+/// Move all `steamwebhelper` (Chromium/CEF) child processes into `webhelper/` as soon as they
+/// appear so their JS/renderer allocations charge directly to `webhelper/` instead of `core/`.
+pub fn isolate_steamwebhelper_pids() -> usize {
+    let steam_pids = find_pids_by_comm("steam");
+    let Some(cg_root) = find_steam_delegated_cgroup_root(&steam_pids) else {
+        return 0;
+    };
+    let wh_pids = find_pids_by_comm("steamwebhelper");
+    let procs_path = cg_root.join("webhelper/cgroup.procs");
+    let mut moved = 0usize;
+    for &pid in &wh_pids {
+        if fs::write(&procs_path, format!("{pid}\n")).is_ok() {
+            moved += 1;
+        }
+    }
+    moved
+}
+
+/// Trigger a one-shot Linux `cgroup v2` proactive `memory.reclaim` into `zram0`.
+/// - `include_core_prelaunch`: set `true` when NO game has launched yet (reclaims cold Chromium
+///   pages allocated before `steamwebhelper` was moved out of `core/`, plus cold Steam init pages).
+/// - Set `false` once a game is running so ONLY `webhelper/` is ever reclaimed (never the game).
+pub fn reclaim_steamwebhelper_cgroup(include_core_prelaunch: bool) -> Option<SteamReclaimStats> {
+    let steam_pids = find_pids_by_comm("steam");
+    let cg_root = find_steam_delegated_cgroup_root(&steam_pids)?;
+    let wh_pids = find_pids_by_comm("steamwebhelper");
+    if wh_pids.is_empty() {
+        return None;
+    }
+
+    let core_before_kb: u64 = steam_pids.iter().map(|&p| read_pid_pss_kb(p)).sum();
+    let webhelper_before_kb: u64 = wh_pids.iter().map(|&p| read_pid_pss_kb(p)).sum();
+
+    let procs_path = cg_root.join("webhelper/cgroup.procs");
+    for &pid in &wh_pids {
+        let _ = fs::write(&procs_path, format!("{pid}\n"));
+    }
+
+    // One-shot proactive reclaim: kernel drops clean CEF file pages & compresses cold heap into zram0
+    // and returns EAGAIN once everything reclaimable has been pushed out (no permanent throttle!).
+    let _ = fs::write(cg_root.join("webhelper/memory.reclaim"), "1073741824\n");
+    if include_core_prelaunch {
+        let _ = fs::write(cg_root.join("core/memory.reclaim"), "1073741824\n");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(250));
+
+    let core_after_kb: u64 = steam_pids.iter().map(|&p| read_pid_pss_kb(p)).sum();
+    let webhelper_after_kb: u64 = wh_pids.iter().map(|&p| read_pid_pss_kb(p)).sum();
+
+    Some(SteamReclaimStats {
+        webhelper_pids: wh_pids.len(),
+        core_before_kb,
+        core_after_kb,
+        webhelper_before_kb,
+        webhelper_after_kb,
+    })
+}
 /// 100% standalone: shuts down headless Steam if running, opens full GUI, monitors ALL Steam
 /// windows (`"Sign in to Steam"` + `"Steam"`), and automatically shuts down Steam & frees VRAM when closed.
 pub fn launch_official_steam_login(on_finished: impl FnOnce() + Send + 'static) {
@@ -2265,19 +2478,26 @@ pub fn dispatch_real_game_launch(ctx: &LaunchContext) -> Result<(u32, bool), Str
         restore_shim_prefix_dlls(&ctx.compat_data_path);
     }
 
-    // Native Headless Steam fallback / official launch
+    // Native Headless Steam fallback / official launch (in delegated cgroup v2 scope so
+    // `steamwebhelper` gets one-shot proactive memory.reclaim into zram0 after game boot)
     let appid = ctx.appid;
     let offline = ctx.offline;
+    let already_up = Command::new("pgrep")
+        .args(["-x", "steam"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !already_up {
+        spawn_headless_steam_in_cgroup(offline);
+    }
+
     let child = Command::new("/bin/sh")
         .arg("-c")
         .arg(format!(
-            "steam_flags='-silent -nofriendsui -nochatui -noverifyfiles -cef-disable-gpu -cef-disable-gpu-compositing -cef-in-process-gpu -cef-disable-hang-timeouts -cef-enable-debugging'; \
-             if ! pgrep -x steam >/dev/null 2>&1; then \
-               /usr/bin/steam $steam_flags {} >/dev/null 2>&1 & \
-               for i in $(seq 1 30); do curl -fsL http://127.0.0.1:8080/json >/dev/null 2>&1 && break; sleep 0.5; done; \
-             fi; \
+            "for i in $(seq 1 30); do curl -fsL http://127.0.0.1:8080/json >/dev/null 2>&1 && break; sleep 0.5; done; \
              exec /usr/bin/steam -silent {} -applaunch {appid}",
-            if offline { "-offline" } else { "" },
             if offline { "-offline" } else { "" },
         ))
         .stdin(Stdio::null())
@@ -2285,6 +2505,16 @@ pub fn dispatch_real_game_launch(ctx: &LaunchContext) -> Result<(u32, bool), Str
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
+
+    // Early isolation while Steam boots + one-shot proactive reclaim of `webhelper/` after launch
+    std::thread::spawn(|| {
+        for _ in 0..16 {
+            let _ = isolate_steamwebhelper_pids();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let _ = reclaim_steamwebhelper_cgroup(false);
+    });
     Ok((child.id(), false))
 }
 
