@@ -1339,9 +1339,47 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                 )
         } else {
             let mf_open = mods_folder.clone();
+            let syncing_this = s.workshop_sync_appid == Some(game.appid);
+            let sync_text = if syncing_this && !s.workshop_sync_label.is_empty() {
+                s.workshop_sync_label.clone()
+            } else if s.workshop_sync_appid.is_some() {
+                "Syncing…".into()
+            } else {
+                "Sync Workshop".into()
+            };
             row()
                 .gap(8.0)
                 .center_y()
+                .child(
+                    row()
+                        .key("btn-sync-workshop")
+                        .px(11.0)
+                        .py(6.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(if syncing_this { gp.accent_soft } else { gp.glass })
+                        .border(
+                            1.0,
+                            if syncing_this {
+                                gp.accent_border
+                            } else {
+                                palette::HAIRLINE
+                            },
+                        )
+                        .hover(gp.accent_soft)
+                        .on_press(|s: &mut AppState| s.sync_selected_workshop())
+                        .child(svg(&icons::REFRESH, 12.0, gp.primary))
+                        .child(
+                            text(sync_text)
+                                .font(typo::BADGE)
+                                .color(if syncing_this {
+                                    gp.primary
+                                } else {
+                                    palette::TEXT
+                                }),
+                        ),
+                )
                 .child(
                     row()
                         .key("btn-browse-workshop-hub")

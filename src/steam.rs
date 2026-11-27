@@ -4080,6 +4080,158 @@ pub fn uninstall_workshop_mod_on_disk(appid: u32, mod_id: u64) -> Result<(), Str
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+pub enum WorkshopSyncEvent {
+    Progress {
+        appid: u32,
+        label: String,
+        disk_changed: bool,
+    },
+    Done {
+        appid: u32,
+        meta_items: Vec<WorkshopItemMeta>,
+        steam_reclaimed: bool,
+    },
+}
+
+/// Wake headless cgroup-reclaimed Steam (0 visible windows), trigger any pending web Workshop
+/// subscriptions / collection overwrites for `appid`, stream live progress + disk updates,
+/// hydrate metadata, and shut Steam back down to 0 MB when finished.
+pub fn sync_workshop_subscriptions_headless(
+    appid: u32,
+    workshop_content_dir: PathBuf,
+    keep_steam_open: bool,
+    on_event: impl Fn(WorkshopSyncEvent) + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        on_event(WorkshopSyncEvent::Progress {
+            appid,
+            label: "Waking Steam…".into(),
+            disk_changed: false,
+        });
+        ensure_headless_steam_ready(false);
+
+        let kick_js = format!(
+            "(async () => {{ try {{ SteamClient.Downloads.EnableAllDownloads(true); SteamClient.Downloads.QueueAppUpdate({appid}, '0'); SteamClient.Downloads.ResumeAppUpdate({appid}, '0'); return 'ok'; }} catch(e) {{ return 'err:' + e; }} }})()"
+        );
+        let _ = cdp_eval_shared(&kick_js);
+
+        // `<library>/steamapps/workshop/downloads/<appid>`
+        let downloads_dir = workshop_content_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|w| w.join("downloads").join(appid.to_string()));
+
+        let count_entries = |dir: &Path| -> usize {
+            fs::read_dir(dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .is_some()
+                })
+                .count()
+        };
+
+        let mut prev_count = count_entries(&workshop_content_dir);
+        let mut idle_ticks = 0u32;
+        let started = std::time::Instant::now();
+        let max_wait = std::time::Duration::from_secs(20 * 60);
+
+        loop {
+            let dl = poll_live_download_telemetry(appid);
+            let dl_dir_busy = downloads_dir
+                .as_ref()
+                .and_then(|d| fs::read_dir(d).ok())
+                .and_then(|mut rd| rd.next())
+                .is_some();
+            let cur_count = count_entries(&workshop_content_dir);
+            let disk_changed = cur_count != prev_count;
+            prev_count = cur_count;
+
+            let active = dl.cdp_active_for_app
+                || dl.net_bytes_per_sec > 0
+                || dl.disc_bytes_per_sec > 0
+                || dl_dir_busy;
+
+            let label = if let Some(pct) = dl.percent_complete {
+                if dl.net_bytes_per_sec > 0 {
+                    format!(
+                        "Syncing {:.0}% · {:.1} MB/s",
+                        pct.clamp(0.0, 100.0),
+                        dl.net_bytes_per_sec as f64 / 1_048_576.0
+                    )
+                } else {
+                    format!("Syncing {:.0}%…", pct.clamp(0.0, 100.0))
+                }
+            } else if dl.net_bytes_per_sec > 0 {
+                format!(
+                    "Syncing · {:.1} MB/s",
+                    dl.net_bytes_per_sec as f64 / 1_048_576.0
+                )
+            } else if dl_dir_busy || dl.disc_bytes_per_sec > 0 {
+                "Applying Workshop…".into()
+            } else {
+                "Checking Workshop…".into()
+            };
+
+            on_event(WorkshopSyncEvent::Progress {
+                appid,
+                label,
+                disk_changed,
+            });
+
+            if active || disk_changed {
+                idle_ticks = 0;
+            } else if started.elapsed() >= std::time::Duration::from_secs(7) {
+                idle_ticks += 1;
+                if idle_ticks >= 4 {
+                    break;
+                }
+            }
+            if started.elapsed() >= max_wait {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+        }
+
+        let mut reclaimed = false;
+        if !keep_steam_open {
+            shutdown_steam_reclaim_vram();
+            reclaimed = true;
+        }
+
+        // Collect all installed Workshop IDs (active + .disabled) and hydrate metadata
+        let mut ids = Vec::new();
+        for dir in [&workshop_content_dir, &workshop_content_dir.join(".disabled")] {
+            if let Ok(rd) = fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    if let Some(id) = e.file_name().to_str().and_then(|s| s.parse::<u64>().ok()) {
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        let meta_items = if ids.is_empty() {
+            Vec::new()
+        } else {
+            fetch_workshop_item_details(appid, &ids)
+        };
+
+        on_event(WorkshopSyncEvent::Done {
+            appid,
+            meta_items,
+            steam_reclaimed: reclaimed,
+        });
+    });
+}
+
 /// Install a Steam Workshop mod using `steamcmd` (if installed on PATH) or open its Steam
 /// Workshop page (`https://steamcommunity.com/sharedfiles/filedetails/?id=<mod_id>`).
 pub fn install_workshop_mod_real(appid: u32, mod_id: u64) -> &'static str {

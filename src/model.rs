@@ -31,7 +31,7 @@ use crate::mod_manager::{
 use crate::steam::{
     CachedStoreMeta, CloudStateRaw, CloudSyncReport, GameDlcEntry, InstallDriveOption,
     LaunchContext, LiveDownloadTelemetry, LocalModEntry, OrphanBloatEntry, OwnedGameStub,
-    SteamAccount, UserGameOverride,
+    SteamAccount, UserGameOverride, WorkshopSyncEvent,
     delete_orphan_dir, discover_install_drives, discover_proton_runtimes,
     dispatch_real_download, dispatch_real_game_launch, dispatch_real_uninstall,
     dispatch_toggle_dlc, ensure_steam_library_skeleton, fetch_live_steam_telemetry,
@@ -48,7 +48,7 @@ use crate::steam::{
     scan_installed_manifests, scan_orphaned_linux_bloat, shutdown_steam_reclaim_vram,
     snapshot_active_steam_account_catalog, snapshot_save_directory,
     stop_active_session_and_reclaim, switch_steam_autologin_on_disk, sync_awacy_if_stale,
-    toggle_workshop_mod_on_disk, trigger_steam_cloud_push,
+    sync_workshop_subscriptions_headless, toggle_workshop_mod_on_disk, trigger_steam_cloud_push,
     uninstall_workshop_mod_on_disk, write_steam_compat_tool, write_steam_launch_options,
 };
 use crate::theme::GamePalette;
@@ -863,6 +863,8 @@ pub struct AppState {
     pub mod_search: TextEdit,
     pub mod_root_filter: Option<String>,
     pub mod_install_busy: bool,
+    pub workshop_sync_appid: Option<u32>,
+    pub workshop_sync_label: String,
     pub selected_mod_id: Option<u64>,
     pub mod_page_open: bool,
     pub editing_mods_dir: bool,
@@ -906,6 +908,8 @@ pub struct AppState {
     pub quirks_rx: Receiver<(u32, GameLaunchIntel)>,
     mod_install_tx: Sender<(u32, Result<ArchiveInstallOutcome, String>)>,
     mod_install_rx: Receiver<(u32, Result<ArchiveInstallOutcome, String>)>,
+    workshop_sync_tx: Sender<WorkshopSyncEvent>,
+    workshop_sync_rx: Receiver<WorkshopSyncEvent>,
     net_io_tx: Sender<NetIoJob>,
     probe_io_tx: Sender<ProbeIoJob>,
     driver_pages_trimmed: bool,
@@ -1008,6 +1012,7 @@ impl AppState {
         let (login_done_tx, login_done_rx) = channel();
         let (quirks_tx, quirks_rx) = channel();
         let (mod_install_tx, mod_install_rx) = channel();
+        let (workshop_sync_tx, workshop_sync_rx) = channel();
         let sys_launch_profile = SystemLaunchProfile::detect();
 
         // Single persistent background worker for hero art, neighbor prefetch, fast JPEG warming,
@@ -1111,6 +1116,8 @@ impl AppState {
             mod_search: TextEdit::new(""),
             mod_root_filter: None,
             mod_install_busy: false,
+            workshop_sync_appid: None,
+            workshop_sync_label: String::new(),
             selected_mod_id: first_mod,
             mod_page_open: false,
             editing_mods_dir: false,
@@ -1152,6 +1159,8 @@ impl AppState {
             quirks_rx,
             mod_install_tx,
             mod_install_rx,
+            workshop_sync_tx,
+            workshop_sync_rx,
             net_io_tx,
             probe_io_tx,
             driver_pages_trimmed: false,
@@ -3423,6 +3432,41 @@ impl AppState {
         self.open_target(&url, "Steam Workshop hub in browser");
     }
 
+    /// Wake headless Steam in the background to pull pending web Workshop subscriptions/overwrites
+    /// for the selected game, update the mod list live, and shut Steam right back down to 0 MB.
+    pub fn sync_selected_workshop(&mut self) {
+        if self.workshop_sync_appid.is_some() {
+            return;
+        }
+        let game = self.selected_game();
+        let appid = game.appid;
+        let game_path = expand_tilde(&game.game_path);
+        // Derive `<library_root>/steamapps/workshop/content/<appid>` from `<library_root>/steamapps/common/<dir>`
+        let ws_dir = game_path
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|steamapps| steamapps.join("workshop/content").join(appid.to_string()))
+            .unwrap_or_else(|| {
+                home_dir()
+                    .join(".local/share/Steam/steamapps/workshop/content")
+                    .join(appid.to_string())
+            });
+        let keep_steam_open = self.active_session.is_some() || !self.download_queue.is_empty();
+        self.workshop_sync_appid = Some(appid);
+        self.workshop_sync_label = "Waking Steam…".into();
+        let tx = self.workshop_sync_tx.clone();
+        let waker = Arc::clone(&self.worker_waker);
+        sync_workshop_subscriptions_headless(appid, ws_dir, keep_steam_open, move |ev| {
+            let _ = tx.send(ev);
+            if let Ok(guard) = waker.lock() {
+                if let Some(w) = guard.as_ref() {
+                    w();
+                }
+            }
+        });
+        self.toast("Syncing Workshop via headless Steam — will reclaim to 0 MB when done".into());
+    }
+
     pub fn sign_in_via_official_steam(&mut self) {
         self.trigger_steam_sign_in();
     }
@@ -5000,6 +5044,91 @@ impl AppState {
                 Err(_) => {}
             }
             changed = true;
+        }
+
+        // 1g. Drain live headless Steam Workshop subscription sync events
+        while let Ok(ev) = self.workshop_sync_rx.try_recv() {
+            match ev {
+                WorkshopSyncEvent::Progress {
+                    appid,
+                    label,
+                    disk_changed,
+                } => {
+                    if self.workshop_sync_appid == Some(appid) {
+                        self.workshop_sync_label = label;
+                    }
+                    if disk_changed {
+                        if let Some(g) = self.games.iter_mut().find(|g| g.appid == appid) {
+                            let ws_dir = expand_tilde(&g.game_path)
+                                .parent()
+                                .and_then(|p| p.parent())
+                                .map(|sa| sa.join("workshop/content").join(appid.to_string()));
+                            if let Some(dir) = ws_dir {
+                                let discover: Vec<WorkshopMod> =
+                                    g.mods.iter().filter(|m| !m.installed).cloned().collect();
+                                let mut scanned = scan_subscribed_workshop_items(appid, &dir);
+                                let installed_ids: HashSet<u64> =
+                                    scanned.iter().map(|m| m.id).collect();
+                                for d in discover {
+                                    if !installed_ids.contains(&d.id) {
+                                        scanned.push(d);
+                                    }
+                                }
+                                g.mods = scanned;
+                            }
+                        }
+                    }
+                    changed = true;
+                }
+                WorkshopSyncEvent::Done {
+                    appid,
+                    meta_items,
+                    steam_reclaimed,
+                } => {
+                    if self.workshop_sync_appid == Some(appid) {
+                        self.workshop_sync_appid = None;
+                        self.workshop_sync_label.clear();
+                    }
+                    let mut installed_count = 0usize;
+                    if let Some(g) = self.games.iter_mut().find(|g| g.appid == appid) {
+                        let ws_dir = expand_tilde(&g.game_path)
+                            .parent()
+                            .and_then(|p| p.parent())
+                            .map(|sa| sa.join("workshop/content").join(appid.to_string()));
+                        if let Some(dir) = ws_dir {
+                            let discover: Vec<WorkshopMod> =
+                                g.mods.iter().filter(|m| !m.installed).cloned().collect();
+                            let mut scanned = scan_subscribed_workshop_items(appid, &dir);
+                            for wm in &meta_items {
+                                if let Some(m) = scanned.iter_mut().find(|m| m.id == wm.id) {
+                                    apply_workshop_meta(m, wm);
+                                }
+                            }
+                            installed_count = scanned.len();
+                            let installed_ids: HashSet<u64> =
+                                scanned.iter().map(|m| m.id).collect();
+                            for d in discover {
+                                if !installed_ids.contains(&d.id) {
+                                    scanned.push(d);
+                                }
+                            }
+                            g.mods = scanned;
+                        }
+                    }
+                    self.status_toast = Some((
+                        format!(
+                            "Workshop synced — {installed_count} mod(s){}",
+                            if steam_reclaimed {
+                                " · Steam closed (0 MB)"
+                            } else {
+                                ""
+                            }
+                        ),
+                        t + 4.5,
+                    ));
+                    changed = true;
+                }
+            }
         }
 
         // 2. Smooth 3-color Matugen Aurora interpolation (dt-independent) + steady 60 FPS wave drift
