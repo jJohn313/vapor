@@ -4101,14 +4101,26 @@ pub fn sync_workshop_subscriptions_headless(
     appid: u32,
     workshop_content_dir: PathBuf,
     keep_steam_open: bool,
+    switch_to_alt: Option<(String, u64)>,
+    restore_primary: Option<(String, u64)>,
     on_event: impl Fn(WorkshopSyncEvent) + Send + 'static,
 ) {
     std::thread::spawn(move || {
-        on_event(WorkshopSyncEvent::Progress {
-            appid,
-            label: "Waking Steam…".into(),
-            disk_changed: false,
-        });
+        if let Some((ref alt_acc, alt_sid)) = switch_to_alt {
+            on_event(WorkshopSyncEvent::Progress {
+                appid,
+                label: format!("Switching to @{alt_acc}…"),
+                disk_changed: false,
+            });
+            shutdown_steam_reclaim_vram();
+            let _ = switch_steam_autologin_on_disk(alt_acc, alt_sid);
+        } else {
+            on_event(WorkshopSyncEvent::Progress {
+                appid,
+                label: "Waking Steam…".into(),
+                disk_changed: false,
+            });
+        }
         ensure_headless_steam_ready(false);
 
         let kick_js = format!(
@@ -4200,9 +4212,12 @@ pub fn sync_workshop_subscriptions_headless(
         }
 
         let mut reclaimed = false;
-        if !keep_steam_open {
+        if !keep_steam_open || switch_to_alt.is_some() {
             shutdown_steam_reclaim_vram();
             reclaimed = true;
+            if let Some((pri_acc, pri_sid)) = restore_primary {
+                let _ = switch_steam_autologin_on_disk(&pri_acc, pri_sid);
+            }
         }
 
         // Collect all installed Workshop IDs (active + .disabled) and hydrate metadata

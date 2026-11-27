@@ -3427,20 +3427,58 @@ impl AppState {
     }
 
     pub fn open_steam_workshop_hub(&mut self) {
-        let appid = self.selected_game().appid;
+        let game = self.selected_game();
+        let appid = game.appid;
+        let alt_acc = if game.is_alt_owned {
+            game.owner_steamid64
+                .and_then(|sid| self.accounts.iter().find(|a| a.steamid64 == sid))
+                .map(|a| a.account_name.clone())
+        } else {
+            None
+        };
         let url = format!("https://steamcommunity.com/app/{appid}/workshop/");
-        self.open_target(&url, "Steam Workshop hub in browser");
+        open_path_or_url(&url);
+        if let Some(acc) = alt_acc {
+            self.toast(format!(
+                "Opened Workshop — sign in as @{acc} on steamcommunity.com to subscribe"
+            ));
+        } else {
+            self.toast("Opened Steam Workshop hub in browser".into());
+        }
     }
 
-    /// Wake headless Steam in the background to pull pending web Workshop subscriptions/overwrites
-    /// for the selected game, update the mod list live, and shut Steam right back down to 0 MB.
+    /// Wake headless Steam in the background (auto-switching to the owning alt if needed) to pull
+    /// pending web Workshop subscriptions/overwrites, update live, restore Primary, and reclaim to 0 MB.
     pub fn sync_selected_workshop(&mut self) {
         if self.workshop_sync_appid.is_some() {
             return;
         }
         let game = self.selected_game();
         let appid = game.appid;
+        let is_alt_owned = game.is_alt_owned;
+        let owner_sid = game.owner_steamid64;
         let game_path = expand_tilde(&game.game_path);
+
+        let primary_info = self
+            .active_account()
+            .map(|a| (a.account_name.clone(), a.steamid64));
+        let alt_info = if is_alt_owned {
+            owner_sid
+                .and_then(|sid| self.accounts.iter().find(|a| a.steamid64 == sid))
+                .filter(|a| primary_info.as_ref().is_none_or(|(_, psid)| *psid != a.steamid64))
+                .map(|a| (a.account_name.clone(), a.steamid64, a.persona_name.clone()))
+        } else {
+            None
+        };
+
+        let keep_steam_open = self.active_session.is_some() || !self.download_queue.is_empty();
+        if alt_info.is_some() && keep_steam_open {
+            self.toast(
+                "Stop active game/download before switching accounts to sync alt Workshop".into(),
+            );
+            return;
+        }
+
         // Derive `<library_root>/steamapps/workshop/content/<appid>` from `<library_root>/steamapps/common/<dir>`
         let ws_dir = game_path
             .parent()
@@ -3451,20 +3489,43 @@ impl AppState {
                     .join(".local/share/Steam/steamapps/workshop/content")
                     .join(appid.to_string())
             });
-        let keep_steam_open = self.active_session.is_some() || !self.download_queue.is_empty();
+
+        let switch_to_alt = alt_info.as_ref().map(|(acc, sid, _)| (acc.clone(), *sid));
+        let restore_primary = if switch_to_alt.is_some() {
+            primary_info
+        } else {
+            None
+        };
+
         self.workshop_sync_appid = Some(appid);
-        self.workshop_sync_label = "Waking Steam…".into();
+        self.workshop_sync_label = match &alt_info {
+            Some((acc, _, _)) => format!("Switching to @{acc}…"),
+            None => "Waking Steam…".into(),
+        };
         let tx = self.workshop_sync_tx.clone();
         let waker = Arc::clone(&self.worker_waker);
-        sync_workshop_subscriptions_headless(appid, ws_dir, keep_steam_open, move |ev| {
-            let _ = tx.send(ev);
-            if let Ok(guard) = waker.lock() {
-                if let Some(w) = guard.as_ref() {
-                    w();
+        sync_workshop_subscriptions_headless(
+            appid,
+            ws_dir,
+            keep_steam_open,
+            switch_to_alt,
+            restore_primary,
+            move |ev| {
+                let _ = tx.send(ev);
+                if let Ok(guard) = waker.lock() {
+                    if let Some(w) = guard.as_ref() {
+                        w();
+                    }
                 }
-            }
-        });
-        self.toast("Syncing Workshop via headless Steam — will reclaim to 0 MB when done".into());
+            },
+        );
+        if let Some((_, _, persona)) = alt_info {
+            self.toast(format!(
+                "Auto-switching headless Steam to {persona} to sync Workshop (will restore Primary & 0 MB)"
+            ));
+        } else {
+            self.toast("Syncing Workshop via headless Steam — will reclaim to 0 MB when done".into());
+        }
     }
 
     pub fn sign_in_via_official_steam(&mut self) {
