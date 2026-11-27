@@ -79,10 +79,33 @@ pub fn view(s: &AppState) -> El {
                 .child(text("Library").font(typo::BUTTON).color(palette::TEXT))
                 .child(text("Esc").font(typo::MONO_SM).color(palette::TEXT_MUTED)),
         )
-        .child(
-            row()
-                .gap(10.0)
-                .center_y()
+        .child({
+            let mut right_pills = row().gap(10.0).center_y();
+            if game.is_alt_owned {
+                if let Some(owner) = &game.owner_persona {
+                    right_pills = right_pills.child(
+                        row()
+                            .key("tier2-owner-pill")
+                            .px(12.0)
+                            .py(6.0)
+                            .radius(999.0)
+                            .fill(gp.accent_soft)
+                            .border(1.0, gp.accent_border)
+                            .backdrop_blur(14.0)
+                            .gap(6.0)
+                            .center_y()
+                            .hover(gp.primary.alpha(0.3))
+                            .on_press(|s: &mut AppState| s.account_modal_open = true)
+                            .child(svg(&icons::USER, 11.0, gp.primary))
+                            .child(
+                                text(format!("Account: {owner}"))
+                                    .font(typo::MONO_SM)
+                                    .color(gp.primary),
+                            ),
+                    );
+                }
+            }
+            right_pills
                 .child(
                     row()
                         .px(12.0)
@@ -111,8 +134,8 @@ pub fn view(s: &AppState) -> El {
                                 .font(typo::MONO_SM)
                                 .color(palette::TEXT_SECONDARY),
                         ),
-                ),
-        );
+                )
+        });
 
     let hero_header = hero_action_stage(s, idx, gp);
     let tabs_bar = detail_tabs_strip(s, gp);

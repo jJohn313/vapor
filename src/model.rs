@@ -37,15 +37,17 @@ use crate::steam::{
     dispatch_toggle_dlc, ensure_steam_library_skeleton, fetch_live_steam_telemetry,
     format_relative_timestamp, home_dir, inspect_install_binary_and_ac,
     inspect_steam_cloud_and_saves, install_workshop_mod_real, is_game_or_launcher_alive,
-    launch_official_steam_login, list_game_executables, load_appinfo_dlc_catalog,
-    load_awacy_anticheat_map, load_cached_workshop_details, load_goldberg_unlocked_achievements,
-    load_local_achievements, load_local_app_configs, load_owned_games_catalog_ext,
-    load_owned_package_appids, load_steam_accounts, load_user_overrides,
+    launch_official_steam_add_account, launch_official_steam_login, list_game_executables,
+    load_appinfo_dlc_catalog, load_awacy_anticheat_map, load_cached_workshop_details,
+    load_goldberg_unlocked_achievements, load_local_achievements, load_local_app_configs,
+    load_owned_games_catalog_ext, load_owned_games_for_account, load_owned_package_appids,
+    load_primary_steamid64, load_steam_accounts, load_user_overrides,
     measure_game_linux_disk_bloat, open_path_or_url, pause_or_stop_download_on_steam,
     poll_live_download_telemetry, query_gpu_vram_mb, read_config_key, read_disabled_dlcs_for_app,
-    read_game_crash_log_tail, save_config_keys, save_user_overrides, scan_installed_manifests,
-    scan_orphaned_linux_bloat, shutdown_steam_reclaim_vram,
-    snapshot_save_directory, stop_active_session_and_reclaim, sync_awacy_if_stale,
+    read_game_crash_log_tail, save_config_keys, save_primary_steamid64, save_user_overrides,
+    scan_installed_manifests, scan_orphaned_linux_bloat, shutdown_steam_reclaim_vram,
+    snapshot_active_steam_account_catalog, snapshot_save_directory,
+    stop_active_session_and_reclaim, switch_steam_autologin_on_disk, sync_awacy_if_stale,
     toggle_workshop_mod_on_disk, trigger_steam_cloud_push,
     uninstall_workshop_mod_on_disk, write_steam_compat_tool, write_steam_launch_options,
 };
@@ -242,6 +244,9 @@ pub struct GameEntry {
     pub mods: Vec<WorkshopMod>,
     pub local_mods: Vec<LocalModEntry>,
     pub dlcs: Vec<GameDlcEntry>,
+    pub owner_steamid64: Option<u64>,
+    pub owner_persona: Option<String>,
+    pub is_alt_owned: bool,
     pub palette: GamePalette,
 }
 
@@ -331,6 +336,7 @@ pub struct ActiveSession {
     pub grace_until_t: f64,
     pub last_probe_t: f64,
     pub probe_in_flight: bool,
+    pub switched_from_primary: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -914,9 +920,19 @@ impl AppState {
         sync_awacy_if_stale();
         ensure_thunderstore_cache_async();
         let accounts = load_steam_accounts();
-        let active_uid = accounts.first().map(|a| a.account_id32);
-        let active_sid64 = accounts.first().map(|a| a.steamid64);
-        let offline_default = accounts.first().map(|a| a.wants_offline).unwrap_or(false);
+        let saved_primary = load_primary_steamid64();
+        let primary_idx = saved_primary
+            .and_then(|sid| accounts.iter().position(|a| a.steamid64 == sid))
+            .unwrap_or(0);
+        if saved_primary.is_none() {
+            if let Some(first) = accounts.get(primary_idx) {
+                save_primary_steamid64(first.steamid64);
+            }
+        }
+        let offline_default = accounts
+            .get(primary_idx)
+            .map(|a| a.wants_offline)
+            .unwrap_or(false);
         let overrides = load_user_overrides();
         let custom_mod_roots = load_custom_mod_roots();
         let available_runtimes = discover_proton_runtimes();
@@ -925,8 +941,8 @@ impl AppState {
         let owned_package_appids = load_owned_package_appids();
 
         let real_games = build_real_library(
-            active_uid,
-            active_sid64,
+            &accounts,
+            primary_idx,
             &overrides,
             &custom_mod_roots,
             &available_runtimes,
@@ -1058,7 +1074,7 @@ impl AppState {
             store_art_rx,
             store_net_rx,
             accounts,
-            active_account_idx: 0,
+            active_account_idx: primary_idx,
             account_modal_open: false,
             has_steam_api_key,
             has_sgdb_api_key,
@@ -1151,6 +1167,13 @@ impl AppState {
 
     pub fn active_account(&self) -> Option<&SteamAccount> {
         self.accounts.get(self.active_account_idx)
+    }
+
+    pub fn account_game_count(&self, sid64: u64) -> usize {
+        self.games
+            .iter()
+            .filter(|g| g.owner_steamid64 == Some(sid64))
+            .count()
     }
 
     pub fn selected_game(&self) -> &GameEntry {
@@ -2992,10 +3015,27 @@ impl AppState {
         let launch_offline = self.offline_mode
             || (matches!(game.engine_mode, EngineMode::AntiCheatOptionalOffline { .. }) && use_shim);
 
-        let (persona_name, account_id32, steamid64) = self
-            .active_account()
-            .map(|a| (a.persona_name.clone(), a.account_id32, a.steamid64))
-            .unwrap_or_else(|| ("Player".into(), 0, 0));
+        // Resolve owning account (Option A: 0 MB Shim uses the owning alt's SteamID64 so saves match Cloud;
+        // Play (Steam) seamlessly auto-switches to the owning alt and restores Primary on game exit!)
+        let owner_acc = game
+            .owner_steamid64
+            .and_then(|sid| self.accounts.iter().find(|a| a.steamid64 == sid))
+            .or_else(|| self.active_account());
+        let primary_sid64 = self.active_account().map(|a| a.steamid64);
+        let (persona_name, account_id32, steamid64, steam_account_name, auto_ready) = owner_acc
+            .map(|a| {
+                (
+                    a.persona_name.clone(),
+                    a.account_id32,
+                    a.steamid64,
+                    a.account_name.clone(),
+                    a.auto_switch_ready(),
+                )
+            })
+            .unwrap_or_else(|| ("Player".into(), 0, 0, String::new(), false));
+        let is_alt_launch =
+            game.is_alt_owned && primary_sid64.is_some_and(|psid| psid != steamid64 && steamid64 != 0);
+        let needs_account_switch = !use_shim && is_alt_launch;
 
         let ctx = LaunchContext {
             appid,
@@ -3009,9 +3049,11 @@ impl AppState {
             is_native_linux: game.is_native_linux,
             use_shim,
             offline: launch_offline,
-            persona_name,
+            persona_name: persona_name.clone(),
             account_id32,
             steamid64,
+            steam_account_name: steam_account_name.clone(),
+            needs_account_switch,
             custom_exe: self
                 .overrides
                 .get(&appid)
@@ -3051,24 +3093,49 @@ impl AppState {
             grace_until_t: now + 14.0,
             last_probe_t: now,
             probe_in_flight: false,
+            switched_from_primary: !ran_with_shim && is_alt_launch,
         });
-        self.toast(format!("Launched {title} via {engine_label}"));
+        if !ran_with_shim && is_alt_launch {
+            if auto_ready {
+                self.toast(format!(
+                    "Auto-switched Steam to {persona_name} · launching {title}"
+                ));
+            } else {
+                self.toast(format!(
+                    "Switching Steam to @{steam_account_name} (check 'Remember me' if prompted)"
+                ));
+            }
+        } else if ran_with_shim && is_alt_launch {
+            self.toast(format!(
+                "Launched {title} via {engine_label} (Account: {persona_name})"
+            ));
+        } else {
+            self.toast(format!("Launched {title} via {engine_label}"));
+        }
     }
 
     pub fn terminate_session(&mut self) {
         if let Some(sess) = self.active_session.take() {
+            let restore_primary = if sess.switched_from_primary {
+                self.active_account()
+                    .map(|a| (a.account_name.clone(), a.steamid64))
+            } else {
+                None
+            };
             if !cfg!(test) {
                 stop_active_session_and_reclaim(
                     sess.pid,
                     sess.appid,
                     sess.install_dir_name,
                     !self.download_queue.is_empty(),
+                    restore_primary,
                 );
             }
-            self.toast(format!(
-                "Stopped {} — closing Steam & reclaiming VRAM",
-                sess.title
-            ));
+            self.toast(if sess.switched_from_primary {
+                format!("Stopped {} — restoring Primary Steam account & freeing VRAM", sess.title)
+            } else {
+                format!("Stopped {} — closing Steam & reclaiming VRAM", sess.title)
+            });
         }
     }
 
@@ -3337,24 +3404,65 @@ impl AppState {
         self.trigger_steam_sign_in();
     }
 
-    pub fn refresh_steam_accounts(&mut self) {
-        self.accounts = load_steam_accounts();
-        self.active_account_idx = 0;
-        self.toast("Refreshed Steam accounts from loginusers.vdf".into());
+    /// Open official Steam directly on the Account Picker / Sign In prompt to link an alt account,
+    /// snapshot its owned catalog on close, and restore the Primary account automatically.
+    pub fn link_alt_account_via_steam(&mut self) {
+        let primary_restore = self
+            .active_account()
+            .map(|a| (a.account_name.clone(), a.steamid64));
+        let tx = self.login_done_tx.clone();
+        let waker = self.waker.clone();
+        launch_official_steam_add_account(primary_restore, move || {
+            let _ = tx.send(());
+            if let Some(w) = waker {
+                w();
+            }
+        });
+        self.account_modal_open = false;
+        self.toast(
+            "Opened Steam Account Picker — sign into alt with 'Remember me' checked, then close Steam"
+                .into(),
+        );
     }
 
-    /// Switch active Steam account and reload Library (playtime, launch opts, saves) + Store Wishlist.
+    pub fn refresh_steam_accounts(&mut self) {
+        let saved_primary = self
+            .active_account()
+            .map(|a| a.steamid64)
+            .or_else(load_primary_steamid64);
+        self.accounts = load_steam_accounts();
+        if let Some(most_recent) = self.accounts.first() {
+            snapshot_active_steam_account_catalog(most_recent.steamid64, most_recent.account_id32);
+        }
+        self.active_account_idx = saved_primary
+            .and_then(|sid| self.accounts.iter().position(|a| a.steamid64 == sid))
+            .unwrap_or(0);
+        self.reload_library_for_active_account(true);
+        self.toast(format!(
+            "Refreshed {} linked account(s) & rebuilt unified library",
+            self.accounts.len()
+        ));
+    }
+
+    /// Set which Steam account is your Primary account (persisted in `~/.config/steam-rust/primary_account.txt`),
+    /// update Steam's default auto-login target, and reload unified library + Store Wishlist.
     pub fn switch_account(&mut self, idx: usize) {
         if idx >= self.accounts.len() {
             return;
         }
         self.active_account_idx = idx;
+        let sid64 = self.accounts[idx].steamid64;
+        let acc_name = self.accounts[idx].account_name.clone();
         let name = self.accounts[idx].persona_name.clone();
+        save_primary_steamid64(sid64);
+        if self.active_session.is_none() && !cfg!(test) {
+            let _ = switch_steam_autologin_on_disk(&acc_name, sid64);
+        }
         self.reload_library_for_active_account(false);
         self.store.steam_wishlist_ids.clear();
         self.store.wishlist_items.clear();
         self.refresh_store_wishlist_async();
-        self.toast(format!("Switched to {name} — reloaded library & wishlist"));
+        self.toast(format!("Primary account set to {name} — unified library updated"));
     }
 
     /// Force-refresh owned games catalog (e.g. after purchasing a game in browser) & disk installs.
@@ -3382,6 +3490,7 @@ impl AppState {
             .unwrap_or_else(|| "Steam Default".to_string());
         let prev_appid = self.games.get(self.selected_idx).map(|g| g.appid);
         let existing: HashSet<u32> = self.games.iter().map(|g| g.appid).collect();
+        let primary_owner = self.active_account().cloned();
         let mut added = 0usize;
         for owned in stubs {
             if existing.contains(&owned.appid) {
@@ -3394,6 +3503,8 @@ impl AppState {
                 &self.overrides,
                 &default_proton,
                 seed,
+                primary_owner.as_ref(),
+                false,
             ));
             added += 1;
         }
@@ -3415,13 +3526,11 @@ impl AppState {
     }
 
     fn reload_library_for_active_account(&mut self, force_owned_refresh: bool) {
-        let uid = self.active_account().map(|a| a.account_id32);
-        let sid64 = self.active_account().map(|a| a.steamid64);
         let prev_appid = self.games.get(self.selected_idx).map(|g| g.appid);
         self.owned_package_appids = load_owned_package_appids();
         let real = build_real_library(
-            uid,
-            sid64,
+            &self.accounts,
+            self.active_account_idx,
             &self.overrides,
             &self.custom_mod_roots,
             &self.available_runtimes,
@@ -4416,11 +4525,26 @@ impl AppState {
 
         // 1b. Drain Steam login auto-close notification -> refresh accounts immediately
         while self.login_done_rx.try_recv().is_ok() {
+            let saved_primary = self
+                .active_account()
+                .map(|a| a.steamid64)
+                .or_else(load_primary_steamid64);
             self.accounts = load_steam_accounts();
-            self.active_account_idx = 0;
+            self.active_account_idx = saved_primary
+                .and_then(|sid| self.accounts.iter().position(|a| a.steamid64 == sid))
+                .unwrap_or(0);
+            if saved_primary.is_none() {
+                if let Some(first) = self.accounts.get(self.active_account_idx) {
+                    save_primary_steamid64(first.steamid64);
+                }
+            }
+            self.reload_library_for_active_account(true);
             self.status_toast = Some((
-                "Steam login complete — closed Steam & reclaimed VRAM".into(),
-                t + 4.0,
+                format!(
+                    "Steam accounts synced ({} linked) — closed Steam & reclaimed VRAM",
+                    self.accounts.len()
+                ),
+                t + 4.5,
             ));
             changed = true;
         }
@@ -4676,7 +4800,7 @@ impl AppState {
 
         // 1c. Drain live active session process & VRAM telemetry probes
         while let Ok(probe) = self.session_rx.try_recv() {
-            let mut ended: Option<(u32, String, f64, bool)> = None;
+            let mut ended: Option<(u32, String, f64, bool, bool)> = None;
             if let Some(sess) = &mut self.active_session {
                 if sess.pid == probe.pid {
                     sess.probe_in_flight = false;
@@ -4689,16 +4813,28 @@ impl AppState {
                             sess.title.clone(),
                             sess.elapsed_secs,
                             sess.ran_with_shim,
+                            sess.switched_from_primary,
                         ));
                     }
                     changed = true;
                 }
             }
-            if let Some((appid, title, elapsed_secs, ran_with_shim)) = ended {
+            if let Some((appid, title, elapsed_secs, ran_with_shim, switched_from_primary)) = ended {
                 self.active_session = None;
                 let has_dls = !self.download_queue.is_empty();
+                let restore_primary = if switched_from_primary {
+                    self.active_account()
+                        .map(|a| (a.account_name.clone(), a.steamid64))
+                } else {
+                    None
+                };
                 if !has_dls && !cfg!(test) {
-                    std::thread::spawn(shutdown_steam_reclaim_vram);
+                    std::thread::spawn(move || {
+                        shutdown_steam_reclaim_vram();
+                        if let Some((acc_name, sid64)) = restore_primary {
+                            let _ = switch_steam_autologin_on_disk(&acc_name, sid64);
+                        }
+                    });
                 }
 
                 // 0 MB Shim lifecycle closure: track local playtime, merge Goldberg achievements,
@@ -4978,11 +5114,13 @@ pub fn format_eta(secs: u32) -> String {
     }
 }
 
-/// Build the user's FULL Steam library (both installed manifests across all library folders
-/// AND uninstalled owned titles from local caches / Steam Web API).
+/// Build the user's FULL Unified Steam library across Primary + all linked alt accounts:
+/// - Installed games resolve ownership via Primary ownership precedence, falling back to
+///   `appmanifest_*.acf` `LastOwner` and linked alt catalogs/localconfigs.
+/// - Uninstalled games merge Primary's catalog first, then every linked alt's catalog (tagging alt-only games).
 fn build_real_library(
-    account_id32: Option<u32>,
-    steamid64: Option<u64>,
+    accounts: &[SteamAccount],
+    primary_idx: usize,
     overrides: &HashMap<u32, UserGameOverride>,
     custom_mod_roots: &HashMap<u32, Vec<(String, String)>>,
     available_runtimes: &[String],
@@ -4993,11 +5131,59 @@ fn build_real_library(
         return Vec::new();
     }
     let manifests = scan_installed_manifests();
-    let owned_catalog = load_owned_games_catalog_ext(steamid64, force_owned_refresh);
-    if manifests.is_empty() && owned_catalog.is_empty() {
+    let primary_acc = accounts.get(primary_idx).or_else(|| accounts.first());
+    let primary_sid64 = primary_acc.map(|a| a.steamid64);
+
+    // Load per-account localconfigs & owned catalogs across ALL linked accounts
+    let mut per_acc_configs: HashMap<u64, HashMap<u32, crate::steam::LocalAppConfig>> =
+        HashMap::new();
+    let mut per_acc_catalogs: Vec<(SteamAccount, Vec<OwnedGameStub>)> = Vec::new();
+    let mut per_acc_owned_ids: HashMap<u64, HashSet<u32>> = HashMap::new();
+
+    if accounts.is_empty() {
+        let fallback_cat = load_owned_games_catalog_ext(None, force_owned_refresh);
+        if manifests.is_empty() && fallback_cat.is_empty() {
+            return Vec::new();
+        }
+    } else {
+        // Order: Primary first, then every linked alt
+        let mut ordered: Vec<&SteamAccount> = Vec::with_capacity(accounts.len());
+        if let Some(p) = primary_acc {
+            ordered.push(p);
+        }
+        for acc in accounts {
+            if Some(acc.steamid64) != primary_sid64 {
+                ordered.push(acc);
+            }
+        }
+        for acc in ordered {
+            let is_primary = Some(acc.steamid64) == primary_sid64;
+            let cfgs = load_local_app_configs(Some(acc.account_id32));
+            let cat = load_owned_games_for_account(acc.steamid64, is_primary, force_owned_refresh);
+            let mut owned_set: HashSet<u32> = cat.iter().map(|g| g.appid).collect();
+            for &aid in cfgs.keys() {
+                owned_set.insert(aid);
+            }
+            if acc.most_recent {
+                for &aid in owned_package_appids {
+                    owned_set.insert(aid);
+                }
+            }
+            per_acc_configs.insert(acc.steamid64, cfgs);
+            per_acc_owned_ids.insert(acc.steamid64, owned_set);
+            per_acc_catalogs.push((acc.clone(), cat));
+        }
+    }
+
+    let total_catalog_len: usize = per_acc_catalogs.iter().map(|(_, c)| c.len()).sum();
+    if manifests.is_empty() && total_catalog_len == 0 {
         return Vec::new();
     }
-    let app_configs = load_local_app_configs(account_id32);
+
+    let primary_configs = primary_sid64
+        .and_then(|sid| per_acc_configs.get(&sid))
+        .cloned()
+        .unwrap_or_else(|| load_local_app_configs(primary_acc.map(|a| a.account_id32)));
     let awacy_map = load_awacy_anticheat_map();
     let dlc_catalog = load_appinfo_dlc_catalog();
     let default_proton = available_runtimes
@@ -5006,13 +5192,50 @@ fn build_real_library(
         .unwrap_or_else(|| "Steam Default".to_string());
 
     let mut installed_ids = HashSet::with_capacity(manifests.len());
-    let mut entries = Vec::with_capacity(manifests.len() + owned_catalog.len());
+    let mut entries = Vec::with_capacity(manifests.len() + total_catalog_len);
 
-    // 1. Installed games (full disk telemetry + local achievements + local/Workshop mods)
+    // 1. Installed games (resolve owning account: Primary wins if owned, else matching alt via LastOwner/catalog)
     for (idx, mf) in manifests.into_iter().enumerate() {
         let appid = mf.appid;
         installed_ids.insert(appid);
-        let cfg = app_configs.get(&appid);
+
+        let owner_acc: Option<&SteamAccount> = if let Some(p_sid) = primary_sid64 {
+            let primary_owns = per_acc_owned_ids
+                .get(&p_sid)
+                .map(|s| s.contains(&appid))
+                .unwrap_or(false)
+                || mf.last_owner_sid64 == Some(p_sid);
+            if primary_owns {
+                primary_acc
+            } else if let Some(last_sid) = mf.last_owner_sid64 {
+                accounts
+                    .iter()
+                    .find(|a| a.steamid64 == last_sid)
+                    .or(primary_acc)
+            } else {
+                accounts
+                    .iter()
+                    .find(|a| {
+                        a.steamid64 != p_sid
+                            && per_acc_owned_ids
+                                .get(&a.steamid64)
+                                .map(|s| s.contains(&appid))
+                                .unwrap_or(false)
+                    })
+                    .or(primary_acc)
+            }
+        } else {
+            None
+        };
+        let is_alt_owned = match (owner_acc, primary_sid64) {
+            (Some(o), Some(p_sid)) => o.steamid64 != p_sid,
+            _ => false,
+        };
+        let owner_uid32 = owner_acc.map(|a| a.account_id32);
+        let cfg = owner_acc
+            .and_then(|o| per_acc_configs.get(&o.steamid64))
+            .and_then(|m| m.get(&appid))
+            .or_else(|| primary_configs.get(&appid));
         let ov = overrides.get(&appid);
 
         let insp = inspect_install_binary_and_ac(appid, &mf.name, &mf.install_path, &awacy_map);
@@ -5082,7 +5305,7 @@ fn build_real_library(
             .unwrap_or_else(|| format!("{game_path_str}/mods"));
         let local_mods = scan_game_local_mods(appid, &mf.install_path, &mod_layout);
 
-        let raw_achs = load_local_achievements(appid, account_id32);
+        let raw_achs = load_local_achievements(appid, owner_uid32);
         let achievements: Vec<Achievement> = raw_achs
             .into_iter()
             .enumerate()
@@ -5104,7 +5327,7 @@ fn build_real_library(
 
         let cloud_report = inspect_steam_cloud_and_saves(
             appid,
-            account_id32,
+            owner_uid32,
             &mf.install_path,
             &saves_path_str,
             is_native,
@@ -5177,23 +5400,33 @@ fn build_real_library(
             mods: workshop_mods,
             local_mods,
             dlcs,
+            owner_steamid64: owner_acc.map(|a| a.steamid64),
+            owner_persona: owner_acc.map(|a| a.persona_name.clone()),
+            is_alt_owned,
             palette,
         });
     }
 
-    // 2. Uninstalled owned Steam games (0 bytes of RGBA bitmaps — art decoded on selection)
-    for (u_idx, owned) in owned_catalog.into_iter().enumerate() {
-        if installed_ids.contains(&owned.appid) {
-            continue;
+    // 2. Uninstalled owned Steam games across Primary + all linked alts (Primary takes precedence)
+    let mut seen_uninstalled = installed_ids;
+    for (acc, cat) in per_acc_catalogs {
+        let is_alt = primary_sid64.is_some_and(|psid| acc.steamid64 != psid);
+        let cfgs = per_acc_configs.get(&acc.steamid64).unwrap_or(&primary_configs);
+        for (u_idx, owned) in cat.into_iter().enumerate() {
+            if !seen_uninstalled.insert(owned.appid) {
+                continue;
+            }
+            let seed = (entries.len() + u_idx + 1) as u32;
+            entries.push(build_uninstalled_game_entry(
+                owned,
+                cfgs,
+                overrides,
+                &default_proton,
+                seed,
+                Some(&acc),
+                is_alt,
+            ));
         }
-        let seed = (entries.len() + u_idx + 1) as u32;
-        entries.push(build_uninstalled_game_entry(
-            owned,
-            &app_configs,
-            overrides,
-            &default_proton,
-            seed,
-        ));
     }
 
     entries
@@ -5205,6 +5438,8 @@ fn build_uninstalled_game_entry(
     overrides: &HashMap<u32, UserGameOverride>,
     default_proton: &str,
     seed: u32,
+    owner: Option<&SteamAccount>,
+    is_alt_owned: bool,
 ) -> GameEntry {
     let appid = owned.appid;
     let cfg = app_configs.get(&appid);
@@ -5260,6 +5495,9 @@ fn build_uninstalled_game_entry(
         mods: Vec::new(),
         local_mods: Vec::new(),
         dlcs: Vec::new(),
+        owner_steamid64: owner.map(|a| a.steamid64),
+        owner_persona: owner.map(|a| a.persona_name.clone()),
+        is_alt_owned,
         palette,
     }
 }
@@ -5636,6 +5874,9 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
                 },
             ],
             dlcs: Vec::new(),
+            owner_steamid64: None,
+            owner_persona: None,
+            is_alt_owned: false,
             palette: pal1,
         },
         GameEntry {
@@ -5671,6 +5912,9 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             mods: Vec::new(),
             local_mods: Vec::new(),
             dlcs: Vec::new(),
+            owner_steamid64: None,
+            owner_persona: None,
+            is_alt_owned: false,
             palette: pal2,
         },
         GameEntry {
@@ -5723,6 +5967,9 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             ],
             local_mods: Vec::new(),
             dlcs: Vec::new(),
+            owner_steamid64: None,
+            owner_persona: None,
+            is_alt_owned: false,
             palette: pal3,
         },
     ]

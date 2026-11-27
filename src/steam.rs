@@ -11,6 +11,15 @@ pub struct SteamAccount {
     pub persona_name: String,
     pub most_recent: bool,
     pub wants_offline: bool,
+    pub remember_password: bool,
+    pub allow_auto_login: bool,
+}
+
+impl SteamAccount {
+    /// True when Steam has saved credentials for passwordless auto-switch (`RememberPassword=1` & `AllowAutoLogin!=0`).
+    pub fn auto_switch_ready(&self) -> bool {
+        self.remember_password && self.allow_auto_login
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -32,6 +41,7 @@ pub struct InstalledManifest {
     pub state_flags: u32,
     pub bytes_to_download: u64,
     pub bytes_downloaded: u64,
+    pub last_owner_sid64: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +106,8 @@ pub struct LaunchContext {
     pub persona_name: String,
     pub account_id32: u32,
     pub steamid64: u64,
+    pub steam_account_name: String,
+    pub needs_account_switch: bool,
     pub custom_exe: Option<String>,
 }
 
@@ -215,6 +227,8 @@ pub fn load_steam_accounts() -> Vec<SteamAccount> {
     let mut persona = String::new();
     let mut most_recent = false;
     let mut wants_offline = false;
+    let mut remember_password = false;
+    let mut allow_auto_login = true;
     let mut depth = 0i32;
 
     for line in raw.lines() {
@@ -238,9 +252,13 @@ pub fn load_steam_accounts() -> Vec<SteamAccount> {
                         },
                         most_recent,
                         wants_offline,
+                        remember_password,
+                        allow_auto_login,
                     });
                     most_recent = false;
                     wants_offline = false;
+                    remember_password = false;
+                    allow_auto_login = true;
                 }
             }
             depth -= 1;
@@ -260,6 +278,8 @@ pub fn load_steam_accounts() -> Vec<SteamAccount> {
                 "PersonaName" => persona = tokens[1].clone(),
                 "MostRecent" | "mostrecent" => most_recent = tokens[1] == "1",
                 "WantsOfflineMode" => wants_offline = tokens[1] == "1",
+                "RememberPassword" => remember_password = tokens[1] == "1",
+                "AllowAutoLogin" => allow_auto_login = tokens[1] != "0",
                 _ => {}
             }
         }
@@ -267,6 +287,168 @@ pub fn load_steam_accounts() -> Vec<SteamAccount> {
 
     accounts.sort_by_key(|a| !a.most_recent);
     accounts
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Account Primary Persistence, Per-Account Catalog & Silent Auto-Switch
+// ---------------------------------------------------------------------------
+
+pub fn load_primary_steamid64() -> Option<u64> {
+    let raw = fs::read_to_string(app_config_dir().join("primary_account.txt")).ok()?;
+    raw.trim().parse::<u64>().ok().filter(|&id| id > 76_561_197_960_000_000)
+}
+
+pub fn save_primary_steamid64(sid64: u64) {
+    let dir = app_config_dir();
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(dir.join("primary_account.txt"), sid64.to_string());
+}
+
+fn steam_registry_vdf_path() -> PathBuf {
+    let dot_steam = home_dir().join(".steam/registry.vdf");
+    if dot_steam.is_file() {
+        return dot_steam;
+    }
+    steam_root().join("registry.vdf")
+}
+
+/// Pure transform: update `"AutoLoginUser"` inside Linux Steam's `~/.steam/registry.vdf`.
+pub fn patch_registry_autologin_user(raw: &str, account_name: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut replaced = false;
+    for line in raw.lines() {
+        let tokens = parse_vdf_quoted_tokens(line.trim());
+        if tokens.len() >= 2 && tokens[0] == "AutoLoginUser" {
+            let indent_len = line.len() - line.trim_start().len();
+            let indent = &line[..indent_len];
+            out.push_str(indent);
+            out.push_str("\"AutoLoginUser\"\t\t\"");
+            out.push_str(account_name);
+            out.push_str("\"\n");
+            replaced = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !replaced && !raw.is_empty() {
+        // Fallback: if key didn't exist yet, insert inside `"Steam"` block if found
+        if let Some(pos) = out.find("\"Steam\"\n") {
+            if let Some(brace) = out[pos..].find('{') {
+                let insert_at = pos + brace + 1;
+                out.insert_str(
+                    insert_at,
+                    &format!("\n\t\t\t\t\t\"AutoLoginUser\"\t\t\"{account_name}\""),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Pure transform: update `"MostRecent"` inside `config/loginusers.vdf` so `target_sid64` is `"1"`
+/// and every other account is `"0"` (or ALL `"0"` when `target_sid64 == None` to open Add Account).
+pub fn patch_loginusers_most_recent(raw: &str, target_sid64: Option<u64>) -> String {
+    let mut out = String::with_capacity(raw.len() + 64);
+    let mut depth = 0i32;
+    let mut current_sid: Option<u64> = None;
+    let mut saw_most_recent = false;
+    let mut field_indent = "\t\t".to_string();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "{" {
+            depth += 1;
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if trimmed == "}" {
+            if depth == 2 {
+                if let Some(sid) = current_sid.take() {
+                    if !saw_most_recent {
+                        let val = if target_sid64 == Some(sid) { "1" } else { "0" };
+                        out.push_str(&format!("{field_indent}\"MostRecent\"\t\t\"{val}\"\n"));
+                    }
+                }
+                saw_most_recent = false;
+            }
+            depth -= 1;
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+
+        let tokens = parse_vdf_quoted_tokens(trimmed);
+        if depth == 1 && tokens.len() == 1 {
+            if let Ok(sid) = tokens[0].parse::<u64>() {
+                if sid > 76_561_197_960_000_000 {
+                    current_sid = Some(sid);
+                    saw_most_recent = false;
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+        } else if depth == 2 && tokens.len() >= 2 {
+            let indent_len = line.len() - line.trim_start().len();
+            field_indent = line[..indent_len].to_string();
+            let key = tokens[0].as_str();
+            if key == "MostRecent" || key == "mostrecent" {
+                saw_most_recent = true;
+                let val = if current_sid.is_some() && current_sid == target_sid64 {
+                    "1"
+                } else {
+                    "0"
+                };
+                out.push_str(&format!("{field_indent}\"MostRecent\"\t\t\"{val}\"\n"));
+            } else if key == "AllowAutoLogin"
+                && current_sid.is_some()
+                && current_sid == target_sid64
+            {
+                out.push_str(&format!("{field_indent}\"AllowAutoLogin\"\t\t\"1\"\n"));
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Atomically switch Linux Steam's auto-login target (`~/.steam/registry.vdf` + `config/loginusers.vdf`).
+/// Caller must ensure Steam is shut down first so Valve doesn't overwrite these files on exit.
+pub fn switch_steam_autologin_on_disk(account_name: &str, sid64: u64) -> Result<(), String> {
+    let reg_path = steam_registry_vdf_path();
+    if let Ok(raw) = fs::read_to_string(&reg_path) {
+        let patched = patch_registry_autologin_user(&raw, account_name);
+        fs::write(&reg_path, patched).map_err(|e| format!("registry.vdf write failed: {e}"))?;
+    }
+    let login_path = steam_root().join("config/loginusers.vdf");
+    if let Ok(raw) = fs::read_to_string(&login_path) {
+        let patched = patch_loginusers_most_recent(&raw, Some(sid64));
+        fs::write(&login_path, patched)
+            .map_err(|e| format!("loginusers.vdf write failed: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Clear `AutoLoginUser` + `MostRecent` so launching official Steam opens the Account Picker / Sign In screen.
+pub fn prepare_steam_add_account_on_disk() -> Result<(), String> {
+    let reg_path = steam_registry_vdf_path();
+    if let Ok(raw) = fs::read_to_string(&reg_path) {
+        let patched = patch_registry_autologin_user(&raw, "");
+        fs::write(&reg_path, patched).map_err(|e| format!("registry.vdf write failed: {e}"))?;
+    }
+    let login_path = steam_root().join("config/loginusers.vdf");
+    if let Ok(raw) = fs::read_to_string(&login_path) {
+        let patched = patch_loginusers_most_recent(&raw, None);
+        fs::write(&login_path, patched)
+            .map_err(|e| format!("loginusers.vdf write failed: {e}"))?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -508,6 +690,7 @@ pub fn scan_installed_manifests() -> Vec<InstalledManifest> {
             let mut state_flags = 4u32;
             let mut to_dl = 0u64;
             let mut dl = 0u64;
+            let mut last_owner_sid64: Option<u64> = None;
 
             for line in raw.lines() {
                 let t = parse_vdf_quoted_tokens(line.trim());
@@ -521,6 +704,12 @@ pub fn scan_installed_manifests() -> Vec<InstalledManifest> {
                         "StateFlags" => state_flags = t[1].parse().unwrap_or(4),
                         "BytesToDownload" => to_dl = t[1].parse().unwrap_or(0),
                         "BytesDownloaded" => dl = t[1].parse().unwrap_or(0),
+                        "LastOwner" => {
+                            last_owner_sid64 = t[1]
+                                .parse::<u64>()
+                                .ok()
+                                .filter(|&id| id > 76_561_197_960_000_000);
+                        }
                         _ => {}
                     }
                 }
@@ -542,6 +731,7 @@ pub fn scan_installed_manifests() -> Vec<InstalledManifest> {
                 state_flags,
                 bytes_to_download: to_dl,
                 bytes_downloaded: dl,
+                last_owner_sid64,
             });
         }
     }
@@ -1654,6 +1844,134 @@ pub fn load_owned_games_catalog_ext(
     out
 }
 
+fn account_apps_cache_path(sid64: u64) -> PathBuf {
+    app_cache_dir()
+        .join("account_apps")
+        .join(format!("{sid64}.json"))
+}
+
+fn save_account_apps_json(sid64: u64, items: &[OwnedGameStub]) {
+    let path = account_apps_cache_path(sid64);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut out = String::from("[\n");
+    for (i, g) in items.iter().enumerate() {
+        let esc = g.name.replace('\\', "\\\\").replace('"', "\\\"");
+        out.push_str(&format!(
+            "  {{\"appid\":{},\"name\":\"{}\",\"playtime_forever\":{}}}{}\n",
+            g.appid,
+            esc,
+            g.playtime_mins,
+            if i + 1 < items.len() { "," } else { "" }
+        ));
+    }
+    out.push(']');
+    let _ = fs::write(path, out);
+}
+
+/// Load a specific Steam account's owned games (per-account cache + GetOwnedGames API if configured,
+/// plus optional local packageinfo snapshot when this account is Steam's active session).
+pub fn load_owned_games_for_account(
+    sid64: u64,
+    is_primary: bool,
+    force_refresh: bool,
+) -> Vec<OwnedGameStub> {
+    let mut by_id: HashMap<u32, OwnedGameStub> = HashMap::new();
+    let per_acc_path = account_apps_cache_path(sid64);
+    let cache_stale = force_refresh
+        || fs::metadata(&per_acc_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|age| age.as_secs() > 6 * 3600)
+            .unwrap_or(true);
+
+    if let Ok(raw) = fs::read_to_string(&per_acc_path) {
+        for stub in parse_owned_cache_json(&raw) {
+            if !is_filtered_tool(&stub.name) {
+                by_id.entry(stub.appid).or_insert(stub);
+            }
+        }
+    }
+
+    // Legacy cache fallback for Primary account
+    if is_primary && by_id.is_empty() {
+        for stub in load_owned_games_catalog_ext(Some(sid64), false) {
+            by_id.entry(stub.appid).or_insert(stub);
+        }
+    }
+
+    // Refresh via Steam Web API (works for any public alt account too!)
+    if by_id.is_empty() || cache_stale {
+        if let Some(api_key) = read_optional_steam_api_key() {
+            let url = format!(
+                "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?key={api_key}&steamid={sid64}&include_appinfo=1&include_played_free_games=1"
+            );
+            if let Some(json) = curl_get(&url) {
+                let parsed = parse_get_owned_games_api(&json);
+                if !parsed.is_empty() {
+                    for stub in parsed {
+                        if !is_filtered_tool(&stub.name) {
+                            by_id.insert(stub.appid, stub);
+                        }
+                    }
+                    let snap: Vec<OwnedGameStub> = by_id.values().cloned().collect();
+                    save_account_apps_json(sid64, &snap);
+                    if is_primary {
+                        save_owned_cache_json(&snap);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<OwnedGameStub> = by_id.into_values().collect();
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+/// Snapshot owned appids from `appcache/packageinfo.vdf` + `appinfo.vdf` names into
+/// `~/.cache/steam-rust/account_apps/<sid64>.json` right after a user signs into that account
+/// (ensures private-profile alt accounts still show their full owned library offline!).
+pub fn snapshot_active_steam_account_catalog(sid64: u64, account_id32: u32) {
+    let mut by_id: HashMap<u32, OwnedGameStub> = HashMap::new();
+    for stub in load_owned_games_for_account(sid64, false, false) {
+        by_id.insert(stub.appid, stub);
+    }
+    let cfgs = load_local_app_configs(Some(account_id32));
+    let pkg_ids = load_owned_package_appids();
+    // Resolve human titles for any appid found in packageinfo/localconfig via appinfo.vdf
+    let missing_names: Vec<u32> = pkg_ids
+        .iter()
+        .chain(cfgs.keys())
+        .copied()
+        .filter(|id| !by_id.contains_key(id))
+        .collect();
+    if !missing_names.is_empty() {
+        let catalog = load_appinfo_dlc_catalog();
+        for appid in missing_names {
+            if let Some(name) = catalog.dlc_names.get(&appid) {
+                if !name.is_empty() && !is_filtered_tool(name) {
+                    let playtime_mins = cfgs.get(&appid).map(|c| c.playtime_mins).unwrap_or(0);
+                    by_id.insert(
+                        appid,
+                        OwnedGameStub {
+                            appid,
+                            name: name.clone(),
+                            playtime_mins,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    if !by_id.is_empty() {
+        let snap: Vec<OwnedGameStub> = by_id.into_values().collect();
+        save_account_apps_json(sid64, &snap);
+    }
+}
+
 pub fn read_config_key(key: &str) -> Option<String> {
     if let Ok(k) = std::env::var(key) {
         let t = k.trim();
@@ -2560,11 +2878,90 @@ pub fn launch_official_steam_login(on_finished: impl FnOnce() + Send + 'static) 
     });
 }
 
+/// Launch official Steam GUI specifically to link an additional ("Alt") account:
+/// 1. Shuts down headless Steam cleanly.
+/// 2. Temporarily clears `AutoLoginUser` + `MostRecent` so Steam opens the Account Picker / Sign In prompt.
+/// 3. Waits for the user to sign in (with "Remember me" checked) and close Steam.
+/// 4. Snapshots the newly signed-in account's owned catalog (`packageinfo.vdf` + `localconfig.vdf`).
+/// 5. Restores the Primary account back into `registry.vdf` + `loginusers.vdf` and reclaims VRAM.
+pub fn launch_official_steam_add_account(
+    primary_restore: Option<(String, u64)>,
+    on_finished: impl FnOnce() + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        shutdown_steam_reclaim_vram();
+        let _ = prepare_steam_add_account_on_disk();
+
+        let _ = Command::new("/usr/bin/steam")
+            .arg("steam://open/main")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+
+        let has_hyprctl = Command::new("which")
+            .arg("hyprctl")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        let has_steam_gui = || -> bool {
+            if has_hyprctl {
+                Command::new("hyprctl")
+                    .args(["-j", "clients"])
+                    .output()
+                    .ok()
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .map(|j| j.contains("\"class\": \"steam\"") || j.contains("\"class\":\"steam\""))
+                    .unwrap_or(false)
+            } else {
+                Command::new("pgrep")
+                    .args(["-x", "steam"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            }
+        };
+
+        let mut appeared = false;
+        for _ in 0..60 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if has_steam_gui() {
+                appeared = true;
+                break;
+            }
+        }
+        if appeared {
+            while has_steam_gui() {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        shutdown_steam_reclaim_vram();
+
+        // Snapshot whatever account just finished logging in (it's now MostRecent in loginusers.vdf)
+        let refreshed = load_steam_accounts();
+        if let Some(newest) = refreshed.first() {
+            snapshot_active_steam_account_catalog(newest.steamid64, newest.account_id32);
+        }
+
+        // Restore Primary account so Steam stays pointed at the user's main account by default
+        if let Some((acc_name, sid64)) = primary_restore {
+            let _ = switch_steam_autologin_on_disk(&acc_name, sid64);
+        }
+        on_finished();
+    });
+}
+
 /// 100% standalone native Rust game dispatcher:
 /// - `use_shim == true`: Launches directly via 0 MB Goldberg Shim + Proton/Native ELF
 ///   (skipping `start_protected_game.exe` / EAC launchers for safe offline single-player).
 ///   Falls back cleanly to native headless Steam if Goldberg DLLs are not yet installed.
-/// - `use_shim == false`: Starts minimal headless Steam and invokes `-applaunch <appid>`.
+/// - `use_shim == false`: Starts minimal headless Steam (auto-switching accounts first if owned by a linked alt)
+///   and invokes `-applaunch <appid>`.
 pub fn dispatch_real_game_launch(ctx: &LaunchContext) -> Result<(u32, bool), String> {
     if ctx.use_shim {
         if let Ok(pid) = launch_via_native_shim(ctx) {
@@ -2581,6 +2978,11 @@ pub fn dispatch_real_game_launch(ctx: &LaunchContext) -> Result<(u32, bool), Str
     // `steamwebhelper` gets one-shot proactive memory.reclaim into zram0 after game boot)
     let appid = ctx.appid;
     let offline = ctx.offline;
+    if ctx.needs_account_switch && !ctx.steam_account_name.is_empty() && ctx.steamid64 != 0 {
+        // Must shut down any running Steam session before swapping AutoLoginUser + MostRecent
+        shutdown_steam_reclaim_vram();
+        let _ = switch_steam_autologin_on_disk(&ctx.steam_account_name, ctx.steamid64);
+    }
     let already_up = Command::new("pgrep")
         .args(["-x", "steam"])
         .stdout(Stdio::null())
@@ -3150,6 +3552,7 @@ pub fn stop_active_session_and_reclaim(
     appid: u32,
     install_dir_name: String,
     has_active_downloads: bool,
+    restore_primary: Option<(String, u64)>,
 ) {
     std::thread::spawn(move || {
         let _ = Command::new("kill")
@@ -3185,6 +3588,9 @@ pub fn stop_active_session_and_reclaim(
 
         if !has_active_downloads {
             shutdown_steam_reclaim_vram();
+            if let Some((acc_name, sid64)) = restore_primary {
+                let _ = switch_steam_autologin_on_disk(&acc_name, sid64);
+            }
         }
     });
 }

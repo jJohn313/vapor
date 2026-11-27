@@ -44,14 +44,20 @@ pub fn view(s: &AppState) -> El {
 
 fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
     let filtered = s.filtered_indices();
+    let extra_alts = s.accounts.len().saturating_sub(1);
     let acc_label = s
         .active_account()
         .map(|a| {
             let name = a.persona_name.trim();
-            if name.chars().count() > 11 {
-                format!("{}…", name.chars().take(10).collect::<String>())
+            let short = if name.chars().count() > 10 {
+                format!("{}…", name.chars().take(9).collect::<String>())
             } else {
                 name.to_string()
+            };
+            if extra_alts > 0 {
+                format!("{short} +{extra_alts}")
+            } else {
+                short
             }
         })
         .unwrap_or_else(|| "Sign In".to_string());
@@ -429,11 +435,36 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                     ],
                 ),
         )
-        .child(
-            row()
+        .child({
+            let mut pills = row()
                 .pin(None, Some(18.0), Some(24.0), None)
                 .gap(8.0)
-                .center_y()
+                .center_y();
+            if game.is_alt_owned {
+                if let Some(owner) = &game.owner_persona {
+                    pills = pills.child(
+                        row()
+                            .key("hero-alt-owner-pill")
+                            .px(10.0)
+                            .py(4.0)
+                            .radius(999.0)
+                            .fill(gp.accent_soft)
+                            .border(1.0, gp.accent_border)
+                            .backdrop_blur(12.0)
+                            .gap(6.0)
+                            .center_y()
+                            .hover(gp.primary.alpha(0.3))
+                            .on_press(|s: &mut AppState| s.account_modal_open = true)
+                            .child(svg(&icons::USER, 10.0, gp.primary))
+                            .child(
+                                text(format!("Account: {owner}"))
+                                    .font(typo::MONO_SM)
+                                    .color(gp.primary),
+                            ),
+                    );
+                }
+            }
+            pills
                 .child(
                     row()
                         .px(10.0)
@@ -462,8 +493,8 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                                 .font(typo::MONO_SM)
                                 .color(palette::TEXT_SECONDARY),
                         ),
-                ),
-        )
+                )
+        })
         .child(
             col()
                 .pin(Some(28.0), None, Some(28.0), Some(14.0))
