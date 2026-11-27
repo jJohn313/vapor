@@ -1,15 +1,16 @@
 use crate::art::get_aurora_surface;
 use crate::icons::{self, svg};
 use crate::model::{
-    Achievement, AppState, CloudStatus, DetailTab, EngineMode, InstallState, RarityTier,
+    Achievement, AppState, CloudStatus, DetailTab, EngineMode, InstallState, ModSort, RarityTier,
     WorkshopFilter, format_players,
 };
 use crate::theme::{GamePalette, palette, rgba, typo};
 use crate::ui::top_bar::top_strip;
 use rune::{
-    Color, El, ScrollSpec, Spring, SpringPair, SurfaceFit, Transition, col, el, row, spacer, text,
-    text_input,
+    Color, El, ScrollPos, ScrollSpec, Spring, SpringPair, SurfaceFit, Transition, col, el, row,
+    spacer, text, text_input,
 };
+use std::sync::atomic::Ordering;
 
 pub fn view(s: &AppState) -> El {
     let idx = s.selected_idx;
@@ -1373,19 +1374,101 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
     };
 
     let unified_mods = collect_display_mods(game);
-    let visible_mods: Vec<_> = unified_mods
+    let q_low = s.mod_search.text.trim().to_lowercase();
+    let mut visible_mods: Vec<_> = unified_mods
         .iter()
         .filter(|m| {
-            if !game.workshop_supported {
+            let tab_ok = if !game.workshop_supported {
                 true
             } else {
                 match s.workshop_filter {
                     WorkshopFilter::Installed => m.installed,
                     WorkshopFilter::Discover => true,
                 }
+            };
+            if !tab_ok {
+                return false;
+            }
+            if q_low.is_empty() {
+                true
+            } else {
+                m.title.to_lowercase().contains(&q_low) || m.author.to_lowercase().contains(&q_low)
             }
         })
         .collect();
+    match s.mod_sort {
+        ModSort::Recent => {
+            visible_mods.sort_by(|a, b| {
+                b.updated_ts
+                    .cmp(&a.updated_ts)
+                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            });
+        }
+        ModSort::NameAsc => {
+            visible_mods.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+        }
+        ModSort::NameDesc => {
+            visible_mods.sort_by(|a, b| b.title.to_lowercase().cmp(&a.title.to_lowercase()));
+        }
+    }
+
+    let mut sort_tabs = row().gap(8.0).center_y();
+    for (srt, lbl) in [
+        (ModSort::Recent, "RECENT"),
+        (ModSort::NameAsc, "A–Z"),
+        (ModSort::NameDesc, "Z–A"),
+    ] {
+        let on = s.mod_sort == srt;
+        sort_tabs = sort_tabs.child(
+            col()
+                .key(format!("mod-sort-{lbl}"))
+                .px(4.0)
+                .py(2.0)
+                .gap(2.0)
+                .radius(4.0)
+                .hover(palette::HOVER_WHITE)
+                .on_press(move |s: &mut AppState| s.mod_sort = srt)
+                .child(
+                    text(lbl)
+                        .font(typo::BADGE)
+                        .color(if on { gp.primary } else { palette::TEXT_MUTED }),
+                )
+                .child(el().w_full().h(1.5).fill(if on {
+                    gp.primary
+                } else {
+                    Color::TRANSPARENT
+                })),
+        );
+    }
+
+    let filter_bar = row()
+        .key("mod-filter-bar")
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .h(32.0)
+                .px(10.0)
+                .gap(7.0)
+                .center_y()
+                .radius(7.0)
+                .fill(gp.glass_strong)
+                .border(1.0, palette::HAIRLINE_SOFT)
+                .child(svg(&icons::SEARCH, 12.0, palette::TEXT_MUTED))
+                .child(
+                    text_input(&s.mod_search, typo::MONO_SM)
+                        .key("mod-search-input")
+                        .single_line()
+                        .w_full()
+                        .color(palette::TEXT)
+                        .placeholder("Filter mods by name or author…", palette::TEXT_MUTED)
+                        .on_edit(|s: &mut AppState| &mut s.mod_search),
+                ),
+        )
+        .child(sort_tabs);
 
     let mut list = col().key("workshop-list").w_full().gap(5.0);
     if visible_mods.is_empty() {
@@ -1698,10 +1781,17 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                 .min_h(0.0)
                 .gap(28.0)
                 .child(
-                    list.scroll(ScrollSpec { stick_bottom: false })
+                    col()
                         .grow(1.15)
                         .max_w(680.0)
-                        .min_h(0.0),
+                        .min_h(0.0)
+                        .gap(10.0)
+                        .child(filter_bar)
+                        .child(
+                            list.scroll(ScrollSpec { stick_bottom: false })
+                                .grow(1.0)
+                                .min_h(0.0),
+                        ),
                 )
                 .child(el().w(1.0).h_full().fill(palette::HAIRLINE))
                 .child(inspector),
@@ -1735,7 +1825,12 @@ fn collect_display_mods(game: &crate::model::GameEntry) -> Vec<crate::model::Wor
                 subscribers: 0,
                 favorited: 0,
                 views: 0,
-                updated_label: "Local".to_string(),
+                updated_ts: lm.modified_ts,
+                updated_label: if lm.modified_ts > 0 {
+                    crate::steam::format_relative_timestamp(lm.modified_ts)
+                } else {
+                    "Local".to_string()
+                },
                 installed: true,
                 enabled: lm.enabled,
                 workshop_url: String::new(),
@@ -2273,6 +2368,7 @@ fn achievements_tab(s: &AppState, gp: GamePalette) -> El {
         list = list.child(r);
     }
 
+    let ach_scroll_y = s.ach_scroll_y.clone();
     col()
         .key("tab-achievements-body")
         .w_full()
@@ -2285,6 +2381,9 @@ fn achievements_tab(s: &AppState, gp: GamePalette) -> El {
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
         .child(
             list.scroll(ScrollSpec { stick_bottom: false })
+                .on_scroll_offset(move |pos: ScrollPos| {
+                    ach_scroll_y.store(pos.offset[1].to_bits(), Ordering::Relaxed);
+                })
                 .grow(1.0)
                 .min_h(0.0),
         )
@@ -2315,12 +2414,7 @@ fn achievement_card_compact(a: &Achievement, gp: GamePalette) -> El {
         .center_y()
         .justify_between()
         .radius(8.0)
-        .fill(match tier {
-            RarityTier::MythicUnder10 if a.unlocked => palette::RARITY_MYTHIC_BG,
-            RarityTier::EpicUnder25 if a.unlocked => palette::RARITY_EPIC_BG,
-            RarityTier::RareUnder50 if a.unlocked => palette::RARITY_RARE_BG,
-            _ => Color::TRANSPARENT,
-        })
+        .fill(Color::TRANSPARENT)
         .child(
             row()
                 .gap(10.0)
@@ -2410,7 +2504,9 @@ fn achievement_card_full(a: &Achievement, gp: GamePalette) -> El {
         }),
     );
 
-    let mut card = row()
+    // Uniform default glass card background across all tiers (avoids yellow-on-yellow clash);
+    // only the compact rarity badge & emblem border carry the Mythic/Epic/Rare accent.
+    let card = row()
         .key(format!("ach-full-{}", a.id))
         .grow(1.0)
         .min_w(0.0)
@@ -2419,41 +2515,9 @@ fn achievement_card_full(a: &Achievement, gp: GamePalette) -> El {
         .gap(12.0)
         .center_y()
         .justify_between()
-        .radius(10.0);
-
-    card = match tier {
-        RarityTier::MythicUnder10 => card
-            .linear_gradient(
-                95.0,
-                [
-                    (0.0, rgba(255, 204, 56, 42)),
-                    (0.45, gp.glass.alpha(0.72)),
-                    (1.0, rgba(244, 114, 182, 28)),
-                ],
-            )
-            .border_gradient(1.5, palette::RARITY_MYTHIC_GOLD, gp.secondary.alpha(0.65))
-            .shadow(0.0, 18.0, palette::RARITY_MYTHIC_GOLD.alpha(0.22)),
-        RarityTier::EpicUnder25 => card
-            .linear_gradient(
-                95.0,
-                [
-                    (0.0, rgba(196, 118, 255, 36)),
-                    (0.55, gp.glass.alpha(0.70)),
-                    (1.0, rgba(56, 189, 248, 20)),
-                ],
-            )
-            .border_gradient(1.5, palette::RARITY_EPIC_VIOLET, gp.tertiary.alpha(0.50))
-            .shadow(0.0, 14.0, palette::RARITY_EPIC_VIOLET.alpha(0.18)),
-        RarityTier::RareUnder50 => card
-            .fill(rgba(56, 198, 248, 18))
-            .border_gradient(
-                1.0,
-                palette::RARITY_RARE_CYAN.alpha(0.65),
-                palette::RARITY_RARE_CYAN.alpha(0.20),
-            )
-            .shadow(0.0, 10.0, palette::RARITY_RARE_CYAN.alpha(0.12)),
-        RarityTier::Common => card.fill(gp.glass).border(1.0, palette::HAIRLINE_SOFT),
-    };
+        .radius(10.0)
+        .fill(gp.glass)
+        .border(1.0, palette::HAIRLINE_SOFT);
 
     card.child(
         row()

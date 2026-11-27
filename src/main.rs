@@ -643,6 +643,59 @@ mod tests {
     }
 
     #[test]
+    fn valve_achievement_schema_handles_floats_bit_keys_and_icon_hashes() {
+        // Synthetic UserGameStats_<uid>_<appid>.bin with a float stat BEFORE stat 3 (bits 0 and 2 unlocked, bit 1 locked)
+        let mut user = Vec::new();
+        user.push(0); user.extend_from_slice(b"cache\0");
+        user.push(0); user.extend_from_slice(b"1\0");
+        user.push(3); user.extend_from_slice(b"data\0"); user.extend_from_slice(&1.5f32.to_le_bytes()); // float!
+        user.push(8);
+        user.push(0); user.extend_from_slice(b"3\0");
+        user.push(2); user.extend_from_slice(b"data\0"); user.extend_from_slice(&0b101u32.to_le_bytes());
+        user.push(0); user.extend_from_slice(b"AchievementTimes\0");
+        user.push(2); user.extend_from_slice(b"0\0"); user.extend_from_slice(&1750000000u32.to_le_bytes());
+        user.push(2); user.extend_from_slice(b"2\0"); user.extend_from_slice(&1750000100u32.to_le_bytes());
+        user.push(8);
+        user.push(8);
+        user.push(8);
+        user.push(8);
+        let (masks, timed) = steam::extract_user_stat_progress(&user);
+        assert_eq!(masks.get(&3), Some(&0b101));
+        assert!(timed.contains(&(3, 0)));
+        assert!(!timed.contains(&(3, 1)));
+        assert!(timed.contains(&(3, 2)));
+
+        // Synthetic UserGameStatsSchema_<appid>.bin where bit index is the child key ("0", "1", "2")
+        let mut schema = Vec::new();
+        schema.push(0); schema.extend_from_slice(b"814380\0");
+        schema.push(0); schema.extend_from_slice(b"stats\0");
+        schema.push(0); schema.extend_from_slice(b"3\0");
+        schema.push(0); schema.extend_from_slice(b"bits\0");
+        for (bk, internal, title, icon) in [
+            ("0", "ACH0", "First", "aaa.jpg"),
+            ("1", "ACH1", "Second", "bbb.jpg"),
+            ("2", "ACH2", "Third", "ccc.jpg"),
+        ] {
+            schema.push(0); schema.extend_from_slice(bk.as_bytes()); schema.push(0);
+            schema.push(1); schema.extend_from_slice(b"name\0"); schema.extend_from_slice(internal.as_bytes()); schema.push(0);
+            schema.push(0); schema.extend_from_slice(b"display\0");
+            schema.push(1); schema.extend_from_slice(b"icon\0"); schema.extend_from_slice(icon.as_bytes()); schema.push(0);
+            schema.push(0); schema.extend_from_slice(b"name\0");
+            schema.push(1); schema.extend_from_slice(b"english\0"); schema.extend_from_slice(title.as_bytes()); schema.push(0);
+            schema.push(8);
+            schema.push(8);
+            schema.push(8);
+        }
+        schema.push(8); schema.push(8); schema.push(8); schema.push(8); schema.push(8);
+        let parsed = steam::parse_schema_achievements(&schema, &masks, &timed);
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed[0].unlocked, "bit 0 should be unlocked");
+        assert!(!parsed[1].unlocked, "bit 1 MUST remain locked (not inherit bit 0!)");
+        assert!(parsed[2].unlocked, "bit 2 should be unlocked");
+        assert_eq!(parsed[1].icon_hash, "bbb.jpg");
+    }
+
+    #[test]
     #[ignore = "live Steam cgroup v2 memory.reclaim benchmark (starts & shuts down headless Steam)"]
     fn live_steamwebhelper_cgroup_reclaim_benchmark() {
         steam::shutdown_steam_reclaim_vram();

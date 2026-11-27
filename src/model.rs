@@ -6,8 +6,8 @@ use crate::art::{
     drop_cold_driver_pages,
     find_in_librarycache, generate_achievement_emblem, has_fast_hero_cache,
     load_cached_achievement_icon, load_game_art_into, make_fallback_palette,
-    make_store_placeholder_rgba, release_freed_heap_to_os, update_aurora_surface,
-    warm_fast_hero_cache_if_needed, write_fast_hero_cache,
+    make_store_placeholder_rgba, prefetch_achievement_icons_parallel, release_freed_heap_to_os,
+    update_aurora_surface, warm_fast_hero_cache_if_needed, write_fast_hero_cache,
 };
 use crate::store::{
     DealsSort, DossierTab, PulseFeed, SpecTier, StoreDossierExtra, StoreFrontpage, StoreItem,
@@ -77,6 +77,14 @@ pub enum DetailTab {
 pub enum WorkshopFilter {
     Installed,
     Discover,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ModSort {
+    #[default]
+    Recent,
+    NameAsc,
+    NameDesc,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -166,6 +174,8 @@ pub struct Achievement {
     pub desc: String,
     pub unlocked: bool,
     pub rarity_pct: f32,
+    pub icon_hash: String,
+    pub icon_gray_hash: String,
     pub emblem: Option<Pixels>,
 }
 
@@ -188,6 +198,7 @@ pub struct WorkshopMod {
     pub subscribers: u32,
     pub favorited: u32,
     pub views: u32,
+    pub updated_ts: u64,
     pub updated_label: String,
     pub installed: bool,
     pub enabled: bool,
@@ -330,7 +341,7 @@ pub struct UninstallPrompt {
 }
 
 const ART_LRU_CAP: usize = 6;
-const MAX_ACH_EMBLEM_SLOTS: usize = 32;
+const MAX_ACH_EMBLEM_SLOTS: usize = 64;
 pub const DEALS_PER_PAGE: usize = 5;
 pub const MAX_DEALS_TOTAL: usize = 60;
 pub const MAX_THUMB_SLOTS: usize = 64;
@@ -431,8 +442,7 @@ pub struct DecodedArtMsg {
 
 pub struct DecodedEmblemsMsg {
     pub appid: u32,
-    pub seq: u64,
-    pub items: Vec<(u32, u32, u32, Vec<u8>)>,
+    pub items: Vec<(usize, u32, u32, u32, Vec<u8>)>,
 }
 
 struct CachedArt {
@@ -449,8 +459,7 @@ struct ArtDecodeJob {
 
 struct EmblemDecodeJob {
     appid: u32,
-    seq: u64,
-    pending: Vec<(u32, String, f32, bool)>,
+    pending: Vec<(usize, u32, String, String, String, f32, bool)>,
 }
 
 #[derive(Default)]
@@ -820,8 +829,12 @@ pub struct AppState {
     pub active_art_appid: u32,
     art_lru: VecDeque<CachedArt>,
     ach_emblem_pool: Vec<Pixels>,
+    ach_slot_appid: u32,
+    ach_slot_ids: [u32; MAX_ACH_EMBLEM_SLOTS],
+    ach_slot_loaded: [bool; MAX_ACH_EMBLEM_SLOTS],
+    ach_window_start: usize,
+    pub ach_scroll_y: Arc<AtomicU32>,
     art_gen: u64,
-    ach_gen: u64,
     art_worker: Arc<(Mutex<ArtWorkerState>, Condvar)>,
     pub worker_waker: Arc<Mutex<Option<Waker>>>,
     pub overrides: HashMap<u32, UserGameOverride>,
@@ -830,6 +843,8 @@ pub struct AppState {
     pub tier: ViewTier,
     pub detail_tab: DetailTab,
     pub workshop_filter: WorkshopFilter,
+    pub mod_sort: ModSort,
+    pub mod_search: TextEdit,
     pub selected_mod_id: Option<u64>,
     pub mod_page_open: bool,
     pub editing_mods_dir: bool,
@@ -1043,8 +1058,12 @@ impl AppState {
             active_art_appid,
             art_lru,
             ach_emblem_pool: Vec::new(),
+            ach_slot_appid: 0,
+            ach_slot_ids: [0; MAX_ACH_EMBLEM_SLOTS],
+            ach_slot_loaded: [false; MAX_ACH_EMBLEM_SLOTS],
+            ach_window_start: 0,
+            ach_scroll_y: Arc::new(AtomicU32::new(0)),
             art_gen: 0,
-            ach_gen: 0,
             art_worker,
             worker_waker,
             overrides,
@@ -1053,6 +1072,8 @@ impl AppState {
             tier: ViewTier::Tier1,
             detail_tab: DetailTab::Overview,
             workshop_filter: WorkshopFilter::Installed,
+            mod_sort: ModSort::Recent,
+            mod_search: TextEdit::new(""),
             selected_mod_id: first_mod,
             mod_page_open: false,
             editing_mods_dir: false,
@@ -2402,11 +2423,14 @@ impl AppState {
         self.enqueue_neighbor_prefetch(idx);
     }
 
-    /// Off-thread achievement emblem hydration on the single art worker (zero extra thread arenas,
-    /// capped at 3 on Overview and `MAX_ACH_EMBLEM_SLOTS` on Achievements tab so 1,000+ achievement
-    /// games never leak Rune ImageAtlas pages).
+    /// Sliding-window 64-slot ring pool for achievement emblems (constant ~0.58 MB RAM for
+    /// 1,000+ achievement games, zero slot collision between Overview and Achievements tabs).
     fn request_achievement_emblems_async(&mut self, idx: usize) {
-        let Some(g) = self.games.get(idx) else {
+        self.request_achievement_emblems_window_async(idx, 0);
+    }
+
+    fn request_achievement_emblems_window_async(&mut self, idx: usize, start: usize) {
+        let Some(g) = self.games.get_mut(idx) else {
             return;
         };
         let appid = g.appid;
@@ -2415,34 +2439,96 @@ impl AppState {
             DetailTab::Achievements => MAX_ACH_EMBLEM_SLOTS,
             DetailTab::Workshop => 0,
         };
-        if cap == 0 {
+        if cap == 0 || g.achievements.is_empty() {
             return;
         }
-        let pending: Vec<(u32, String, f32, bool)> = g
-            .achievements
-            .iter()
-            .take(cap)
-            .filter(|a| a.emblem.is_none())
-            .map(|a| (a.id, a.internal_name.clone(), a.rarity_pct, a.unlocked))
-            .collect();
-        if pending.is_empty() {
+        let total = g.achievements.len();
+        let clamped_start = if cap >= total {
+            0
+        } else {
+            start.min(total.saturating_sub(cap))
+        };
+        let end = (clamped_start + cap).min(total);
+
+        if self.ach_slot_appid != appid {
+            self.ach_slot_appid = appid;
+            self.ach_slot_ids = [0; MAX_ACH_EMBLEM_SLOTS];
+            self.ach_slot_loaded = [false; MAX_ACH_EMBLEM_SLOTS];
+        }
+        self.ach_window_start = clamped_start;
+
+        let mut pending = Vec::new();
+        for i in clamped_start..end {
+            let a = &mut g.achievements[i];
+            let slot = i % MAX_ACH_EMBLEM_SLOTS;
+            if self.ach_slot_ids[slot] == a.id && self.ach_slot_loaded[slot] {
+                if a.emblem.is_none() {
+                    if let Some(px) = self.ach_emblem_pool.get(slot) {
+                        a.emblem = Some(px.clone());
+                    }
+                }
+                continue;
+            }
+            self.ach_slot_ids[slot] = a.id;
+            self.ach_slot_loaded[slot] = false;
+            pending.push((
+                slot,
+                a.id,
+                a.internal_name.clone(),
+                a.icon_hash.clone(),
+                a.icon_gray_hash.clone(),
+                a.rarity_pct,
+                a.unlocked,
+            ));
+        }
+        if pending.is_empty() || cfg!(test) {
             return;
         }
-        self.ach_gen = self.ach_gen.wrapping_add(1);
-        let seq = self.ach_gen;
         let (lock, cv) = &*self.art_worker;
         if let Ok(mut st) = lock.lock() {
-            st.emblem_job = Some(EmblemDecodeJob {
-                appid,
-                seq,
-                pending,
-            });
+            st.emblem_job = Some(EmblemDecodeJob { appid, pending });
             cv.notify_one();
         }
     }
 
+    fn sync_achievement_emblem_window(&mut self) -> bool {
+        if self.app_mode != AppMode::Library
+            || self.tier != ViewTier::Tier2
+            || self.detail_tab != DetailTab::Achievements
+        {
+            return false;
+        }
+        let Some(g) = self.games.get(self.selected_idx) else {
+            return false;
+        };
+        let total = g.achievements.len();
+        if total <= MAX_ACH_EMBLEM_SLOTS {
+            return false;
+        }
+        let scroll_y = f32::from_bits(self.ach_scroll_y.load(Ordering::Relaxed));
+        // 2-column grid, ~80px per row
+        let first_visible = ((scroll_y.max(0.0) / 80.0) as usize) * 2;
+        let cur_start = self.ach_window_start;
+        let cur_end = (cur_start + MAX_ACH_EMBLEM_SLOTS).min(total);
+        let near_top = cur_start > 0 && first_visible < cur_start + 8;
+        let near_bottom = cur_end < total && first_visible + 32 > cur_end;
+        if near_top || near_bottom {
+            let desired = first_visible
+                .saturating_sub(16)
+                .min(total.saturating_sub(MAX_ACH_EMBLEM_SLOTS));
+            if desired != cur_start {
+                self.request_achievement_emblems_window_async(self.selected_idx, desired);
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn set_detail_tab(&mut self, tab: DetailTab) {
         self.detail_tab = tab;
+        if tab == DetailTab::Achievements {
+            self.ach_scroll_y.store(0, Ordering::Relaxed);
+        }
         if matches!(tab, DetailTab::Overview | DetailTab::Achievements) {
             self.request_achievement_emblems_async(self.selected_idx);
         }
@@ -2476,6 +2562,8 @@ impl AppState {
             self.mod_page_open = false;
             self.launch_opts_input = TextEdit::new(&self.games[idx].launch_options);
             self.mods_dir_input = TextEdit::new(&self.games[idx].mods_dir);
+            self.mod_search = TextEdit::new("");
+            self.ach_scroll_y.store(0, Ordering::Relaxed);
             self.selected_mod_id = self.games[idx]
                 .mods
                 .first()
@@ -4012,26 +4100,28 @@ impl AppState {
             self.insert_art_lru(msg.appid, msg.data);
         }
 
-        // 0b. Drain off-thread decoded achievement emblems for active Tier 2 game (reusing pooled 48x48 Pixels slots!)
+        // 0b. Drain off-thread decoded achievement emblems for active Tier 2 game (64-slot ring pool)
+        if self.sync_achievement_emblem_window() {
+            changed = true;
+        }
         while let Ok(msg) = self.ach_rx.try_recv() {
-            if msg.seq == self.ach_gen
-                && self.tier == ViewTier::Tier2
+            if self.tier == ViewTier::Tier2
                 && msg.appid == selected_appid
+                && self.ach_slot_appid == msg.appid
             {
                 if let Some(g) = self.games.get_mut(self.selected_idx) {
-                    let mut pool_idx = 0usize;
-                    for (id, w, h, rgba) in msg.items {
-                        if pool_idx >= MAX_ACH_EMBLEM_SLOTS {
-                            break;
+                    for (slot, id, w, h, rgba) in msg.items {
+                        if slot >= MAX_ACH_EMBLEM_SLOTS || self.ach_slot_ids[slot] != id {
+                            continue;
                         }
+                        while self.ach_emblem_pool.len() <= slot {
+                            self.ach_emblem_pool.push(Pixels::new());
+                        }
+                        let px = &self.ach_emblem_pool[slot];
+                        px.set(w, h, rgba);
+                        self.ach_slot_loaded[slot] = true;
                         if let Some(a) = g.achievements.iter_mut().find(|a| a.id == id) {
-                            if pool_idx >= self.ach_emblem_pool.len() {
-                                self.ach_emblem_pool.push(Pixels::new());
-                            }
-                            let slot = &self.ach_emblem_pool[pool_idx];
-                            slot.set(w, h, rgba);
-                            a.emblem = Some(slot.clone());
-                            pool_idx += 1;
+                            a.emblem = Some(px.clone());
                         }
                     }
                     changed = true;
@@ -4098,6 +4188,7 @@ impl AppState {
                                 subscribers: wm.subscriptions,
                                 favorited: wm.favorited,
                                 views: wm.views,
+                                updated_ts: wm.time_updated,
                                 updated_label: format_relative_timestamp(wm.time_updated),
                                 installed: false,
                                 enabled: false,
@@ -4129,6 +4220,8 @@ impl AppState {
                                 desc: r.desc,
                                 unlocked: r.unlocked,
                                 rarity_pct: r.rarity_pct,
+                                icon_hash: r.icon_hash,
+                                icon_gray_hash: r.icon_gray_hash,
                                 emblem: None,
                             })
                             .collect();
@@ -4139,9 +4232,7 @@ impl AppState {
                                 .iter_mut()
                                 .find(|a| a.internal_name.eq_ignore_ascii_case(&r.internal_name))
                             {
-                                if r.unlocked {
-                                    a.unlocked = true;
-                                }
+                                a.unlocked = r.unlocked;
                                 a.emblem = None;
                             }
                         }
@@ -4161,6 +4252,10 @@ impl AppState {
                     }
                     g.achievements
                         .sort_by(|a, b| a.rarity_pct.partial_cmp(&b.rarity_pct).unwrap());
+                }
+                if is_selected && ach_touched {
+                    self.ach_slot_loaded = [false; MAX_ACH_EMBLEM_SLOTS];
+                    self.ach_slot_ids = [0; MAX_ACH_EMBLEM_SLOTS];
                 }
                 if is_selected && upd.meta.art_updated {
                     need_async_art_reload = true;
@@ -4813,6 +4908,8 @@ fn build_real_library(
                     desc: r.desc,
                     unlocked: r.unlocked,
                     rarity_pct: r.rarity_pct,
+                    icon_hash: r.icon_hash,
+                    icon_gray_hash: r.icon_gray_hash,
                     emblem: None,
                 }
             })
@@ -5032,6 +5129,9 @@ fn apply_workshop_meta(m: &mut WorkshopMod, wm: &crate::steam::WorkshopItemMeta)
     m.subscribers = wm.subscriptions;
     m.favorited = wm.favorited;
     m.views = wm.views;
+    if wm.time_updated > 0 {
+        m.updated_ts = wm.time_updated;
+    }
     m.updated_label = format_relative_timestamp(wm.time_updated);
     if wm.subscriptions > 0 {
         m.rating = format!("{} subs", format_players(wm.subscriptions));
@@ -5062,6 +5162,12 @@ fn scan_subscribed_workshop_items(appid: u32, ws_dir: &PathBuf) -> Vec<WorkshopM
                 .filter_map(|f| f.metadata().ok().map(|m| m.len()))
                 .sum::<u64>();
             let size_mb = ((bytes / (1024 * 1024)) as u32).max(1);
+            let dir_mtime = fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
             let mut item = WorkshopMod {
                 id: wid,
                 title: format!("Workshop Item #{wid}"),
@@ -5076,7 +5182,12 @@ fn scan_subscribed_workshop_items(appid: u32, ws_dir: &PathBuf) -> Vec<WorkshopM
                 subscribers: 0,
                 favorited: 0,
                 views: 0,
-                updated_label: "—".into(),
+                updated_ts: dir_mtime,
+                updated_label: if dir_mtime > 0 {
+                    format_relative_timestamp(dir_mtime)
+                } else {
+                    "—".into()
+                },
                 installed: true,
                 enabled,
             };
@@ -5181,19 +5292,27 @@ fn spawn_single_art_worker(
                         }
                     }
                     Work::Emblems(job) => {
-                        let items: Vec<(u32, u32, u32, Vec<u8>)> = job
+                        // Prefetch any missing real Steam achievement icons from CDN in parallel waves
+                        let fetch_list: Vec<(String, String, String, bool)> = job
+                            .pending
+                            .iter()
+                            .map(|(_, _, name, ih, igh, _, unlocked)| {
+                                (name.clone(), ih.clone(), igh.clone(), *unlocked)
+                            })
+                            .collect();
+                        prefetch_achievement_icons_parallel(job.appid, &fetch_list);
+                        let items: Vec<(usize, u32, u32, u32, Vec<u8>)> = job
                             .pending
                             .into_iter()
-                            .map(|(id, name, rarity, unlocked)| {
+                            .map(|(slot, id, name, ih, igh, rarity, unlocked)| {
                                 let (w, h, rgba) = decode_achievement_emblem_raw(
-                                    job.appid, id, &name, rarity, unlocked,
+                                    job.appid, id, &name, &ih, &igh, rarity, unlocked,
                                 );
-                                (id, w, h, rgba)
+                                (slot, id, w, h, rgba)
                             })
                             .collect();
                         let _ = ach_tx.send(DecodedEmblemsMsg {
                             appid: job.appid,
-                            seq: job.seq,
                             items,
                         });
                         wake_ui();
@@ -5251,6 +5370,8 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             desc: desc.into(),
             unlocked,
             rarity_pct,
+            icon_hash: String::new(),
+            icon_gray_hash: String::new(),
             emblem: None,
         }
     };
@@ -5298,6 +5419,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
                     size_mb: 4,
                     enabled: true,
                     is_dir: true,
+                    modified_ts: 1_760_000_000,
                     path: PathBuf::from("~/Games/Sekiro/mods/Sekiro_FPS_Unlock_Ultrawide"),
                 },
                 LocalModEntry {
@@ -5306,6 +5428,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
                     size_mb: 148,
                     enabled: false,
                     is_dir: true,
+                    modified_ts: 1_750_000_000,
                     path: PathBuf::from("~/Games/Sekiro/mods/.disabled/Resurrection_Overhaul"),
                 },
             ],
@@ -5385,6 +5508,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
                     subscribers: 184200,
                     favorited: 12400,
                     views: 642000,
+                    updated_ts: 1_755_000_000,
                     updated_label: "2 months ago".into(),
                     installed: true,
                     enabled: true,

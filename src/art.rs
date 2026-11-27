@@ -417,18 +417,109 @@ pub fn decode_achievement_emblem_raw(
     appid: u32,
     id: u32,
     internal_name: &str,
+    icon_hash: &str,
+    icon_gray_hash: &str,
     rarity_pct: f32,
     unlocked: bool,
 ) -> (u32, u32, Vec<u8>) {
-    if let Some(raw) = load_cached_achievement_icon_raw(appid, internal_name, unlocked) {
+    if let Some(raw) =
+        load_cached_achievement_icon_raw(appid, internal_name, icon_hash, icon_gray_hash, unlocked)
+    {
         return raw;
     }
     generate_achievement_emblem_raw(id, rarity_pct, unlocked)
 }
 
+/// Prefetch missing achievement icons directly from Steam's public CDN (or local Steam
+/// librarycache) in parallel waves of 8 — no Steam Web API key required.
+pub fn prefetch_achievement_icons_parallel(appid: u32, items: &[(String, String, String, bool)]) {
+    if cfg!(test) || items.is_empty() {
+        return;
+    }
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let dir = PathBuf::from(&home)
+        .join(".cache/steam-rust/ach_icons")
+        .join(appid.to_string());
+    let _ = fs::create_dir_all(&dir);
+    let libcache = PathBuf::from(&home)
+        .join(".local/share/Steam/appcache/librarycache")
+        .join(appid.to_string());
+
+    let mut cfg = String::new();
+    let mut expected: Vec<PathBuf> = Vec::new();
+    for (internal_name, icon_hash, icon_gray_hash, unlocked) in items {
+        let safe: String = internal_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let suffix = if *unlocked { "on" } else { "off" };
+        let dest = dir.join(format!("{safe}_{suffix}.img"));
+        if dest.is_file() {
+            continue;
+        }
+        let hash = if *unlocked || icon_gray_hash.is_empty() {
+            icon_hash.as_str()
+        } else {
+            icon_gray_hash.as_str()
+        };
+        if hash.is_empty() {
+            continue;
+        }
+        let local_steam = libcache.join(hash);
+        if local_steam.is_file() {
+            let _ = fs::copy(&local_steam, &dest);
+            continue;
+        }
+        let url = format!(
+            "https://shared.fastly.steamstatic.com/community_assets/images/apps/{appid}/{hash}"
+        );
+        cfg.push_str(&format!(
+            "url = \"{url}\"\noutput = \"{}\"\n",
+            dest.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"")
+        ));
+        expected.push(dest);
+    }
+    if expected.is_empty() {
+        return;
+    }
+    if let Ok(mut child) = std::process::Command::new("curl")
+        .args([
+            "-fsSL",
+            "--parallel",
+            "--parallel-max",
+            "8",
+            "--connect-timeout",
+            "4",
+            "--max-time",
+            "8",
+            "-K",
+            "-",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(cfg.as_bytes());
+        }
+        let _ = child.wait();
+    }
+    for p in expected {
+        if fs::metadata(&p).map(|m| m.len() < 128).unwrap_or(false) {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
 fn load_cached_achievement_icon_raw(
     appid: u32,
     internal_name: &str,
+    icon_hash: &str,
+    icon_gray_hash: &str,
     unlocked: bool,
 ) -> Option<(u32, u32, Vec<u8>)> {
     let home = std::env::var_os("HOME")?;
@@ -437,13 +528,30 @@ fn load_cached_achievement_icon_raw(
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .collect();
     let suffix = if unlocked { "on" } else { "off" };
-    let dir = PathBuf::from(home)
+    let dir = PathBuf::from(&home)
         .join(".cache/steam-rust/ach_icons")
         .join(appid.to_string());
     let path = dir.join(format!("{safe}_{suffix}.img"));
     let fallback_path = dir.join(format!("{safe}_on.img"));
+    let hash = if unlocked || icon_gray_hash.is_empty() {
+        icon_hash
+    } else {
+        icon_gray_hash
+    };
+    let libcache_path = if !hash.is_empty() {
+        Some(
+            PathBuf::from(&home)
+                .join(".local/share/Steam/appcache/librarycache")
+                .join(appid.to_string())
+                .join(hash),
+        )
+    } else {
+        None
+    };
     let chosen = if path.is_file() {
         path
+    } else if libcache_path.as_ref().is_some_and(|p| p.is_file()) {
+        libcache_path.unwrap()
     } else if fallback_path.is_file() {
         fallback_path
     } else {
@@ -462,9 +570,9 @@ fn load_cached_achievement_icon_raw(
 }
 
 /// Load a real Steam achievement icon from `~/.cache/steam-rust/ach_icons/<appid>/<name>.img`
-/// if downloaded via `ISteamUserStats/GetSchemaForGame/v2/`.
+/// or Steam's local `librarycache`.
 pub fn load_cached_achievement_icon(appid: u32, internal_name: &str, unlocked: bool) -> Option<Pixels> {
-    let (w, h, rgba) = load_cached_achievement_icon_raw(appid, internal_name, unlocked)?;
+    let (w, h, rgba) = load_cached_achievement_icon_raw(appid, internal_name, "", "", unlocked)?;
     let p = Pixels::new();
     p.set(w, h, rgba);
     Some(p)

@@ -41,6 +41,8 @@ pub struct RawAchievement {
     pub desc: String,
     pub unlocked: bool,
     pub rarity_pct: f32,
+    pub icon_hash: String,
+    pub icon_gray_hash: String,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +52,7 @@ pub struct LocalModEntry {
     pub size_mb: u32,
     pub enabled: bool,
     pub is_dir: bool,
+    pub modified_ts: u64,
     pub path: PathBuf,
 }
 
@@ -1062,7 +1065,7 @@ fn pe_has_steamstub(path: &Path) -> bool {
 }
 
 /// Parse Valve's local binary `UserGameStatsSchema_<appid>.bin` + `UserGameStats_<uid>_<appid>.bin`
-/// to extract real achievement names, English titles/descriptions, and unlock status offline!
+/// to extract real achievement names, English titles/descriptions, icon hashes, and exact unlock status offline.
 pub fn load_local_achievements(appid: u32, account_id32: Option<u32>) -> Vec<RawAchievement> {
     let stats_dir = steam_root().join("appcache/stats");
     let schema_path = stats_dir.join(format!("UserGameStatsSchema_{appid}.bin"));
@@ -1070,27 +1073,30 @@ pub fn load_local_achievements(appid: u32, account_id32: Option<u32>) -> Vec<Raw
         return Vec::new();
     };
 
-    let unlocked_bits = account_id32
+    let (stat_masks, timed_bits) = account_id32
         .map(|uid| stats_dir.join(format!("UserGameStats_{uid}_{appid}.bin")))
         .and_then(|p| fs::read(p).ok())
-        .map(|b| extract_unlocked_stat_ids(&b))
+        .map(|b| extract_user_stat_progress(&b))
         .unwrap_or_default();
 
-    parse_schema_achievements(&bytes, &unlocked_bits)
+    parse_schema_achievements(&bytes, &stat_masks, &timed_bits)
 }
 
-fn extract_unlocked_stat_ids(bytes: &[u8]) -> HashMap<u32, u32> {
+pub fn extract_user_stat_progress(bytes: &[u8]) -> (HashMap<u32, u32>, HashSet<(u32, u32)>) {
     let mut pos = 0usize;
-    let mut map = HashMap::new();
-    parse_bkv_stats_values(bytes, &mut pos, None, &mut map);
-    map
+    let mut masks = HashMap::new();
+    let mut timed = HashSet::new();
+    parse_bkv_stats_values(bytes, &mut pos, None, false, &mut masks, &mut timed);
+    (masks, timed)
 }
 
 fn parse_bkv_stats_values(
     b: &[u8],
     pos: &mut usize,
-    parent_key: Option<&str>,
-    out: &mut HashMap<u32, u32>,
+    stat_id: Option<u32>,
+    in_ach_times: bool,
+    masks: &mut HashMap<u32, u32>,
+    timed: &mut HashSet<(u32, u32)>,
 ) {
     while *pos < b.len() {
         let ty = b[*pos];
@@ -1102,7 +1108,14 @@ fn parse_bkv_stats_values(
             break;
         };
         match ty {
-            0x00 => parse_bkv_stats_values(b, pos, Some(&key), out),
+            0x00 => {
+                if key.eq_ignore_ascii_case("AchievementTimes") {
+                    parse_bkv_stats_values(b, pos, stat_id, true, masks, timed);
+                } else {
+                    let next_sid = key.parse::<u32>().ok().or(stat_id);
+                    parse_bkv_stats_values(b, pos, next_sid, false, masks, timed);
+                }
+            }
             0x01 => {
                 let _ = read_cstr(b, pos);
             }
@@ -1110,14 +1123,22 @@ fn parse_bkv_stats_values(
                 if *pos + 4 <= b.len() {
                     let val = u32::from_le_bytes([b[*pos], b[*pos + 1], b[*pos + 2], b[*pos + 3]]);
                     *pos += 4;
-                    if key == "data" {
-                        if let Some(pk) = parent_key.and_then(|k| k.parse::<u32>().ok()) {
-                            out.insert(pk, val);
+                    if in_ach_times && val > 0 {
+                        if let (Some(sid), Ok(bit)) = (stat_id, key.parse::<u32>()) {
+                            timed.insert((sid, bit));
+                        }
+                    } else if key == "data" {
+                        if let Some(sid) = stat_id {
+                            masks.insert(sid, val);
                         }
                     }
                 } else {
                     break;
                 }
+            }
+            // Float (4 bytes) — must be skipped cleanly or subsequent achievement stats are lost!
+            0x03 => {
+                *pos = (*pos + 4).min(b.len());
             }
             0x07 => {
                 *pos = (*pos + 8).min(b.len());
@@ -1127,7 +1148,11 @@ fn parse_bkv_stats_values(
     }
 }
 
-fn parse_schema_achievements(bytes: &[u8], stat_values: &HashMap<u32, u32>) -> Vec<RawAchievement> {
+pub fn parse_schema_achievements(
+    bytes: &[u8],
+    stat_values: &HashMap<u32, u32>,
+    timed_bits: &HashSet<(u32, u32)>,
+) -> Vec<RawAchievement> {
     #[derive(Default)]
     struct Node {
         strs: HashMap<String, String>,
@@ -1165,6 +1190,9 @@ fn parse_schema_achievements(bytes: &[u8], stat_values: &HashMap<u32, u32>) -> V
                         break;
                     }
                 }
+                0x03 => {
+                    *pos = (*pos + 4).min(b.len());
+                }
                 0x07 => {
                     *pos = (*pos + 8).min(b.len());
                 }
@@ -1181,25 +1209,43 @@ fn parse_schema_achievements(bytes: &[u8], stat_values: &HashMap<u32, u32>) -> V
     fn collect_bits(
         node: &Node,
         stat_id: Option<u32>,
+        in_stats: bool,
         stat_values: &HashMap<u32, u32>,
+        timed_bits: &HashSet<(u32, u32)>,
         out: &mut Vec<RawAchievement>,
     ) {
         for (k, child) in &node.kids {
-            if k.eq_ignore_ascii_case("bits") {
-                for (_, bit_node) in &child.kids {
+            if k.eq_ignore_ascii_case("stats") {
+                collect_bits(child, None, true, stat_values, timed_bits, out);
+            } else if k.eq_ignore_ascii_case("bits") {
+                for (bit_key, bit_node) in &child.kids {
                     let internal = bit_node
                         .strs
                         .get("name")
                         .cloned()
                         .unwrap_or_default();
-                    let bit_num = bit_node.u32s.get("bit").copied().unwrap_or(0);
+                    // Valve stores the bit index either as a `bit` u32 OR as the child key ("0".."31")!
+                    let bit_num = bit_node
+                        .u32s
+                        .get("bit")
+                        .copied()
+                        .or_else(|| bit_key.parse::<u32>().ok())
+                        .unwrap_or(0);
                     let mut title = String::new();
                     let mut desc = String::new();
+                    let mut icon_hash = String::new();
+                    let mut icon_gray_hash = String::new();
                     if let Some((_, disp)) = bit_node
                         .kids
                         .iter()
                         .find(|(dk, _)| dk.eq_ignore_ascii_case("display"))
                     {
+                        if let Some(ic) = disp.strs.get("icon") {
+                            icon_hash = ic.clone();
+                        }
+                        if let Some(ig) = disp.strs.get("icon_gray") {
+                            icon_gray_hash = ig.clone();
+                        }
                         if let Some((_, nm)) = disp
                             .kids
                             .iter()
@@ -1211,6 +1257,8 @@ fn parse_schema_achievements(bytes: &[u8], stat_values: &HashMap<u32, u32>) -> V
                                 .cloned()
                                 .or_else(|| nm.strs.values().next().cloned())
                                 .unwrap_or_default();
+                        } else if let Some(nm_str) = disp.strs.get("name") {
+                            title = nm_str.clone();
                         }
                         if let Some((_, ds)) = disp
                             .kids
@@ -1223,14 +1271,22 @@ fn parse_schema_achievements(bytes: &[u8], stat_values: &HashMap<u32, u32>) -> V
                                 .cloned()
                                 .or_else(|| ds.strs.values().next().cloned())
                                 .unwrap_or_default();
+                        } else if let Some(ds_str) = disp.strs.get("desc") {
+                            desc = ds_str.clone();
                         }
                     }
                     if !title.is_empty() {
-                        let mask = stat_id
-                            .and_then(|sid| stat_values.get(&sid))
-                            .copied()
-                            .unwrap_or(0);
-                        let unlocked = (mask & (1u32 << (bit_num.min(31)))) != 0;
+                        let unlocked = match stat_id {
+                            Some(sid) => {
+                                let by_time = timed_bits.contains(&(sid, bit_num));
+                                let by_mask = stat_values
+                                    .get(&sid)
+                                    .map(|&m| (m & (1u32 << bit_num.min(31))) != 0)
+                                    .unwrap_or(false);
+                                by_time || by_mask
+                            }
+                            None => false,
+                        };
                         // Deterministic default rarity until live API global rarity updates it
                         let hash_rarity = 6.0 + ((out.len() as u32 * 13 + 7) % 62) as f32;
                         out.push(RawAchievement {
@@ -1243,17 +1299,30 @@ fn parse_schema_achievements(bytes: &[u8], stat_values: &HashMap<u32, u32>) -> V
                             },
                             unlocked,
                             rarity_pct: hash_rarity,
+                            icon_hash,
+                            icon_gray_hash,
                         });
                     }
                 }
             } else {
-                let next_sid = k.parse::<u32>().ok().or(stat_id);
-                collect_bits(child, next_sid, stat_values, out);
+                // Only treat numeric keys directly inside `"stats"` (or explicit `"id"` u32) as stat_id;
+                // never confuse the top-level `<appid>` key with a stat ID.
+                let next_sid = if in_stats {
+                    child
+                        .u32s
+                        .get("id")
+                        .copied()
+                        .or_else(|| k.parse::<u32>().ok())
+                        .or(stat_id)
+                } else {
+                    stat_id
+                };
+                collect_bits(child, next_sid, in_stats, stat_values, timed_bits, out);
             }
         }
     }
 
-    collect_bits(&root, None, stat_values, &mut out);
+    collect_bits(&root, None, false, stat_values, timed_bits, &mut out);
     out
 }
 
@@ -1279,6 +1348,15 @@ pub fn scan_local_mods(mods_dir: &Path) -> Vec<LocalModEntry> {
     let mut entries = Vec::new();
     let mut next_id = 10_000u64;
 
+    let mtime_secs = |p: &Path| -> u64 {
+        fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    };
+
     // 1. Enabled mods in `<mods_dir>`
     if let Ok(rd) = fs::read_dir(mods_dir) {
         for e in rd.flatten() {
@@ -1290,12 +1368,14 @@ pub fn scan_local_mods(mods_dir: &Path) -> Vec<LocalModEntry> {
             let p = e.path();
             let is_dir = p.is_dir();
             let size_mb = compute_size_mb(&p);
+            let modified_ts = mtime_secs(&p);
             entries.push(LocalModEntry {
                 id: next_id,
                 name: name.to_string(),
                 size_mb,
                 enabled: true,
                 is_dir,
+                modified_ts,
                 path: p,
             });
             next_id += 1;
@@ -1314,12 +1394,14 @@ pub fn scan_local_mods(mods_dir: &Path) -> Vec<LocalModEntry> {
             let p = e.path();
             let is_dir = p.is_dir();
             let size_mb = compute_size_mb(&p);
+            let modified_ts = mtime_secs(&p);
             entries.push(LocalModEntry {
                 id: next_id,
                 name: name.to_string(),
                 size_mb,
                 enabled: false,
                 is_dir,
+                modified_ts,
                 path: p,
             });
             next_id += 1;
@@ -3942,6 +4024,8 @@ fn fetch_steam_api_achievements(
             desc,
             unlocked,
             rarity_pct: 50.0,
+            icon_hash: String::new(),
+            icon_gray_hash: String::new(),
         });
     }
     out

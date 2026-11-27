@@ -121,7 +121,6 @@ pub mod palette {
 
     // 4-Tier Achievement Rarity Accents
     pub const RARITY_MYTHIC_GOLD: Color = rgb(255, 204, 56);
-    pub const RARITY_MYTHIC_BG: Color = rgba(255, 204, 56, 32);
     pub const RARITY_EPIC_VIOLET: Color = rgb(196, 118, 255);
     pub const RARITY_EPIC_BG: Color = rgba(196, 118, 255, 30);
     pub const RARITY_RARE_CYAN: Color = rgb(56, 198, 248);
