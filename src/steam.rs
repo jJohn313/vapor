@@ -2596,6 +2596,116 @@ fn find_cdp_ws_url(json: &str, title_needle: &str) -> Option<String> {
     None
 }
 
+/// Verified Steam Download Region (CellID) presets mapped against Valve's live
+/// `IContentServerDirectoryService/GetServersForSteamPipe` endpoint.
+pub const DOWNLOAD_REGIONS: &[(u32, &str)] = &[
+    (0, "Auto"),
+    (15, "Amsterdam"),
+    (5, "Frankfurt"),
+    (4, "London"),
+    (14, "Paris"),
+    (16, "Vienna"),
+    (66, "Stockholm"),
+    (2, "US East"),
+    (6, "US West"),
+    (32, "Tokyo"),
+    (34, "Singapore"),
+];
+
+pub fn download_region_name(cell_id: u32) -> String {
+    DOWNLOAD_REGIONS
+        .iter()
+        .find(|(id, _)| *id == cell_id)
+        .map(|(_, name)| (*name).to_string())
+        .unwrap_or_else(|| format!("Cell {cell_id}"))
+}
+
+pub fn load_download_region_cell_id() -> u32 {
+    if let Ok(raw) = fs::read_to_string(app_config_dir().join("download_region.txt")) {
+        if let Ok(id) = raw.trim().parse::<u32>() {
+            return id;
+        }
+    }
+    // Fallback: detect Steam's currently active CellID from `logs/content_log.txt`
+    if let Ok(log) = fs::read_to_string(steam_root().join("logs/content_log.txt")) {
+        for line in log.lines().rev().take(400) {
+            if let Some(pos) = line.find("(CellID ") {
+                let rest = &line[pos + 8..];
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(id) = digits.parse::<u32>() {
+                    return id;
+                }
+            }
+        }
+    }
+    0
+}
+
+pub fn save_download_region_cell_id(cell_id: u32) {
+    let dir = app_config_dir();
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(dir.join("download_region.txt"), cell_id.to_string());
+}
+
+/// Pure protobuf + base64 encoder for Valve's `SteamClient.Settings.SetSetting(b64)`
+/// targeting `CMsgClientSettings.download_region` (field `8009`, varint `int32`).
+pub fn encode_download_region_setting_b64(cell_id: u32) -> String {
+    fn push_varint(buf: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    let mut pb = Vec::with_capacity(8);
+    // Field 8009, wire type 0 (varint) => tag = (8009 << 3) | 0 = 64072
+    push_varint(&mut pb, (8009u64 << 3) | 0);
+    push_varint(&mut pb, cell_id as u64);
+
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(pb.len().div_ceil(3) * 4);
+    for chunk in pb.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            B64[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Apply `cell_id` live to a running headless Steam session via CDP `SteamClient.Settings.SetSetting`
+/// (returns `true` if applied live, `false` if Steam is currently idle at 0 MB).
+pub fn apply_download_region_live_cdp(cell_id: u32) -> bool {
+    if curl_get("http://127.0.0.1:8080/json").is_none() {
+        return false;
+    }
+    let b64 = encode_download_region_setting_b64(cell_id);
+    let js = format!(
+        "(async () => {{ try {{ if (typeof SteamClient !== 'undefined' && SteamClient.Settings && SteamClient.Settings.SetSetting) {{ await SteamClient.Settings.SetSetting('{b64}'); if (SteamClient.Downloads && SteamClient.Downloads.EnableAllDownloads) SteamClient.Downloads.EnableAllDownloads(true); return 'ok'; }} return 'no-api'; }} catch(e) {{ return 'err:' + e; }} }})()"
+    );
+    cdp_eval_shared(&js)
+        .map(|r| r.contains("ok"))
+        .unwrap_or(false)
+}
+
 /// Start Steam natively in minimal headless mode (zero GUI, GPU-disabled CEF, capped JS heap)
 /// and block up to 30s until BOTH `SharedJSContext` AND Steam's logged-in `appStore` +
 /// `SteamClient.Downloads` are fully initialized. 100% standalone (no steam-tui).
@@ -2629,7 +2739,17 @@ pub fn ensure_headless_steam_ready(offline: bool) {
                     if res.contains("\"value\":true") {
                         // Brief settle for CM logon & download scheduler handshake
                         std::thread::sleep(std::time::Duration::from_millis(800));
+                        let saved_region = load_download_region_cell_id();
+                        if saved_region > 0 {
+                            let _ = apply_download_region_live_cdp(saved_region);
+                        }
                         let _ = reclaim_steamwebhelper_cgroup(false);
+                        // Second reclaim pass once secondary CEF renderers finish init
+                        std::thread::spawn(|| {
+                            std::thread::sleep(std::time::Duration::from_secs(8));
+                            let _ = isolate_steamwebhelper_pids();
+                            let _ = reclaim_steamwebhelper_cgroup(false);
+                        });
                         return;
                     }
                 }

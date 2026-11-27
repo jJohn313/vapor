@@ -143,8 +143,28 @@ pub fn top_strip(s: &AppState) -> Option<El> {
             );
         }
 
-        // Vector SVG Pause / Resume button + Vector Close button
+        // Live CDN Download Region pill (1-click opens region switcher without interrupting download)
+        let region_lbl = s.download_region_label();
         dl_row = dl_row
+            .child(
+                row()
+                    .key("dl-region-pill")
+                    .px(9.0)
+                    .py(5.0)
+                    .gap(5.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(palette::HOVER_WHITE)
+                    .border(1.0, palette::HAIRLINE_SOFT)
+                    .hover(gp.accent_soft)
+                    .on_press(|s: &mut AppState| s.account_modal_open = true)
+                    .child(svg(&icons::GLOBE, 10.0, gp.primary))
+                    .child(
+                        text(region_lbl)
+                            .font(typo::MONO_SM)
+                            .color(palette::TEXT_SECONDARY),
+                    ),
+            )
             .child(
                 row()
                     .key("dl-pause-resume")

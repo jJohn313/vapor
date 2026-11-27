@@ -529,11 +529,78 @@ fn account_auth_modal(s: &AppState, gp: GamePalette) -> El {
                 ),
         );
 
+    // Compact Download Region (CDN) Switcher — applies live via CDP without restarting Steam
+    let mut region_row1 = row().w_full().gap(6.0).center_y();
+    let mut region_row2 = row().w_full().gap(6.0).center_y();
+    for (idx, &(cid, rname)) in AppState::available_download_regions().iter().enumerate() {
+        let active = s.download_region_cell_id == cid;
+        let pill = row()
+            .key(format!("dl-reg-{cid}"))
+            .px(9.0)
+            .py(4.0)
+            .radius(6.0)
+            .fill(if active {
+                gp.primary.alpha(0.20)
+            } else {
+                rgba(255, 255, 255, 7)
+            })
+            .border(
+                1.0,
+                if active {
+                    gp.accent_border
+                } else {
+                    palette::HAIRLINE_SOFT
+                },
+            )
+            .hover(gp.accent_soft)
+            .on_press(move |s: &mut AppState| s.set_download_region(cid))
+            .child(
+                text(rname)
+                    .font(typo::MONO_SM)
+                    .color(if active {
+                        gp.primary
+                    } else {
+                        palette::TEXT_SECONDARY
+                    }),
+            );
+        if idx < 6 {
+            region_row1 = region_row1.child(pill);
+        } else {
+            region_row2 = region_row2.child(pill);
+        }
+    }
+
+    let region_section = col()
+        .w_full()
+        .gap(7.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    text("DOWNLOAD REGION (CDN)")
+                        .font(typo::LABEL)
+                        .color(palette::TEXT_SECONDARY),
+                )
+                .child(
+                    text(format!(
+                        "Active: {} (Cell {}) · Live CDP switch",
+                        s.download_region_label(),
+                        s.download_region_cell_id
+                    ))
+                    .font(typo::MONO_SM)
+                    .color(gp.primary),
+                ),
+        )
+        .child(region_row1)
+        .child(region_row2);
+
     let modal = col()
         .key("account-modal-card")
         .w(620.0)
         .padding(24.0)
-        .gap(16.0)
+        .gap(15.0)
         .radius(16.0)
         .fill(gp.bg_deep.alpha(0.95))
         .border(1.0, gp.accent_border)
@@ -542,6 +609,8 @@ fn account_auth_modal(s: &AppState, gp: GamePalette) -> El {
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
         .child(accounts_col)
         .child(account_actions)
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        .child(region_section)
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
         .child(api_section);
 

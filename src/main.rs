@@ -767,6 +767,11 @@ mod tests {
         assert!(steam::account_switch_required(Some(&primary), &alt_a));
         assert!(steam::account_switch_required(Some(&alt_a), &alt_b));
         assert!(steam::account_switch_required(None, &primary));
+
+        // Verify Valve protobuf + base64 encoder for Download Region (field 8009 = CellID 15 Amsterdam)
+        // Tag (8009 << 3) | 0 = 64072 -> varint [0xC8, 0xF4, 0x03], value 15 -> [0x0F] -> base64 "yPQDDw=="
+        assert_eq!(steam::encode_download_region_setting_b64(15), "yPQDDw==");
+        assert_eq!(steam::encode_download_region_setting_b64(5), "yPQDBQ==");
     }
 
     #[test]

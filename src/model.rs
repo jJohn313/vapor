@@ -29,23 +29,24 @@ use crate::mod_manager::{
     save_custom_mod_roots, scan_game_local_mods, toggle_managed_local_mod,
 };
 use crate::steam::{
-    CachedStoreMeta, CloudStateRaw, CloudSyncReport, GameDlcEntry, InstallDriveOption,
-    LaunchContext, LiveDownloadTelemetry, LocalModEntry, OrphanBloatEntry, OwnedGameStub,
-    SteamAccount, UserGameOverride, WorkshopSyncEvent,
-    delete_orphan_dir, discover_install_drives, discover_proton_runtimes,
-    dispatch_real_download, dispatch_real_game_launch, dispatch_real_uninstall,
-    dispatch_toggle_dlc, ensure_steam_library_skeleton, fetch_live_steam_telemetry,
-    format_relative_timestamp, home_dir, inspect_install_binary_and_ac,
-    inspect_steam_cloud_and_saves, install_workshop_mod_real, is_game_or_launcher_alive,
-    launch_official_steam_add_account, launch_official_steam_login, list_game_executables,
-    load_appinfo_dlc_catalog, load_awacy_anticheat_map, load_cached_workshop_details,
+    CachedStoreMeta, CloudStateRaw, CloudSyncReport, DOWNLOAD_REGIONS, GameDlcEntry,
+    InstallDriveOption, LaunchContext, LiveDownloadTelemetry, LocalModEntry, OrphanBloatEntry,
+    OwnedGameStub, SteamAccount, UserGameOverride, WorkshopSyncEvent,
+    apply_download_region_live_cdp, delete_orphan_dir, discover_install_drives,
+    discover_proton_runtimes, dispatch_real_download, dispatch_real_game_launch,
+    dispatch_real_uninstall, dispatch_toggle_dlc, download_region_name,
+    ensure_steam_library_skeleton, fetch_live_steam_telemetry, format_relative_timestamp,
+    home_dir, inspect_install_binary_and_ac, inspect_steam_cloud_and_saves,
+    install_workshop_mod_real, is_game_or_launcher_alive, launch_official_steam_add_account,
+    launch_official_steam_login, list_game_executables, load_appinfo_dlc_catalog,
+    load_awacy_anticheat_map, load_cached_workshop_details, load_download_region_cell_id,
     load_goldberg_unlocked_achievements, load_local_achievements, load_local_app_configs,
     load_owned_games_catalog_ext, load_owned_games_for_account, load_owned_package_appids,
     load_primary_steamid64, load_steam_accounts, load_user_overrides,
     measure_game_linux_disk_bloat, open_path_or_url, pause_or_stop_download_on_steam,
     poll_live_download_telemetry, query_gpu_vram_mb, read_config_key, read_disabled_dlcs_for_app,
-    read_game_crash_log_tail, save_config_keys, save_primary_steamid64, save_user_overrides,
-    scan_installed_manifests, scan_orphaned_linux_bloat, shutdown_steam_reclaim_vram,
+    read_game_crash_log_tail, save_config_keys, save_download_region_cell_id,
+    save_primary_steamid64, save_user_overrides, scan_installed_manifests, scan_orphaned_linux_bloat, shutdown_steam_reclaim_vram,
     snapshot_active_steam_account_catalog, snapshot_save_directory,
     stop_active_session_and_reclaim, switch_steam_autologin_on_disk, sync_awacy_if_stale,
     sync_workshop_subscriptions_headless, toggle_workshop_mod_on_disk, trigger_steam_cloud_push,
@@ -874,6 +875,7 @@ pub struct AppState {
     pub filter: FilterMode,
     pub search: TextEdit,
     pub offline_mode: bool,
+    pub download_region_cell_id: u32,
     pub downloads_paused: bool,
     pub download_queue: VecDeque<DownloadJob>,
     pub active_session: Option<ActiveSession>,
@@ -1127,6 +1129,7 @@ impl AppState {
             filter: FilterMode::All,
             search: TextEdit::new(""),
             offline_mode: offline_default,
+            download_region_cell_id: load_download_region_cell_id(),
             downloads_paused: false,
             download_queue: VecDeque::new(),
             active_session: None,
@@ -2981,6 +2984,31 @@ impl AppState {
                 "Queued {title} (#{pos} in queue — will auto-switch account on handoff)"
             ));
         }
+    }
+
+    pub fn set_download_region(&mut self, cell_id: u32) {
+        self.download_region_cell_id = cell_id;
+        save_download_region_cell_id(cell_id);
+        let name = download_region_name(cell_id);
+        if !cfg!(test) {
+            std::thread::spawn(move || {
+                let _ = apply_download_region_live_cdp(cell_id);
+            });
+        }
+        let suffix = if self.download_queue.is_empty() {
+            "saved for next download"
+        } else {
+            "applied live to active Steam session"
+        };
+        self.toast(format!("Download region set to {name} (Cell {cell_id}) — {suffix}"));
+    }
+
+    pub fn download_region_label(&self) -> String {
+        download_region_name(self.download_region_cell_id)
+    }
+
+    pub fn available_download_regions() -> &'static [(u32, &'static str)] {
+        DOWNLOAD_REGIONS
     }
 
     pub fn toggle_pause_downloads(&mut self) {
@@ -5460,10 +5488,15 @@ fn build_real_library(
             let cfgs = load_local_app_configs(Some(acc.account_id32));
             let cat = load_owned_games_for_account(acc.steamid64, is_primary, force_owned_refresh);
             let mut owned_set: HashSet<u32> = cat.iter().map(|g| g.appid).collect();
-            for &aid in cfgs.keys() {
-                owned_set.insert(aid);
+            for (&aid, cfg) in &cfgs {
+                // Only count per-user `localconfig.vdf` playtime (not global `config.vdf` CompatToolMapping!)
+                if cfg.playtime_mins > 0 {
+                    owned_set.insert(aid);
+                }
             }
-            if acc.most_recent {
+            // Only fall back to shared `appcache/packageinfo.vdf` when an account has no dedicated
+            // per-account catalog yet (otherwise shared packageinfo bleeds alt appids onto Primary).
+            if acc.most_recent && cat.is_empty() {
                 for &aid in owned_package_appids {
                     owned_set.insert(aid);
                 }
