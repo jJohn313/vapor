@@ -1888,7 +1888,11 @@ pub fn load_owned_games_for_account(
             .unwrap_or(true);
 
     if let Ok(raw) = fs::read_to_string(&per_acc_path) {
-        for stub in parse_owned_cache_json(&raw) {
+        let mut cached = parse_get_owned_games_api(&raw);
+        if cached.is_empty() {
+            cached = parse_owned_cache_json(&raw);
+        }
+        for stub in cached {
             if !is_filtered_tool(&stub.name) {
                 by_id.entry(stub.appid).or_insert(stub);
             }
@@ -1929,6 +1933,15 @@ pub fn load_owned_games_for_account(
     let mut out: Vec<OwnedGameStub> = by_id.into_values().collect();
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     out
+}
+
+#[cfg(test)]
+pub fn parse_account_apps_json_for_test(raw: &str) -> Vec<OwnedGameStub> {
+    let mut cached = parse_get_owned_games_api(raw);
+    if cached.is_empty() {
+        cached = parse_owned_cache_json(raw);
+    }
+    cached
 }
 
 /// Snapshot owned appids from `appcache/packageinfo.vdf` + `appinfo.vdf` names into
@@ -2869,8 +2882,14 @@ pub fn launch_official_steam_login(on_finished: impl FnOnce() + Send + 'static) 
             }
         }
         if appeared {
-            while has_steam_gui() {
+            let mut absent_secs = 0u32;
+            while absent_secs < 6 {
                 std::thread::sleep(std::time::Duration::from_secs(1));
+                if has_steam_gui() {
+                    absent_secs = 0;
+                } else {
+                    absent_secs += 1;
+                }
             }
         }
         shutdown_steam_reclaim_vram();
@@ -2936,8 +2955,14 @@ pub fn launch_official_steam_add_account(
             }
         }
         if appeared {
-            while has_steam_gui() {
+            let mut absent_secs = 0u32;
+            while absent_secs < 6 {
                 std::thread::sleep(std::time::Duration::from_secs(1));
+                if has_steam_gui() {
+                    absent_secs = 0;
+                } else {
+                    absent_secs += 1;
+                }
             }
         }
         shutdown_steam_reclaim_vram();

@@ -747,6 +747,13 @@ mod tests {
 
         let add_mode = steam::patch_loginusers_most_recent(loginusers, None);
         assert!(!add_mode.contains("\"MostRecent\"\t\t\"1\""));
+
+        // Verify per-account array JSON format parses S.T.A.L.K.E.R. 2 cleanly (no schema mismatch!)
+        let arr_json = "[\n  {\"appid\":1643320,\"name\":\"S.T.A.L.K.E.R. 2: Heart of Chornobyl\",\"playtime_forever\":1356}\n]";
+        let parsed = steam::parse_account_apps_json_for_test(arr_json);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].appid, 1643320);
+        assert_eq!(parsed[0].playtime_mins, 1356);
     }
 
     #[test]

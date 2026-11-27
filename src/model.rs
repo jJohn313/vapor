@@ -2326,6 +2326,7 @@ impl AppState {
 
     pub fn filtered_indices(&self) -> Vec<usize> {
         let q = self.search.text.trim().to_lowercase();
+        let q_alnum: String = q.chars().filter(|c| c.is_alphanumeric()).collect();
         self.games
             .iter()
             .enumerate()
@@ -2334,7 +2335,29 @@ impl AppState {
                 FilterMode::Installed => g.is_installed(),
                 FilterMode::Unplayed => g.hours_played < 0.2,
             })
-            .filter(|(_, g)| q.is_empty() || g.title.to_lowercase().contains(&q))
+            .filter(|(_, g)| {
+                if q.is_empty() {
+                    return true;
+                }
+                if g.title.to_lowercase().contains(&q) {
+                    return true;
+                }
+                if !q_alnum.is_empty() {
+                    let title_alnum: String = g
+                        .title
+                        .to_lowercase()
+                        .chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .collect();
+                    if title_alnum.contains(&q_alnum) {
+                        return true;
+                    }
+                }
+                g.is_alt_owned
+                    && g.owner_persona
+                        .as_deref()
+                        .is_some_and(|p| p.to_lowercase().contains(&q))
+            })
             .map(|(i, _)| i)
             .collect()
     }
