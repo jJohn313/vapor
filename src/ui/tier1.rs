@@ -275,6 +275,25 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
         .child(spacer())
         .child(
             row()
+                .key("btn-add-non-steam")
+                .px(8.0)
+                .py(4.0)
+                .gap(5.0)
+                .center_y()
+                .radius(6.0)
+                .fill(gp.accent_soft)
+                .border(1.0, gp.accent_border)
+                .hover(gp.primary.alpha(0.28))
+                .on_press(|s: &mut AppState| s.open_add_game_modal())
+                .child(svg(&icons::PLUS, 10.0, gp.primary))
+                .child(
+                    text("Add")
+                        .font(typo::MONO_SM)
+                        .color(gp.primary),
+                ),
+        )
+        .child(
+            row()
                 .key("btn-storage-hygiene")
                 .px(8.0)
                 .py(4.0)
@@ -287,7 +306,7 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
                 .on_press(|s: &mut AppState| s.open_storage_hygiene())
                 .child(svg(&icons::TRASH, 10.0, palette::TEXT_SECONDARY))
                 .child(
-                    text("Clean Cache")
+                    text("Clean")
                         .font(typo::MONO_SM)
                         .color(palette::TEXT_SECONDARY),
                 ),
@@ -440,11 +459,11 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                 .pin(None, Some(18.0), Some(24.0), None)
                 .gap(8.0)
                 .center_y();
-            if game.is_alt_owned {
-                if let Some(owner) = &game.owner_persona {
-                    pills = pills.child(
+            if game.is_non_steam {
+                pills = pills
+                    .child(
                         row()
-                            .key("hero-alt-owner-pill")
+                            .key("hero-non-steam-pill")
                             .px(10.0)
                             .py(4.0)
                             .radius(999.0)
@@ -453,47 +472,87 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                             .backdrop_blur(12.0)
                             .gap(6.0)
                             .center_y()
-                            .hover(gp.primary.alpha(0.3))
-                            .on_press(|s: &mut AppState| s.account_modal_open = true)
-                            .child(svg(&icons::USER, 10.0, gp.primary))
+                            .child(svg(&icons::SPARKLE, 10.0, gp.primary))
                             .child(
-                                text(format!("Account: {owner}"))
+                                text(if game.from_steam_shortcuts {
+                                    "Steam Shortcut"
+                                } else {
+                                    "Non-Steam"
+                                })
+                                .font(typo::MONO_SM)
+                                .color(gp.primary),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .px(10.0)
+                            .py(4.0)
+                            .radius(999.0)
+                            .fill(gp.glass_strong)
+                            .backdrop_blur(12.0)
+                            .child(
+                                text(game.runtime.clone())
                                     .font(typo::MONO_SM)
-                                    .color(gp.primary),
+                                    .color(palette::TEXT_SECONDARY),
                             ),
                     );
+                pills
+            } else {
+                if game.is_alt_owned {
+                    if let Some(owner) = &game.owner_persona {
+                        pills = pills.child(
+                            row()
+                                .key("hero-alt-owner-pill")
+                                .px(10.0)
+                                .py(4.0)
+                                .radius(999.0)
+                                .fill(gp.accent_soft)
+                                .border(1.0, gp.accent_border)
+                                .backdrop_blur(12.0)
+                                .gap(6.0)
+                                .center_y()
+                                .hover(gp.primary.alpha(0.3))
+                                .on_press(|s: &mut AppState| s.account_modal_open = true)
+                                .child(svg(&icons::USER, 10.0, gp.primary))
+                                .child(
+                                    text(format!("Account: {owner}"))
+                                        .font(typo::MONO_SM)
+                                        .color(gp.primary),
+                                ),
+                        );
+                    }
                 }
+                pills
+                    .child(
+                        row()
+                            .px(10.0)
+                            .py(4.0)
+                            .radius(999.0)
+                            .fill(gp.glass_strong)
+                            .backdrop_blur(12.0)
+                            .gap(6.0)
+                            .center_y()
+                            .child(svg(&icons::DOT, 8.0, palette::PLAYABLE_GREEN))
+                            .child(
+                                text(format!("{} In-Game", format_players(game.live_players)))
+                                    .font(typo::MONO_SM)
+                                    .color(palette::TEXT),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .px(10.0)
+                            .py(4.0)
+                            .radius(999.0)
+                            .fill(gp.glass_strong)
+                            .backdrop_blur(12.0)
+                            .child(
+                                text(format!("AppID {}", game.appid))
+                                    .font(typo::MONO_SM)
+                                    .color(palette::TEXT_SECONDARY),
+                            ),
+                    )
             }
-            pills
-                .child(
-                    row()
-                        .px(10.0)
-                        .py(4.0)
-                        .radius(999.0)
-                        .fill(gp.glass_strong)
-                        .backdrop_blur(12.0)
-                        .gap(6.0)
-                        .center_y()
-                        .child(svg(&icons::DOT, 8.0, palette::PLAYABLE_GREEN))
-                        .child(
-                            text(format!("{} In-Game", format_players(game.live_players)))
-                                .font(typo::MONO_SM)
-                                .color(palette::TEXT),
-                        ),
-                )
-                .child(
-                    row()
-                        .px(10.0)
-                        .py(4.0)
-                        .radius(999.0)
-                        .fill(gp.glass_strong)
-                        .backdrop_blur(12.0)
-                        .child(
-                            text(format!("AppID {}", game.appid))
-                                .font(typo::MONO_SM)
-                                .color(palette::TEXT_SECONDARY),
-                        ),
-                )
         })
         .child(
             col()

@@ -30,24 +30,26 @@ use crate::mod_manager::{
 };
 use crate::steam::{
     CachedStoreMeta, CloudStateRaw, CloudSyncReport, DOWNLOAD_REGIONS, GameDlcEntry,
-    InstallDriveOption, LaunchContext, LiveDownloadTelemetry, LocalModEntry, OrphanBloatEntry,
-    OwnedGameStub, SteamAccount, SystemReadiness, UserGameOverride, WorkshopSyncEvent,
-    apply_download_region_live_cdp, delete_orphan_dir, detect_system_readiness,
-    discover_install_drives,
-    discover_proton_runtimes, dispatch_real_download, dispatch_real_game_launch,
-    dispatch_real_uninstall, dispatch_toggle_dlc, download_region_name,
+    InstallDriveOption, LaunchContext, LiveDownloadTelemetry, LocalModEntry, NonSteamGame,
+    OrphanBloatEntry, OwnedGameStub, SteamAccount, SystemReadiness, UserGameOverride,
+    WorkshopSyncEvent, apply_download_region_live_cdp, delete_orphan_dir, detect_system_readiness,
+    discover_install_drives, discover_proton_runtimes, dispatch_real_download,
+    dispatch_real_game_launch, dispatch_real_uninstall, dispatch_toggle_dlc, download_region_name,
     ensure_steam_library_skeleton, fetch_live_steam_telemetry, format_relative_timestamp,
-    home_dir, inspect_install_binary_and_ac, inspect_steam_cloud_and_saves,
-    install_workshop_mod_real, is_game_or_launcher_alive, launch_official_steam_add_account,
-    launch_official_steam_login, list_game_executables, load_appinfo_dlc_catalog,
-    load_awacy_anticheat_map, load_cached_workshop_details, load_download_region_cell_id,
+    generate_non_steam_id, hide_non_steam_shortcut_id, home_dir, inspect_install_binary_and_ac,
+    inspect_steam_cloud_and_saves, install_workshop_mod_real, is_game_or_launcher_alive,
+    launch_non_steam_game, launch_official_steam_add_account, launch_official_steam_login,
+    list_game_executables, load_appinfo_dlc_catalog, load_awacy_anticheat_map,
+    load_cached_workshop_details, load_custom_non_steam_games, load_download_region_cell_id,
     load_goldberg_unlocked_achievements, load_local_achievements, load_local_app_configs,
     load_owned_games_catalog_ext, load_owned_games_for_account, load_owned_package_appids,
-    load_primary_steamid64, load_steam_accounts, load_user_overrides,
+    load_primary_steamid64, load_steam_accounts, load_steam_shortcuts_vdf, load_user_overrides,
     measure_game_linux_disk_bloat, open_path_or_url, pause_or_stop_download_on_steam,
-    poll_live_download_telemetry, query_gpu_vram_mb, read_config_key, read_disabled_dlcs_for_app,
-    read_game_crash_log_tail, save_config_keys, save_download_region_cell_id,
-    save_primary_steamid64, save_user_overrides, scan_installed_manifests, scan_orphaned_linux_bloat, shutdown_steam_reclaim_vram,
+    pick_executable_dialog, poll_live_download_telemetry, query_gpu_vram_mb, read_config_key,
+    read_disabled_dlcs_for_app, read_game_crash_log_tail, save_config_keys,
+    save_custom_non_steam_games, save_download_region_cell_id, save_primary_steamid64,
+    save_user_overrides, scan_installed_manifests, scan_orphaned_linux_bloat,
+    shutdown_steam_reclaim_vram,
     snapshot_active_steam_account_catalog, snapshot_save_directory,
     stop_active_session_and_reclaim, switch_steam_autologin_on_disk, sync_awacy_if_stale,
     sync_workshop_subscriptions_headless, toggle_workshop_mod_on_disk, trigger_steam_cloud_push,
@@ -249,6 +251,9 @@ pub struct GameEntry {
     pub owner_steamid64: Option<u64>,
     pub owner_persona: Option<String>,
     pub is_alt_owned: bool,
+    pub is_non_steam: bool,
+    pub non_steam_exe: Option<String>,
+    pub from_steam_shortcuts: bool,
     pub palette: GamePalette,
 }
 
@@ -366,6 +371,11 @@ pub const MAX_DEALS_TOTAL: usize = 60;
 pub const MAX_THUMB_SLOTS: usize = 64;
 
 /// Persistent network I/O jobs (replaces per-scroll / per-click `std::thread::spawn` storms).
+enum ExeBrowseResult {
+    AddGameExe(PathBuf),
+    RunInPrefix { appid: u32, exe: PathBuf },
+}
+
 enum NetIoJob {
     Telemetry {
         appid: u32,
@@ -830,6 +840,11 @@ pub struct AppState {
     pub accounts: Vec<SteamAccount>,
     pub active_account_idx: usize,
     pub account_modal_open: bool,
+    pub add_game_modal_open: bool,
+    pub add_game_title: TextEdit,
+    pub add_game_exe: TextEdit,
+    pub add_game_launch_opts: TextEdit,
+    pub add_game_runtime_idx: usize,
     pub has_steam_api_key: bool,
     pub has_sgdb_api_key: bool,
     pub steam_api_key_input: TextEdit,
@@ -916,6 +931,8 @@ pub struct AppState {
     mod_install_rx: Receiver<(u32, Result<ArchiveInstallOutcome, String>)>,
     workshop_sync_tx: Sender<WorkshopSyncEvent>,
     workshop_sync_rx: Receiver<WorkshopSyncEvent>,
+    exe_browse_tx: Sender<ExeBrowseResult>,
+    exe_browse_rx: Receiver<ExeBrowseResult>,
     net_io_tx: Sender<NetIoJob>,
     probe_io_tx: Sender<ProbeIoJob>,
     driver_pages_trimmed: bool,
@@ -1019,6 +1036,7 @@ impl AppState {
         let (quirks_tx, quirks_rx) = channel();
         let (mod_install_tx, mod_install_rx) = channel();
         let (workshop_sync_tx, workshop_sync_rx) = channel();
+        let (exe_browse_tx, exe_browse_rx) = channel();
         let sys_launch_profile = SystemLaunchProfile::detect();
 
         // Single persistent background worker for hero art, neighbor prefetch, fast JPEG warming,
@@ -1087,6 +1105,11 @@ impl AppState {
             accounts,
             active_account_idx: primary_idx,
             account_modal_open: false,
+            add_game_modal_open: false,
+            add_game_title: TextEdit::new(""),
+            add_game_exe: TextEdit::new(""),
+            add_game_launch_opts: TextEdit::new(""),
+            add_game_runtime_idx: 0,
             has_steam_api_key,
             has_sgdb_api_key,
             steam_api_key_input: TextEdit::new(""),
@@ -1169,6 +1192,8 @@ impl AppState {
             mod_install_rx,
             workshop_sync_tx,
             workshop_sync_rx,
+            exe_browse_tx,
+            exe_browse_rx,
             net_io_tx,
             probe_io_tx,
             driver_pages_trimmed: false,
@@ -3134,6 +3159,69 @@ impl AppState {
         let appid = game.appid;
         let title = game.title.clone();
         let install_dir_name = game.install_dir_name.clone();
+
+        // Direct 0 MB Proton / Native launch for Non-Steam Games & Windows Installers
+        if game.is_non_steam {
+            let exe_raw = self
+                .overrides
+                .get(&appid)
+                .and_then(|o| o.custom_exe.clone())
+                .or_else(|| game.non_steam_exe.clone())
+                .unwrap_or_default();
+            let start_dir = expand_tilde(&game.game_path);
+            let exe_path = {
+                let p = expand_tilde(&exe_raw);
+                if p.is_absolute() { p } else { start_dir.join(p) }
+            };
+            let compat_data_path = expand_tilde(&game.saves_path)
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| expand_tilde(&game.saves_path));
+            let is_native_run = game.runtime.eq_ignore_ascii_case("Native Linux");
+            let pid = if !cfg!(test) {
+                match launch_non_steam_game(
+                    appid,
+                    &exe_path,
+                    &start_dir,
+                    &compat_data_path,
+                    &game.runtime,
+                    &game.launch_options,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.toast(format!("Launch failed: {e}"));
+                        return;
+                    }
+                }
+            } else {
+                41000 + (appid % 9000)
+            };
+            let engine_label = if is_native_run {
+                "Native Linux (0 MB)"
+            } else {
+                "Proton (0 MB)"
+            };
+            let now = self.last_poll_t;
+            self.art_lru.clear();
+            release_freed_heap_to_os();
+            self.active_session = Some(ActiveSession {
+                appid,
+                title: title.clone(),
+                install_dir_name,
+                engine_label,
+                ran_with_shim: true,
+                pid,
+                elapsed_secs: 0.0,
+                vram_mb: 0,
+                grace_until_t: now + 14.0,
+                last_probe_t: now,
+                probe_in_flight: false,
+                switched_from_primary: false,
+            });
+            self.toast(format!("Launched {title} via {engine_label}"));
+            return;
+        }
+
         let launch_offline = self.offline_mode
             || (matches!(game.engine_mode, EngineMode::AntiCheatOptionalOffline { .. }) && use_shim);
 
@@ -4529,6 +4617,143 @@ impl AppState {
         self.toast(format!("Opened {label}"));
     }
 
+    pub fn open_add_game_modal(&mut self) {
+        self.add_game_title = TextEdit::new("");
+        self.add_game_exe = TextEdit::new("");
+        self.add_game_launch_opts = TextEdit::new("");
+        self.add_game_runtime_idx = 0;
+        self.add_game_modal_open = true;
+    }
+
+    pub fn browse_add_game_exe(&mut self) {
+        let tx = self.exe_browse_tx.clone();
+        let waker = Arc::clone(&self.worker_waker);
+        std::thread::spawn(move || {
+            if let Some(p) = pick_executable_dialog("Select Game or Installer Executable") {
+                let _ = tx.send(ExeBrowseResult::AddGameExe(p));
+                if let Ok(guard) = waker.lock() {
+                    if let Some(w) = guard.as_ref() {
+                        w();
+                    }
+                }
+            }
+        });
+    }
+
+    /// Run any Windows `.exe` (installer, patcher, redistributable, mod tool) directly inside
+    /// the selected game's Wine/Proton prefix — zero Steam required.
+    pub fn run_exe_in_selected_prefix(&mut self) {
+        let appid = self.selected_game().appid;
+        let tx = self.exe_browse_tx.clone();
+        let waker = Arc::clone(&self.worker_waker);
+        std::thread::spawn(move || {
+            if let Some(p) = pick_executable_dialog("Run EXE inside Game Proton Prefix") {
+                let _ = tx.send(ExeBrowseResult::RunInPrefix { appid, exe: p });
+                if let Ok(guard) = waker.lock() {
+                    if let Some(w) = guard.as_ref() {
+                        w();
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn confirm_add_non_steam_game(&mut self, launch_now: bool) {
+        let exe_str = self.add_game_exe.text.trim().to_string();
+        if exe_str.is_empty() {
+            self.toast("Select or enter an executable (.exe / binary) first".into());
+            return;
+        }
+        let exe_path = expand_tilde(&exe_str);
+        if !exe_path.is_file() {
+            self.toast(format!("File not found: {}", exe_path.display()));
+            return;
+        }
+        let mut title = self.add_game_title.text.trim().to_string();
+        if title.is_empty() {
+            title = exe_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Non-Steam Game")
+                .to_string();
+        }
+        let runtime = self
+            .available_runtimes
+            .get(self.add_game_runtime_idx)
+            .cloned()
+            .unwrap_or_else(|| "Native Linux".into());
+        let launch_options = self.add_game_launch_opts.text.trim().to_string();
+        let id = generate_non_steam_id(&exe_path, &title);
+        let start_dir = exe_path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let compat_data_path = home_dir()
+            .join(".local/share/steam-rust/prefixes")
+            .join(id.to_string());
+
+        let entry = NonSteamGame {
+            id,
+            title: title.clone(),
+            exe_path: exe_path.clone(),
+            start_dir: start_dir.clone(),
+            compat_data_path: compat_data_path.clone(),
+            runtime: runtime.clone(),
+            launch_options: launch_options.clone(),
+            last_played: 0,
+            from_steam_shortcuts: false,
+        };
+
+        let mut stored = load_custom_non_steam_games();
+        stored.retain(|g| g.id != id);
+        stored.push(entry.clone());
+        save_custom_non_steam_games(&stored);
+
+        let seed = (self.games.len() + 1) as u32;
+        let built = build_non_steam_game_entry(
+            entry,
+            &self.overrides,
+            &self.custom_mod_roots,
+            &runtime,
+            seed,
+        );
+        self.games.retain(|g| g.appid != id);
+        self.games.insert(0, built);
+        self.add_game_modal_open = false;
+        self.select_game(0);
+        self.toast(format!("Added Non-Steam game: {title} ({runtime})"));
+        if launch_now {
+            self.launch_game(0, false);
+        }
+    }
+
+    pub fn remove_non_steam_game(&mut self, idx: usize) {
+        let Some(game) = self.games.get(idx) else {
+            return;
+        };
+        if !game.is_non_steam {
+            return;
+        }
+        let id = game.appid;
+        let title = game.title.clone();
+        let from_steam = game.from_steam_shortcuts;
+        if from_steam {
+            hide_non_steam_shortcut_id(id);
+        } else {
+            let mut stored = load_custom_non_steam_games();
+            stored.retain(|g| g.id != id);
+            save_custom_non_steam_games(&stored);
+        }
+        self.games.remove(idx);
+        if self.games.is_empty() {
+            self.games = build_fallback_library(&self.available_runtimes);
+        }
+        let next_idx = idx.min(self.games.len().saturating_sub(1));
+        self.tier = ViewTier::Tier1;
+        self.select_game(next_idx);
+        self.toast(format!("Removed '{title}' from library (game files untouched)"));
+    }
+
     pub fn trigger_steam_sign_in(&mut self) {
         let tx = self.login_done_tx.clone();
         let waker = self.waker.clone();
@@ -5308,6 +5533,89 @@ impl AppState {
             }
         }
 
+        // 1h. Drain async native executable picker (Add Non-Steam Game OR Run EXE in Prefix)
+        while let Ok(res) = self.exe_browse_rx.try_recv() {
+            match res {
+                ExeBrowseResult::AddGameExe(path) => {
+                    let s = path.to_string_lossy().into_owned();
+                    self.add_game_exe = TextEdit::new(&s);
+                    if self.add_game_title.text.trim().is_empty() {
+                        // Derive a clean human title from filename (or parent folder if filename is generic like setup.exe)
+                        let stem = path
+                            .file_stem()
+                            .and_then(|x| x.to_str())
+                            .unwrap_or("Non-Steam Game");
+                        let low = stem.to_ascii_lowercase();
+                        let guessed = if matches!(
+                            low.as_str(),
+                            "setup" | "install" | "installer" | "launcher" | "start" | "game"
+                        ) {
+                            path.parent()
+                                .and_then(|p| p.file_name())
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(stem)
+                        } else {
+                            stem
+                        };
+                        self.add_game_title = TextEdit::new(&guessed.replace(['_', '.'], " "));
+                    }
+                    let is_linux = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| !matches!(e.to_ascii_lowercase().as_str(), "exe" | "msi" | "bat"))
+                        .unwrap_or(false);
+                    if is_linux {
+                        if let Some(nidx) = self
+                            .available_runtimes
+                            .iter()
+                            .position(|r| r.eq_ignore_ascii_case("Native Linux"))
+                        {
+                            self.add_game_runtime_idx = nidx;
+                        }
+                    }
+                    changed = true;
+                }
+                ExeBrowseResult::RunInPrefix { appid, exe } => {
+                    if let Some(g) = self.games.iter().find(|g| g.appid == appid) {
+                        let start_dir = exe
+                            .parent()
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| expand_tilde(&g.game_path));
+                        let compat = expand_tilde(&g.saves_path)
+                            .parent()
+                            .map(|p| p.to_path_buf())
+                            .unwrap_or_else(|| expand_tilde(&g.saves_path));
+                        let rt = if g.runtime.eq_ignore_ascii_case("Native Linux") {
+                            self.available_runtimes
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| g.runtime.clone())
+                        } else {
+                            g.runtime.clone()
+                        };
+                        let name = exe
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("exe")
+                            .to_string();
+                        match launch_non_steam_game(appid, &exe, &start_dir, &compat, &rt, "") {
+                            Ok(_) => {
+                                self.status_toast = Some((
+                                    format!("Running '{name}' inside {}'s {rt} prefix", g.title),
+                                    t + 4.5,
+                                ));
+                            }
+                            Err(e) => {
+                                self.status_toast =
+                                    Some((format!("Run EXE in prefix failed: {e}"), t + 4.5));
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+
         // 2. Smooth 3-color Matugen Aurora interpolation (dt-independent) + steady 60 FPS wave drift
         let lerp_k = (1.0 - (-18.0 * dt as f32).exp()).clamp(0.06, 0.55);
         let mut colors_moving = false;
@@ -5738,8 +6046,43 @@ fn build_real_library(
             owner_steamid64: owner_acc.map(|a| a.steamid64),
             owner_persona: owner_acc.map(|a| a.persona_name.clone()),
             is_alt_owned,
+            is_non_steam: false,
+            non_steam_exe: None,
+            from_steam_shortcuts: false,
             palette,
         });
+    }
+
+    // 1b. Non-Steam Games (imported from Steam's `shortcuts.vdf` + custom entries in `non_steam.tsv`)
+    let mut non_steam_list = load_custom_non_steam_games();
+    let mut seen_non_steam: HashSet<u32> = non_steam_list.iter().map(|g| g.id).collect();
+    for sc in load_steam_shortcuts_vdf(primary_acc.map(|a| a.account_id32)) {
+        if seen_non_steam.insert(sc.id) {
+            non_steam_list.push(sc);
+        }
+    }
+    for (ns_idx, mut ns) in non_steam_list.into_iter().enumerate() {
+        if installed_ids.contains(&ns.id) {
+            continue;
+        }
+        installed_ids.insert(ns.id);
+        // Apply Steam's saved CompatToolMapping for imported shortcuts if runtime wasn't set explicitly
+        if ns.runtime.is_empty() {
+            if let Some(ct) = primary_configs
+                .get(&ns.id)
+                .and_then(|c| c.compat_tool.clone())
+            {
+                ns.runtime = ct;
+            }
+        }
+        let seed = (entries.len() + ns_idx + 1) as u32;
+        entries.push(build_non_steam_game_entry(
+            ns,
+            overrides,
+            custom_mod_roots,
+            &default_proton,
+            seed,
+        ));
     }
 
     // 2. Uninstalled owned Steam games across Primary + all linked alts (Primary takes precedence)
@@ -5833,6 +6176,122 @@ fn build_uninstalled_game_entry(
         owner_steamid64: owner.map(|a| a.steamid64),
         owner_persona: owner.map(|a| a.persona_name.clone()),
         is_alt_owned,
+        is_non_steam: false,
+        non_steam_exe: None,
+        from_steam_shortcuts: false,
+        palette,
+    }
+}
+
+fn build_non_steam_game_entry(
+    ns: NonSteamGame,
+    overrides: &HashMap<u32, UserGameOverride>,
+    custom_mod_roots: &HashMap<u32, Vec<(String, String)>>,
+    default_proton: &str,
+    seed: u32,
+) -> GameEntry {
+    let appid = ns.id;
+    let ov = overrides.get(&appid);
+    let is_exe = ns
+        .exe_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "exe" | "msi" | "bat"))
+        .unwrap_or(false);
+    let runtime = ov
+        .and_then(|o| o.runtime.clone())
+        .or_else(|| (!ns.runtime.is_empty()).then(|| ns.runtime.clone()))
+        .unwrap_or_else(|| {
+            if is_exe {
+                default_proton.to_string()
+            } else {
+                "Native Linux".to_string()
+            }
+        });
+    let is_native = runtime.eq_ignore_ascii_case("Native Linux");
+    let launch_options = ov
+        .and_then(|o| o.launch_options.clone())
+        .unwrap_or_else(|| ns.launch_options.clone());
+    let game_dir = if ns.start_dir.is_dir() {
+        ns.start_dir.clone()
+    } else {
+        ns.exe_path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    let custom_dirs = custom_mod_roots
+        .get(&appid)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mod_layout = resolve_game_mod_layout(
+        appid,
+        &game_dir,
+        ov.and_then(|o| o.mods_dir.as_deref()),
+        custom_dirs,
+    );
+    let mods_dir = mod_layout
+        .roots
+        .first()
+        .map(|r| r.abs_path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| game_dir.join("mods").to_string_lossy().into_owned());
+    let local_mods = scan_game_local_mods(appid, &game_dir, &mod_layout);
+    let saves_path = format!("{}/pfx", ns.compat_data_path.to_string_lossy());
+    let install_dir_name = game_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&ns.title)
+        .to_string();
+    let last_played = if ns.last_played > 0 {
+        format_relative_timestamp(ns.last_played)
+    } else {
+        "Never".into()
+    };
+    let palette = make_fallback_palette(default_seed_colors(seed));
+
+    GameEntry {
+        appid,
+        title: ns.title,
+        developer: Some(if ns.from_steam_shortcuts {
+            "Steam Shortcut".into()
+        } else {
+            "Non-Steam".into()
+        }),
+        release_year: None,
+        is_native_linux: is_native,
+        install_state: InstallState::Playable,
+        storage_gb: 0.0,
+        last_played,
+        hours_played: 0.0,
+        cloud_status: CloudStatus::LocalOnly,
+        cloud_detail: format!("Prefix: {}", ns.compat_data_path.display()),
+        runtime,
+        engine_mode: EngineMode::ShimZeroMb,
+        launch_toggles: parse_launch_tokens(&launch_options),
+        launch_options,
+        install_dir_name,
+        game_path: game_dir.to_string_lossy().into_owned(),
+        saves_path,
+        mods_dir,
+        mod_engine_hint: mod_layout.engine_hint,
+        mod_roots: mod_layout.roots,
+        description: format!(
+            "Non-Steam executable launched directly via Proton/Native with 0 MB Steam overhead.\nTarget: {}",
+            ns.exe_path.display()
+        ),
+        live_players: 0,
+        hltb_hours: fetch_cached_hltb_only(appid),
+        achievements: Vec::new(),
+        workshop_supported: false,
+        mods: Vec::new(),
+        local_mods,
+        dlcs: Vec::new(),
+        owner_steamid64: None,
+        owner_persona: None,
+        is_alt_owned: false,
+        is_non_steam: true,
+        non_steam_exe: Some(ns.exe_path.to_string_lossy().into_owned()),
+        from_steam_shortcuts: ns.from_steam_shortcuts,
         palette,
     }
 }
@@ -6212,6 +6671,9 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             owner_steamid64: None,
             owner_persona: None,
             is_alt_owned: false,
+            is_non_steam: false,
+            non_steam_exe: None,
+            from_steam_shortcuts: false,
             palette: pal1,
         },
         GameEntry {
@@ -6250,6 +6712,9 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             owner_steamid64: None,
             owner_persona: None,
             is_alt_owned: false,
+            is_non_steam: false,
+            non_steam_exe: None,
+            from_steam_shortcuts: false,
             palette: pal2,
         },
         GameEntry {
@@ -6305,6 +6770,9 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             owner_steamid64: None,
             owner_persona: None,
             is_alt_owned: false,
+            is_non_steam: false,
+            non_steam_exe: None,
+            from_steam_shortcuts: false,
             palette: pal3,
         },
     ]

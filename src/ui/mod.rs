@@ -40,6 +40,10 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         root = root.child(account_auth_modal(s, gp));
     }
 
+    if s.add_game_modal_open {
+        root = root.child(add_non_steam_modal(s, gp));
+    }
+
     if s.install_prompt.is_some() {
         root = root.child(install_location_modal(s, gp));
     }
@@ -703,6 +707,288 @@ fn account_auth_modal(s: &AppState, gp: GamePalette) -> El {
         .child(api_section);
 
     el().key("account-modal-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(rgba(4, 6, 10, 198))
+        .center()
+        .child(modal)
+}
+
+/// Add a Non-Steam Game or Windows Installer (runs directly via any installed Proton/GE-Proton
+/// or Native Linux with an isolated Wine prefix and 0 MB Steam overhead).
+fn add_non_steam_modal(s: &AppState, gp: GamePalette) -> El {
+    let mut rt_row = row().w_full().gap(6.0).center_y();
+    for (i, rt) in s.available_runtimes.iter().take(6).enumerate() {
+        let on = s.add_game_runtime_idx == i;
+        let short = if rt.len() > 20 {
+            format!("{}…", &rt[..19])
+        } else {
+            rt.clone()
+        };
+        rt_row = rt_row.child(
+            row()
+                .key(format!("add-rt-{i}"))
+                .px(9.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(if on {
+                    gp.primary.alpha(0.20)
+                } else {
+                    rgba(255, 255, 255, 7)
+                })
+                .border(
+                    1.0,
+                    if on {
+                        gp.accent_border
+                    } else {
+                        palette::HAIRLINE_SOFT
+                    },
+                )
+                .hover(gp.accent_soft)
+                .on_press(move |s: &mut AppState| s.add_game_runtime_idx = i)
+                .child(
+                    text(short)
+                        .font(typo::MONO_SM)
+                        .color(if on {
+                            gp.primary
+                        } else {
+                            palette::TEXT_SECONDARY
+                        }),
+                ),
+        );
+    }
+
+    let modal = col()
+        .key("add-game-modal-card")
+        .w(600.0)
+        .padding(24.0)
+        .gap(14.0)
+        .radius(16.0)
+        .fill(gp.bg_deep.alpha(0.95))
+        .border(1.0, gp.accent_border)
+        .backdrop_blur(28.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    row()
+                        .gap(12.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .center_y()
+                        .child(
+                            row()
+                                .w(34.0)
+                                .h(34.0)
+                                .center()
+                                .radius(9.0)
+                                .fill(gp.accent_soft)
+                                .border(1.0, gp.accent_border)
+                                .child(svg(&icons::PLUS, 14.0, gp.primary)),
+                        )
+                        .child(
+                            col()
+                                .gap(2.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(
+                                    text("ADD NON-STEAM GAME / PROTON INSTALLER")
+                                        .font(typo::LABEL)
+                                        .color(gp.primary),
+                                )
+                                .child(
+                                    text("Direct Proton / Native launch with isolated prefix (0 MB Steam)")
+                                        .font(typo::MONO_SM)
+                                        .color(palette::TEXT_MUTED)
+                                        .truncate(),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("close-add-game-modal")
+                        .padding(7.0)
+                        .radius(7.0)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.add_game_modal_open = false)
+                        .child(svg(&icons::CLOSE, 13.0, palette::TEXT_SECONDARY)),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("EXECUTABLE (.EXE / INSTALLER / LINUX BINARY)")
+                        .font(typo::LABEL)
+                        .color(palette::TEXT_SECONDARY),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .h(36.0)
+                                .px(10.0)
+                                .center_y()
+                                .radius(7.0)
+                                .fill(rgba(0, 0, 0, 95))
+                                .border(1.0, palette::HAIRLINE_SOFT)
+                                .child(
+                                    text_input(&s.add_game_exe, typo::MONO_SM)
+                                        .key("input-add-game-exe")
+                                        .single_line()
+                                        .w_full()
+                                        .color(palette::TEXT)
+                                        .placeholder(
+                                            "/path/to/game.exe or setup.exe…",
+                                            palette::TEXT_MUTED,
+                                        )
+                                        .on_edit(|s: &mut AppState| &mut s.add_game_exe),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .key("btn-browse-add-exe")
+                                .h(36.0)
+                                .px(14.0)
+                                .gap(6.0)
+                                .center_y()
+                                .radius(7.0)
+                                .fill(rgba(255, 255, 255, 10))
+                                .border(1.0, palette::HAIRLINE_SOFT)
+                                .hover(gp.accent_soft)
+                                .on_press(|s: &mut AppState| s.browse_add_game_exe())
+                                .child(svg(&icons::FOLDER, 12.0, gp.primary))
+                                .child(text("Browse…").font(typo::BUTTON).color(palette::TEXT)),
+                        ),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("GAME TITLE")
+                        .font(typo::LABEL)
+                        .color(palette::TEXT_SECONDARY),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .h(36.0)
+                        .px(10.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(rgba(0, 0, 0, 95))
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .child(
+                            text_input(&s.add_game_title, typo::MONO_SM)
+                                .key("input-add-game-title")
+                                .single_line()
+                                .w_full()
+                                .color(palette::TEXT)
+                                .placeholder("e.g. Cyberpunk 2077 or Game Installer", palette::TEXT_MUTED)
+                                .on_edit(|s: &mut AppState| &mut s.add_game_title),
+                        ),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("PROTON / LINUX RUNNER")
+                        .font(typo::LABEL)
+                        .color(palette::TEXT_SECONDARY),
+                )
+                .child(rt_row),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("LAUNCH OPTIONS (OPTIONAL)")
+                        .font(typo::LABEL)
+                        .color(palette::TEXT_SECONDARY),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .h(34.0)
+                        .px(10.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(rgba(0, 0, 0, 95))
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .child(
+                            text_input(&s.add_game_launch_opts, typo::MONO_SM)
+                                .key("input-add-game-opts")
+                                .single_line()
+                                .w_full()
+                                .color(palette::TEXT)
+                                .placeholder(
+                                    "e.g. gamemoderun mangohud %command%",
+                                    palette::TEXT_MUTED,
+                                )
+                                .on_edit(|s: &mut AppState| &mut s.add_game_launch_opts)
+                                .on_submit(|s: &mut AppState, _| s.confirm_add_non_steam_game(false)),
+                        ),
+                ),
+        )
+        .child(
+            text("Tip: To install a Windows game, add setup.exe + click Add & Launch, then use Change Executable (or Run EXE in Prefix) in the game page once installed.")
+                .font(typo::MONO_SM)
+                .color(palette::TEXT_MUTED)
+                .wrap(),
+        )
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .justify_end()
+                .child(
+                    row()
+                        .key("btn-add-game-only")
+                        .h(36.0)
+                        .px(14.0)
+                        .center()
+                        .radius(8.0)
+                        .fill(rgba(255, 255, 255, 10))
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.confirm_add_non_steam_game(false))
+                        .child(text("Add to Library").font(typo::BUTTON).color(palette::TEXT)),
+                )
+                .child(
+                    row()
+                        .key("btn-add-game-launch")
+                        .h(36.0)
+                        .px(16.0)
+                        .gap(7.0)
+                        .center_y()
+                        .radius(8.0)
+                        .fill(gp.primary)
+                        .hover(gp.primary.alpha(0.88))
+                        .on_press(|s: &mut AppState| s.confirm_add_non_steam_game(true))
+                        .child(svg(&icons::PLAY, 11.0, gp.accent_ink))
+                        .child(
+                            text("Add & Launch Now")
+                                .font(typo::BUTTON)
+                                .color(gp.accent_ink),
+                        ),
+                ),
+        );
+
+    el().key("add-game-modal-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(rgba(4, 6, 10, 198))
         .center()

@@ -3200,6 +3200,411 @@ pub fn launch_official_steam_add_account(
     });
 }
 
+#[derive(Clone, Debug)]
+pub struct NonSteamGame {
+    pub id: u32,
+    pub title: String,
+    pub exe_path: PathBuf,
+    pub start_dir: PathBuf,
+    pub compat_data_path: PathBuf,
+    pub runtime: String,
+    pub launch_options: String,
+    pub last_played: u64,
+    pub from_steam_shortcuts: bool,
+}
+
+fn non_steam_store_path() -> PathBuf {
+    app_config_dir().join("non_steam.tsv")
+}
+
+fn non_steam_hidden_path() -> PathBuf {
+    app_config_dir().join("non_steam_hidden.txt")
+}
+
+pub fn generate_non_steam_id(exe_path: &Path, title: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in exe_path
+        .to_string_lossy()
+        .as_bytes()
+        .iter()
+        .chain(b"|")
+        .chain(title.as_bytes())
+    {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    // High bit set (0x8000_0000..) matches Valve's own shortcut AppID namespace (never collides with real Steam AppIDs).
+    0x8000_0000 | (h & 0x7fff_ffff)
+}
+
+/// Pure zero-dependency binary VDF parser for Valve's `userdata/<uid>/config/shortcuts.vdf`.
+pub fn parse_steam_shortcuts_vdf(data: &[u8]) -> Vec<NonSteamGame> {
+    fn skip_map(data: &[u8], pos: &mut usize) {
+        while *pos < data.len() {
+            let t = data[*pos];
+            *pos += 1;
+            if t == 0x08 {
+                break;
+            }
+            if read_cstr_ref(data, pos).is_none() {
+                break;
+            }
+            match t {
+                0x00 => skip_map(data, pos),
+                0x01 => {
+                    if read_cstr_ref(data, pos).is_none() {
+                        break;
+                    }
+                }
+                0x02 | 0x03 => {
+                    if read_u32_le(data, pos).is_none() {
+                        break;
+                    }
+                }
+                0x07 => {
+                    if read_u64_le(data, pos).is_none() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    if data.first() != Some(&0x00) {
+        return out;
+    }
+    pos += 1;
+    let Some(root_key) = read_cstr_ref(data, &mut pos) else {
+        return out;
+    };
+    if !root_key.eq_ignore_ascii_case("shortcuts") {
+        return out;
+    }
+
+    let root = steam_root();
+    while pos < data.len() {
+        let entry_t = data[pos];
+        pos += 1;
+        if entry_t == 0x08 {
+            break;
+        }
+        if entry_t != 0x00 || read_cstr_ref(data, &mut pos).is_none() {
+            break;
+        }
+
+        let mut appid: u32 = 0;
+        let mut title = String::new();
+        let mut exe = String::new();
+        let mut start_dir = String::new();
+        let mut launch_opts = String::new();
+        let mut last_played = 0u64;
+
+        while pos < data.len() {
+            let t = data[pos];
+            pos += 1;
+            if t == 0x08 {
+                break;
+            }
+            let Some(key) = read_cstr_ref(data, &mut pos) else {
+                break;
+            };
+            match t {
+                0x00 => skip_map(data, &mut pos),
+                0x01 => {
+                    let Some(val) = read_cstr_ref(data, &mut pos) else {
+                        break;
+                    };
+                    match key.to_ascii_lowercase().as_str() {
+                        "appname" => title = val.trim().to_string(),
+                        "exe" => exe = val.trim().trim_matches('"').to_string(),
+                        "startdir" => start_dir = val.trim().trim_matches('"').to_string(),
+                        "launchoptions" => launch_opts = val.trim().to_string(),
+                        _ => {}
+                    }
+                }
+                0x02 => {
+                    let Some(val) = read_u32_le(data, &mut pos) else {
+                        break;
+                    };
+                    match key.to_ascii_lowercase().as_str() {
+                        "appid" => appid = val,
+                        "lastplaytime" => last_played = val as u64,
+                        _ => {}
+                    }
+                }
+                0x03 => {
+                    if read_u32_le(data, &mut pos).is_none() {
+                        break;
+                    }
+                }
+                0x07 => {
+                    if read_u64_le(data, &mut pos).is_none() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        if !exe.is_empty() {
+            let exe_path = PathBuf::from(&exe);
+            if title.is_empty() {
+                title = exe_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Non-Steam Game")
+                    .to_string();
+            }
+            let id = if appid != 0 {
+                appid
+            } else {
+                generate_non_steam_id(&exe_path, &title)
+            };
+            let sdir = if !start_dir.is_empty() {
+                PathBuf::from(&start_dir)
+            } else {
+                exe_path.parent().map(PathBuf::from).unwrap_or_default()
+            };
+            let compat = root.join("steamapps/compatdata").join(id.to_string());
+            out.push(NonSteamGame {
+                id,
+                title,
+                exe_path,
+                start_dir: sdir,
+                compat_data_path: compat,
+                runtime: String::new(),
+                launch_options: launch_opts,
+                last_played,
+                from_steam_shortcuts: true,
+            });
+        }
+    }
+    out
+}
+
+pub fn load_steam_shortcuts_vdf(account_id32: Option<u32>) -> Vec<NonSteamGame> {
+    let Some(uid) = account_id32 else {
+        return Vec::new();
+    };
+    let path = steam_root()
+        .join("userdata")
+        .join(uid.to_string())
+        .join("config/shortcuts.vdf");
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let hidden = load_hidden_non_steam_ids();
+    parse_steam_shortcuts_vdf(&bytes)
+        .into_iter()
+        .filter(|g| !hidden.contains(&g.id))
+        .collect()
+}
+
+pub fn load_hidden_non_steam_ids() -> HashSet<u32> {
+    let Ok(raw) = fs::read_to_string(non_steam_hidden_path()) else {
+        return HashSet::new();
+    };
+    raw.lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .collect()
+}
+
+pub fn hide_non_steam_shortcut_id(id: u32) {
+    let mut set = load_hidden_non_steam_ids();
+    set.insert(id);
+    let dir = app_config_dir();
+    let _ = fs::create_dir_all(&dir);
+    let mut sorted: Vec<u32> = set.into_iter().collect();
+    sorted.sort_unstable();
+    let body: Vec<String> = sorted.into_iter().map(|v| v.to_string()).collect();
+    let _ = fs::write(non_steam_hidden_path(), body.join("\n"));
+}
+
+pub fn load_custom_non_steam_games() -> Vec<NonSteamGame> {
+    let Ok(raw) = fs::read_to_string(non_steam_store_path()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() >= 6 {
+            let Ok(id) = parts[0].parse::<u32>() else {
+                continue;
+            };
+            let title = parts[1].trim().to_string();
+            let exe_path = PathBuf::from(parts[2].trim());
+            let start_dir = if !parts[3].trim().is_empty() {
+                PathBuf::from(parts[3].trim())
+            } else {
+                exe_path.parent().map(PathBuf::from).unwrap_or_default()
+            };
+            let compat_data_path = if !parts[4].trim().is_empty() {
+                PathBuf::from(parts[4].trim())
+            } else {
+                home_dir()
+                    .join(".local/share/steam-rust/prefixes")
+                    .join(id.to_string())
+            };
+            let runtime = parts[5].trim().to_string();
+            let launch_options = parts.get(6).copied().unwrap_or("").trim().to_string();
+            let last_played = parts
+                .get(7)
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            if !title.is_empty() && !exe_path.as_os_str().is_empty() {
+                out.push(NonSteamGame {
+                    id,
+                    title,
+                    exe_path,
+                    start_dir,
+                    compat_data_path,
+                    runtime,
+                    launch_options,
+                    last_played,
+                    from_steam_shortcuts: false,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub fn save_custom_non_steam_games(games: &[NonSteamGame]) {
+    let dir = app_config_dir();
+    let _ = fs::create_dir_all(&dir);
+    let mut lines = Vec::new();
+    for g in games {
+        if g.from_steam_shortcuts {
+            continue;
+        }
+        lines.push(format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            g.id,
+            g.title.replace('\t', " "),
+            g.exe_path.to_string_lossy().replace('\t', " "),
+            g.start_dir.to_string_lossy().replace('\t', " "),
+            g.compat_data_path.to_string_lossy().replace('\t', " "),
+            g.runtime.replace('\t', " "),
+            g.launch_options.replace('\t', " "),
+            g.last_played
+        ));
+    }
+    let _ = fs::write(non_steam_store_path(), lines.join("\n"));
+}
+
+/// Open a native Linux file picker (`zenity` or `kdialog`) to choose a Windows `.exe` or Linux executable.
+pub fn pick_executable_dialog(title: &str) -> Option<PathBuf> {
+    let filter = "*.exe *.msi *.bat *.sh *.AppImage *.bin *.x86_64";
+    if let Ok(out) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            &format!("--title={title}"),
+            &format!("--file-filter=Games & Installers | {filter}"),
+            "--file-filter=All Files | *",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+        return None;
+    }
+    if let Ok(out) = Command::new("kdialog")
+        .args([
+            "--getopenfilename",
+            ".",
+            &format!("{filter} | Games & Installers"),
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    None
+}
+
+/// Launch ANY non-Steam executable (Windows game `.exe`, Windows installer `setup.exe`, or native Linux binary)
+/// directly via the chosen Proton/GE-Proton runner in an isolated prefix — 0 MB Steam, zero Chromium.
+pub fn launch_non_steam_game(
+    appid: u32,
+    exe_path: &Path,
+    start_dir: &Path,
+    compat_data_path: &Path,
+    runtime: &str,
+    launch_options: &str,
+) -> Result<u32, String> {
+    if !exe_path.is_file() {
+        return Err(format!("Executable not found: {}", exe_path.display()));
+    }
+    let cwd = if start_dir.is_dir() {
+        start_dir
+    } else {
+        exe_path.parent().unwrap_or_else(|| Path::new("."))
+    };
+    let ext = exe_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_windows_bin = matches!(ext.as_str(), "exe" | "msi" | "bat")
+        || (!runtime.eq_ignore_ascii_case("Native Linux") && !ext.eq_ignore_ascii_case("sh") && !ext.eq_ignore_ascii_case("appimage"));
+
+    let mut env_vars: Vec<(String, String)> = vec![
+        ("SteamAppId".into(), appid.to_string()),
+        ("SteamGameId".into(), appid.to_string()),
+    ];
+
+    let base_cmd: Vec<String> = if is_windows_bin {
+        let proton_bin = find_proton_binary(runtime)
+            .ok_or_else(|| format!("Proton runtime '{}' not found on disk", runtime))?;
+        let _ = fs::create_dir_all(compat_data_path);
+        env_vars.push((
+            "STEAM_COMPAT_CLIENT_INSTALL_PATH".into(),
+            steam_root().to_string_lossy().into_owned(),
+        ));
+        env_vars.push((
+            "STEAM_COMPAT_DATA_PATH".into(),
+            compat_data_path.to_string_lossy().into_owned(),
+        ));
+        vec![
+            proton_bin.to_string_lossy().into_owned(),
+            "run".into(),
+            exe_path.to_string_lossy().into_owned(),
+        ]
+    } else {
+        vec![exe_path.to_string_lossy().into_owned()]
+    };
+
+    let quoted_base = base_cmd
+        .iter()
+        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let full_shell = build_shim_shell_cmd(launch_options, &quoted_base);
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(full_shell)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (k, v) in env_vars {
+        cmd.env(k, v);
+    }
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    Ok(child.id())
+}
+
 /// 100% standalone native Rust game dispatcher:
 /// - `use_shim == true`: Launches directly via 0 MB Goldberg Shim + Proton/Native ELF
 ///   (skipping `start_protected_game.exe` / EAC launchers for safe offline single-player).
@@ -4624,14 +5029,14 @@ pub fn fetch_live_steam_telemetry(
 
     if let Some(ref sgdb_key) = sgdb_api_key {
         if !has_sgdb {
-            if fetch_steamgriddb_art(appid, sgdb_key, &art_dir) {
+            if fetch_steamgriddb_art(appid, title, sgdb_key, &art_dir) {
                 let _ = fs::remove_file(art_dir.join("hero_1280.jpg"));
                 meta.art_updated = true;
             }
         }
     }
 
-    if need_art && !meta.art_updated && !has_sgdb {
+    if appid < 0x8000_0000 && need_art && !meta.art_updated && !has_sgdb {
         let _ = fs::create_dir_all(&art_dir);
         let hero_dest = art_dir.join("library_hero.jpg");
         if !hero_dest.is_file()
@@ -4658,14 +5063,54 @@ pub fn fetch_live_steam_telemetry(
 }
 
 /// Preferred high-res Hero + Transparent Logo fetcher via SteamGridDB v2 API.
-fn fetch_steamgriddb_art(appid: u32, api_key: &str, art_dir: &Path) -> bool {
+/// For Non-Steam games (`appid >= 0x8000_0000`), resolves the SGDB game ID by title first.
+fn fetch_steamgriddb_art(appid: u32, title: &str, api_key: &str, art_dir: &Path) -> bool {
     let _ = fs::create_dir_all(art_dir);
     let auth = format!("Authorization: Bearer {api_key}");
     let mut downloaded = false;
 
+    let (hero_url, logo_url) = if appid >= 0x8000_0000 {
+        let encoded: String = title
+            .trim()
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
+                    (b as char).to_string()
+                } else if b == b' ' {
+                    "%20".to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        if encoded.is_empty() {
+            return false;
+        }
+        let search_url = format!(
+            "https://www.steamgriddb.com/api/v2/search/autocomplete/{encoded}"
+        );
+        let Some(search_json) =
+            curl_get_with_headers(&search_url, &[&auth, "User-Agent: steam-rust/0.1"])
+        else {
+            return false;
+        };
+        let Some(sgdb_id) = extract_json_u32(&search_json, "\"id\":") else {
+            return false;
+        };
+        (
+            format!("https://www.steamgriddb.com/api/v2/heroes/game/{sgdb_id}?limit=1"),
+            format!("https://www.steamgriddb.com/api/v2/logos/game/{sgdb_id}?limit=1"),
+        )
+    } else {
+        (
+            format!("https://www.steamgriddb.com/api/v2/heroes/steam/{appid}?limit=1"),
+            format!("https://www.steamgriddb.com/api/v2/logos/steam/{appid}?limit=1"),
+        )
+    };
+
     // Fetch Hero banner
     if let Some(json) = curl_get_with_headers(
-        &format!("https://www.steamgriddb.com/api/v2/heroes/steam/{appid}?limit=1"),
+        &hero_url,
         &[&auth, "User-Agent: steam-rust/0.1"],
     ) {
         if let Some(url) = extract_json_str(&json, "\"url\":\"") {
@@ -4685,7 +5130,7 @@ fn fetch_steamgriddb_art(appid: u32, api_key: &str, art_dir: &Path) -> bool {
 
     // Fetch Transparent Logo
     if let Some(json) = curl_get_with_headers(
-        &format!("https://www.steamgriddb.com/api/v2/logos/steam/{appid}?limit=1"),
+        &logo_url,
         &[&auth, "User-Agent: steam-rust/0.1"],
     ) {
         if let Some(url) = extract_json_str(&json, "\"url\":\"") {

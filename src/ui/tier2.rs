@@ -81,11 +81,11 @@ pub fn view(s: &AppState) -> El {
         )
         .child({
             let mut right_pills = row().gap(10.0).center_y();
-            if game.is_alt_owned {
-                if let Some(owner) = &game.owner_persona {
-                    right_pills = right_pills.child(
+            if game.is_non_steam {
+                right_pills
+                    .child(
                         row()
-                            .key("tier2-owner-pill")
+                            .key("tier2-non-steam-pill")
                             .px(12.0)
                             .py(6.0)
                             .radius(999.0)
@@ -94,47 +94,86 @@ pub fn view(s: &AppState) -> El {
                             .backdrop_blur(14.0)
                             .gap(6.0)
                             .center_y()
-                            .hover(gp.primary.alpha(0.3))
-                            .on_press(|s: &mut AppState| s.account_modal_open = true)
-                            .child(svg(&icons::USER, 11.0, gp.primary))
+                            .child(svg(&icons::SPARKLE, 10.0, gp.primary))
                             .child(
-                                text(format!("Account: {owner}"))
-                                    .font(typo::MONO_SM)
-                                    .color(gp.primary),
+                                text(if game.from_steam_shortcuts {
+                                    "Steam Shortcut"
+                                } else {
+                                    "Non-Steam"
+                                })
+                                .font(typo::MONO_SM)
+                                .color(gp.primary),
                             ),
-                    );
+                    )
+                    .child(
+                        row()
+                            .px(12.0)
+                            .py(6.0)
+                            .radius(999.0)
+                            .fill(gp.glass_strong)
+                            .backdrop_blur(14.0)
+                            .child(
+                                text(game.runtime.clone())
+                                    .font(typo::MONO_SM)
+                                    .color(palette::TEXT_SECONDARY),
+                            ),
+                    )
+            } else {
+                if game.is_alt_owned {
+                    if let Some(owner) = &game.owner_persona {
+                        right_pills = right_pills.child(
+                            row()
+                                .key("tier2-owner-pill")
+                                .px(12.0)
+                                .py(6.0)
+                                .radius(999.0)
+                                .fill(gp.accent_soft)
+                                .border(1.0, gp.accent_border)
+                                .backdrop_blur(14.0)
+                                .gap(6.0)
+                                .center_y()
+                                .hover(gp.primary.alpha(0.3))
+                                .on_press(|s: &mut AppState| s.account_modal_open = true)
+                                .child(svg(&icons::USER, 11.0, gp.primary))
+                                .child(
+                                    text(format!("Account: {owner}"))
+                                        .font(typo::MONO_SM)
+                                        .color(gp.primary),
+                                ),
+                        );
+                    }
                 }
+                right_pills
+                    .child(
+                        row()
+                            .px(12.0)
+                            .py(6.0)
+                            .radius(999.0)
+                            .fill(gp.glass_strong)
+                            .backdrop_blur(14.0)
+                            .gap(6.0)
+                            .center_y()
+                            .child(svg(&icons::DOT, 8.0, palette::PLAYABLE_GREEN))
+                            .child(
+                                text(format!("{} In-Game", format_players(game.live_players)))
+                                    .font(typo::MONO_SM)
+                                    .color(palette::TEXT),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .px(12.0)
+                            .py(6.0)
+                            .radius(999.0)
+                            .fill(gp.glass_strong)
+                            .backdrop_blur(14.0)
+                            .child(
+                                text(format!("AppID {}  ·  {}", game.appid, game.runtime))
+                                    .font(typo::MONO_SM)
+                                    .color(palette::TEXT_SECONDARY),
+                            ),
+                    )
             }
-            right_pills
-                .child(
-                    row()
-                        .px(12.0)
-                        .py(6.0)
-                        .radius(999.0)
-                        .fill(gp.glass_strong)
-                        .backdrop_blur(14.0)
-                        .gap(6.0)
-                        .center_y()
-                        .child(svg(&icons::DOT, 8.0, palette::PLAYABLE_GREEN))
-                        .child(
-                            text(format!("{} In-Game", format_players(game.live_players)))
-                                .font(typo::MONO_SM)
-                                .color(palette::TEXT),
-                        ),
-                )
-                .child(
-                    row()
-                        .px(12.0)
-                        .py(6.0)
-                        .radius(999.0)
-                        .fill(gp.glass_strong)
-                        .backdrop_blur(14.0)
-                        .child(
-                            text(format!("AppID {}  ·  {}", game.appid, game.runtime))
-                                .font(typo::MONO_SM)
-                                .color(palette::TEXT_SECONDARY),
-                        ),
-                )
         });
 
     let hero_header = hero_action_stage(s, idx, gp);
@@ -253,7 +292,13 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
             })
             .child(svg(&icons::PLAY, 13.0, shim_fg))
             .child(
-                text(if is_ac_offline {
+                text(if game.is_non_steam {
+                    if game.runtime.eq_ignore_ascii_case("Native Linux") {
+                        "Play (Native)"
+                    } else {
+                        "Play (Proton)"
+                    }
+                } else if is_ac_offline {
                     "Play (Shim · Offline)"
                 } else {
                     "Play (Shim)"
@@ -270,25 +315,47 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
                     .child(text("0 MB").font(typo::BADGE).color(shim_fg)),
             );
 
-        let official_btn = row()
-            .key("btn-play-official")
-            .h(46.0)
-            .px(20.0)
-            .gap(9.0)
-            .center_y()
-            .radius(10.0)
-            .fill(gp.glass_strong)
-            .border(1.0, palette::HAIRLINE)
-            .backdrop_blur(14.0)
-            .hover(gp.accent_soft)
-            .press(palette::PRESS_WHITE)
-            .on_press(move |s: &mut AppState| s.launch_game(idx, true))
-            .child(svg(&icons::PLAY, 13.0, gp.secondary))
-            .child(
-                text("Play (Steam)")
-                    .font(typo::CTA_LARGE)
-                    .color(palette::TEXT),
-            );
+        let official_btn = if game.is_non_steam {
+            row()
+                .key("btn-run-exe-prefix")
+                .h(46.0)
+                .px(18.0)
+                .gap(8.0)
+                .center_y()
+                .radius(10.0)
+                .fill(gp.glass_strong)
+                .border(1.0, palette::HAIRLINE)
+                .backdrop_blur(14.0)
+                .hover(gp.accent_soft)
+                .press(palette::PRESS_WHITE)
+                .on_press(|s: &mut AppState| s.run_exe_in_selected_prefix())
+                .child(svg(&icons::FOLDER, 13.0, gp.secondary))
+                .child(
+                    text("Run EXE in Prefix")
+                        .font(typo::CTA_LARGE)
+                        .color(palette::TEXT),
+                )
+        } else {
+            row()
+                .key("btn-play-official")
+                .h(46.0)
+                .px(20.0)
+                .gap(9.0)
+                .center_y()
+                .radius(10.0)
+                .fill(gp.glass_strong)
+                .border(1.0, palette::HAIRLINE)
+                .backdrop_blur(14.0)
+                .hover(gp.accent_soft)
+                .press(palette::PRESS_WHITE)
+                .on_press(move |s: &mut AppState| s.launch_game(idx, true))
+                .child(svg(&icons::PLAY, 13.0, gp.secondary))
+                .child(
+                    text("Play (Steam)")
+                        .font(typo::CTA_LARGE)
+                        .color(palette::TEXT),
+                )
+        };
 
         ribbon = ribbon.child(shim_btn).child(official_btn);
     }
@@ -387,7 +454,28 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
 
     ribbon = ribbon.child(spacer());
 
-    if game.is_installed() {
+    if game.is_non_steam {
+        ribbon = ribbon.child(
+            row()
+                .key("btn-remove-non-steam")
+                .h(46.0)
+                .px(16.0)
+                .gap(8.0)
+                .center_y()
+                .radius(10.0)
+                .fill(gp.glass_strong)
+                .border(1.0, palette::DANGER_RED.alpha(0.38))
+                .hover(palette::DANGER_RED_BG)
+                .press(palette::PRESS_WHITE)
+                .on_press(move |s: &mut AppState| s.remove_non_steam_game(idx))
+                .child(svg(&icons::TRASH, 13.0, palette::DANGER_RED))
+                .child(
+                    text("Remove from Library")
+                        .font(typo::BUTTON)
+                        .color(palette::DANGER_RED),
+                ),
+        );
+    } else if game.is_installed() {
         ribbon = ribbon.child(
             row()
                 .key("btn-uninstall-game")

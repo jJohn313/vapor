@@ -129,6 +129,8 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.install_prompt = None;
             } else if s.uninstall_prompt.is_some() {
                 s.uninstall_prompt = None;
+            } else if s.add_game_modal_open {
+                s.add_game_modal_open = false;
             } else if s.account_modal_open {
                 s.account_modal_open = false;
             } else if s.mod_page_open {
@@ -277,6 +279,9 @@ fn main() {
                 [gp.bg_deep.r * 255.0, gp.bg_deep.g * 255.0, gp.bg_deep.b * 255.0],
                 1.4,
             );
+        }),
+        ("add-game-modal", |s| {
+            s.open_add_game_modal();
         }),
         ("accounts-modal", |s| {
             s.account_modal_open = true;
@@ -772,6 +777,46 @@ mod tests {
         // Tag (8009 << 3) | 0 = 64072 -> varint [0xC8, 0xF4, 0x03], value 15 -> [0x0F] -> base64 "yPQDDw=="
         assert_eq!(steam::encode_download_region_setting_b64(15), "yPQDDw==");
         assert_eq!(steam::encode_download_region_setting_b64(5), "yPQDBQ==");
+    }
+
+    #[test]
+    fn parse_steam_shortcuts_vdf_extracts_non_steam_apps() {
+        let mut buf = Vec::new();
+        buf.push(0x00);
+        buf.extend_from_slice(b"shortcuts\0");
+        buf.push(0x00);
+        buf.extend_from_slice(b"0\0");
+        buf.push(0x02);
+        buf.extend_from_slice(b"appid\0");
+        buf.extend_from_slice(&0x9000_1234u32.to_le_bytes());
+        buf.push(0x01);
+        buf.extend_from_slice(b"AppName\0My Custom Game\0");
+        buf.push(0x01);
+        buf.extend_from_slice(b"Exe\0\"/mnt/games/Custom/game.exe\"\0");
+        buf.push(0x01);
+        buf.extend_from_slice(b"StartDir\0\"/mnt/games/Custom\"\0");
+        buf.push(0x01);
+        buf.extend_from_slice(b"LaunchOptions\0gamemoderun %command%\0");
+        buf.push(0x02);
+        buf.extend_from_slice(b"LastPlayTime\0");
+        buf.extend_from_slice(&1_760_000_000u32.to_le_bytes());
+        buf.push(0x00);
+        buf.extend_from_slice(b"tags\0");
+        buf.push(0x01);
+        buf.extend_from_slice(b"0\0Favorite\0");
+        buf.push(0x08); // end tags
+        buf.push(0x08); // end entry 0
+        buf.push(0x08); // end shortcuts
+        buf.push(0x08); // end root
+
+        let parsed = steam::parse_steam_shortcuts_vdf(&buf);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, 0x9000_1234);
+        assert_eq!(parsed[0].title, "My Custom Game");
+        assert_eq!(parsed[0].exe_path, std::path::PathBuf::from("/mnt/games/Custom/game.exe"));
+        assert_eq!(parsed[0].start_dir, std::path::PathBuf::from("/mnt/games/Custom"));
+        assert_eq!(parsed[0].launch_options, "gamemoderun %command%");
+        assert_eq!(parsed[0].last_played, 1_760_000_000);
     }
 
     #[test]

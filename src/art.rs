@@ -341,6 +341,29 @@ pub fn find_in_librarycache(appid: u32, filenames: &[&str]) -> Option<PathBuf> {
             }
         }
     }
+
+    // Check Steam custom grid folder (`userdata/<uid>/config/grid/<appid>_hero.*` / `_logo.*`)
+    // for Non-Steam shortcuts imported from `shortcuts.vdf`.
+    if appid >= 0x8000_0000 {
+        let is_logo = filenames.iter().any(|n| n.contains("logo"));
+        let suffixes: &[&str] = if is_logo {
+            &["_logo.png", "_logo.jpg", "_logo.webp"]
+        } else {
+            &["_hero.png", "_hero.jpg", "_hero.webp", "p.png", "p.jpg"]
+        };
+        let userdata = home_path.join(".local/share/Steam/userdata");
+        if let Ok(users) = fs::read_dir(&userdata) {
+            for u in users.flatten() {
+                let grid = u.path().join("config/grid");
+                for suf in suffixes {
+                    let cand = grid.join(format!("{appid}{suf}"));
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
     None
 }
 
