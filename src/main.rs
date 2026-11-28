@@ -831,17 +831,17 @@ mod tests {
 
     #[test]
     fn steam_autologin_registry_and_loginusers_patchers_switch_and_clear_cleanly() {
-        let reg = "\"Registry\"\n{\n\t\"HKCU\"\n\t{\n\t\t\"Software\"\n\t\t{\n\t\t\t\"Valve\"\n\t\t\t{\n\t\t\t\t\"Steam\"\n\t\t\t\t{\n\t\t\t\t\t\"AutoLoginUser\"\t\t\"jjohn313\"\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n";
+        let reg = "\"Registry\"\n{\n\t\"HKCU\"\n\t{\n\t\t\"Software\"\n\t\t{\n\t\t\t\"Valve\"\n\t\t\t{\n\t\t\t\t\"Steam\"\n\t\t\t\t{\n\t\t\t\t\t\"AutoLoginUser\"\t\t\"primary_user\"\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n";
         let switched_reg = steam::patch_registry_autologin_user(reg, "alt_buyer");
         assert!(switched_reg.contains("\"AutoLoginUser\"\t\t\"alt_buyer\""));
-        assert!(!switched_reg.contains("\"jjohn313\""));
+        assert!(!switched_reg.contains("\"primary_user\""));
 
         let cleared_reg = steam::patch_registry_autologin_user(reg, "");
         assert!(cleared_reg.contains("\"AutoLoginUser\"\t\t\"\""));
 
-        let loginusers = "\"users\"\n{\n\t\"76561198345164829\"\n\t{\n\t\t\"AccountName\"\t\t\"jjohn313\"\n\t\t\"MostRecent\"\t\t\"1\"\n\t\t\"RememberPassword\"\t\t\"1\"\n\t}\n\t\"76561198999999999\"\n\t{\n\t\t\"AccountName\"\t\t\"alt_buyer\"\n\t\t\"MostRecent\"\t\t\"0\"\n\t\t\"RememberPassword\"\t\t\"1\"\n\t}\n}\n";
+        let loginusers = "\"users\"\n{\n\t\"76561198000000001\"\n\t{\n\t\t\"AccountName\"\t\t\"primary_user\"\n\t\t\"MostRecent\"\t\t\"1\"\n\t\t\"RememberPassword\"\t\t\"1\"\n\t}\n\t\"76561198999999999\"\n\t{\n\t\t\"AccountName\"\t\t\"alt_buyer\"\n\t\t\"MostRecent\"\t\t\"0\"\n\t\t\"RememberPassword\"\t\t\"1\"\n\t}\n}\n";
         let to_alt = steam::patch_loginusers_most_recent(loginusers, Some(76561198999999999));
-        assert!(to_alt.contains("\"AccountName\"\t\t\"jjohn313\"\n\t\t\"MostRecent\"\t\t\"0\""));
+        assert!(to_alt.contains("\"AccountName\"\t\t\"primary_user\"\n\t\t\"MostRecent\"\t\t\"0\""));
         assert!(to_alt.contains("\"AccountName\"\t\t\"alt_buyer\"\n\t\t\"MostRecent\"\t\t\"1\""));
 
         let add_mode = steam::patch_loginusers_most_recent(loginusers, None);
@@ -855,9 +855,9 @@ mod tests {
         assert_eq!(parsed[0].playtime_mins, 1356);
 
         // Verify cross-account download handoff decision matrix (Primary<->Alt, AltA->AltB, Same->NoRestart)
-        let primary = ("jjohn313".to_string(), 76561198345164829u64);
-        let alt_a = ("alt_stalker".to_string(), 76561199318771974u64);
-        let alt_b = ("alt_cs2".to_string(), 76561199814069613u64);
+        let primary = ("primary_user".to_string(), 76561198000000001u64);
+        let alt_a = ("alt_stalker".to_string(), 76561198000000002u64);
+        let alt_b = ("alt_cs2".to_string(), 76561198000000003u64);
         assert!(!steam::account_switch_required(Some(&primary), &primary));
         assert!(!steam::account_switch_required(Some(&alt_a), &alt_a));
         assert!(steam::account_switch_required(Some(&alt_a), &primary));

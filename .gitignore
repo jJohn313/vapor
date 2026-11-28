@@ -1,12 +1,45 @@
+# Rust build artifacts & release packages
 /target
 **/*.rs.bk
-*.png
-!docs/screenshots/*.png
-.DS_Store
+*.tar.gz
+*.tar.zst
+*.tar.xz
+*.pkg.tar.*
+packaging/aur/*/src/
+packaging/aur/*/pkg/
+packaging/aur/*/*.tar.*
 
-# Secrets & editor swap files
+# Screenshots & media scratch (keep curated README showcase assets)
+*.png
+*.jpg
+*.jpeg
+!docs/screenshots/*.png
+*.mp4
+*.webm
+
+# Personal Steam data, caches, logs & runtime state
+*.vdf
+*.acf
+*.tsv
+*.log
+owned_cache.json
+config.env
 *.env
 .*.env*
+cache/
+mod_staging/
+prefixes/
+shim/
+
+# Internal planning notes, editor swap & local tooling artifacts
+ROADMAP.md
+RELEASEREADINESS.md
+RESEARCH_*.md
+AUDIT_*.md
+PLAN*.md
+TODO*.md
+graphify-out/
+.DS_Store
 *.kate-swp
 *.swp
 *.swo
