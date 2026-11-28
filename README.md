@@ -4,7 +4,7 @@
 
 <br/><br/>
 
-[Why Vapor](#vapor-vs-default-steam) · [RAM Proof](#01--stops-steams-background-browser-from-eating-your-ram) · [Library](#02--clean-library-without-clutter) · [Mod Manager](#03--built-in-mod-manager-workshop--local-mods) · [Launch Setup](#04--guided-launch-options-no-guesswork) · [Multi-Account](#05--all-your-steam-accounts-in-one-library) · [Store](#07--minimal-store-real-perf-estimates--trailers) · [Install](#install) · [Support](#08--support-vapor)
+[Why Vapor](#vapor-vs-default-steam) · [RAM Proof](#01--stops-steams-background-browser-from-eating-your-ram) · [Library](#02--clean-library-without-clutter) · [Mod Manager](#03--built-in-mod-manager-workshop--local-mods) · [Launch Setup](#04--guided-launch-options-no-guesswork) · [Multi-Account](#05--all-your-steam-accounts-in-one-library) · [Store](#07--minimal-store-real-perf-estimates--trailers) · [Install](#install) · [User Guide](docs/GUIDE.md) · [Support](#08--support-vapor)
 
 <img src="docs/screenshots/tier1_1080p.png" alt="Vapor Tier 1 Library View (1920x1080)" width="100%"/>
 
@@ -98,7 +98,7 @@ Click **`+ Guided Setup`** on any game and Vapor automatically checks your monit
 ## 05 // All Your Steam Accounts in One Library
 
 Have games spread across more than one Steam account? Vapor merges them into one unified library:
-- **Automatic account switching:** Installing, updating, syncing Workshop mods, or launching via `Play (Steam)` switches accounts silently in the background and restores your primary account when finished.
+- **Automatic account switching:** Installing, updating, syncing Workshop mods, or launching via `Play (Steam)` switches accounts silently in the background and restores your primary account when finished *(see [User Guide: Alt-Account Workshop & Browser Login](docs/GUIDE.md#1-multi-account-setup--workshop-sync-gotchas))*.
 - **0 MB offline saves stay together:** `Play (Shim)` launches directly using that account's Steam ID and writes saves into Steam's own `userdata/<uid>` folder so your progress stays in sync.
 - **Live CDN switcher & Readiness strip:** Change your Steam download region mid-download without restarting, and check which Linux helper tools are ready at a glance.
 
@@ -190,6 +190,7 @@ chmod 600 ~/.config/vapor/config.env
 
 ## Ecosystem & Support Notes
 
+- **Full User Guide & Troubleshooting:** See [docs/GUIDE.md](docs/GUIDE.md) for alt-account Workshop browser rules, Goldberg shim file layout, Non-Steam `setup.exe` workflows, keyboard shortcuts, and `cgroup v2` debugging.
 - **Tested Environment:** *Tested daily on Hyprland (Wayland) + NVIDIA. Other compositors (KDE, GNOME, Sway) and X11 have theoretical support via Rune's windowing backend, but are currently community-validated.*
 - **Headless Engine Precursor:** Built on the dual-engine architecture proven in [`steam-tui`](https://github.com/jJohn313/steam-tui).
 
