@@ -224,6 +224,60 @@ fn main() {
     }
     let scenes: &[(&str, fn(&mut AppState))] = &[
         ("tier1", |_| {}),
+        ("tier1-showcase", |s| {
+            let idx = s
+                .games
+                .iter()
+                .position(|g| g.appid == 524220)
+                .or_else(|| s.games.iter().position(|g| g.appid == 814380))
+                .unwrap_or(0);
+            s.select_game(idx);
+            let appid = s.games[idx].appid;
+            let title = s.games[idx].title.clone();
+            let sid = s.active_account().map(|a| a.steamid64);
+            let meta = steam::fetch_live_steam_telemetry(appid, &title, sid, true, &[]);
+            if let Some(p) = meta.live_players {
+                s.games[idx].live_players = p;
+            }
+            if let Some(h) = meta.hltb_hours {
+                s.games[idx].hltb_hours = Some(h);
+            }
+            s.load_active_art(idx);
+            s.aurora_colors = s.games[idx].palette.aurora_rgb;
+            let gp = s.games[idx].palette;
+            art::update_aurora_surface(
+                &s.aurora_colors,
+                [gp.bg_deep.r * 255.0, gp.bg_deep.g * 255.0, gp.bg_deep.b * 255.0],
+                1.4,
+            );
+        }),
+        ("tier1-ultrawide", |s| {
+            let idx = s
+                .games
+                .iter()
+                .position(|g| g.appid == 1643320)
+                .or_else(|| s.games.iter().position(|g| g.appid == 1091500))
+                .unwrap_or(0);
+            s.select_game(idx);
+            let appid = s.games[idx].appid;
+            let title = s.games[idx].title.clone();
+            let sid = s.active_account().map(|a| a.steamid64);
+            let meta = steam::fetch_live_steam_telemetry(appid, &title, sid, true, &[]);
+            if let Some(p) = meta.live_players {
+                s.games[idx].live_players = p;
+            }
+            if let Some(h) = meta.hltb_hours {
+                s.games[idx].hltb_hours = Some(h);
+            }
+            s.load_active_art(idx);
+            s.aurora_colors = s.games[idx].palette.aurora_rgb;
+            let gp = s.games[idx].palette;
+            art::update_aurora_surface(
+                &s.aurora_colors,
+                [gp.bg_deep.r * 255.0, gp.bg_deep.g * 255.0, gp.bg_deep.b * 255.0],
+                1.4,
+            );
+        }),
         ("downloading", |s| {
             let upd_indices: Vec<usize> = s
                 .games
