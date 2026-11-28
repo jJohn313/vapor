@@ -2,6 +2,8 @@
 name = "vapor"
 version = "1.0.0"
 edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/jJohn313/vapor"
 description = "Vapor: A fast, 135MB native Rust client for Steam with integrated mod management, 0MB offline execution, and multi-account library merging."
 
 [dependencies]

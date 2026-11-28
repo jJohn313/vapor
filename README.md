@@ -189,4 +189,4 @@ chmod 600 ~/.config/vapor/config.env
 
 > Not affiliated with or endorsed by Valve Corporation. Steam and the Steam logo are trademarks or registered trademarks of Valve Corporation in the U.S. and/or other countries. All game artwork provided via SteamGridDB and Steam CDN endpoints remains the property of their respective owners.
 
-Licensed under [GPL-3.0-or-later](LICENSE).
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. See [LICENSE](LICENSE) (`GPL-3.0-or-later`).
