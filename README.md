@@ -126,14 +126,18 @@ Explore Spotlight releases, Weekly Deals, and Live Pulse (`HIDE OWNED` keeps thi
 
 ## Install
 
-### Arch Linux / CachyOS / EndeavourOS (`makepkg` / AUR)
-`PKGBUILD` recipes are ready in [packaging/aur/vapor-git/PKGBUILD](packaging/aur/vapor-git/PKGBUILD) and [packaging/aur/vapor-bin/PKGBUILD](packaging/aur/vapor-bin/PKGBUILD). Required runtime packages (`steam`, `curl`, `procps-ng`, `xdg-utils`, `coreutils`, `vulkan-icd-loader`) install automatically, and optional helpers (`mpv`, `zenity`, `libarchive`, `gamescope`, `gamemode`, etc.) are listed after install so you can pick what you want:
+### Arch Linux / CachyOS / EndeavourOS (`makepkg`)
+Both prebuilt binary ([`vapor-bin`](packaging/aur/vapor-bin/PKGBUILD)) and source ([`vapor-git`](packaging/aur/vapor-git/PKGBUILD)) `PKGBUILD` recipes are included (`steam`, `curl`, `procps-ng`, `xdg-utils`, `coreutils`, `vulkan-icd-loader` install automatically, and optional helpers like `mpv`, `zenity`, `libarchive`, `gamescope`, `gamemode` are listed after install):
 ```bash
+# Fast prebuilt binary package from GitHub Releases (no Rust build needed):
+curl -fLO https://raw.githubusercontent.com/jJohn313/vapor/main/packaging/aur/vapor-bin/PKGBUILD
+makepkg -si
+
+# Or build from source:
 git clone https://github.com/jJohn313/vapor.git
 cd vapor/packaging/aur/vapor-git && makepkg -si
-# Once published to AUR:
-# paru -S vapor-git   (or paru -S vapor-bin)
 ```
+*(Direct AUR helper installs like `paru -S vapor-bin` will be added once upstream `aur.archlinux.org` reopens new maintainer registrations.)*
 
 ### Ubuntu, Fedora, Bazzite, or Any Linux Distro (From Source)
 Requires Rust (`cargo`), `steam`, `curl`, `procps-ng`, `xdg-utils`, and a working Vulkan driver:
