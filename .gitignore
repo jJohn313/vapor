@@ -1,6 +1,7 @@
 /target
 **/*.rs.bk
 *.png
+!docs/screenshots/*.png
 .DS_Store
 
 # Secrets & editor swap files

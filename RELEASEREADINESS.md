@@ -48,16 +48,12 @@
 - [x] **Verify Non-NVIDIA GPU Telemetry**: Audited `detect_gpu_and_vram()` (`src/perf_est.rs`) and `query_gpu_vram_mb()` (`src/steam.rs`); added Intel `xe` sysfs (`tile0/memory/vram0/*`, `lmem_total_bytes`) and `/sys/class/drm/*/device/vendor` fallback when `lspci` is absent.
 
 ### D. Documentation, Packaging & Release Artifacts
-- [ ] **Rewrite `README.md`**:
-  - Replace the Nov 24 baseline doc with current architecture, screenshots, exact required vs optional runtime dependency matrix, config/API key setup, and install/build guide.
-  - Include the **Mandatory Valve Legal Disclaimer** (see 2B).
-  - Include the **Hardware & Compositor Support Disclaimer**: *"Tested daily on Hyprland (Wayland) + NVIDIA. Other compositors (KDE, GNOME, Sway) and X11 have theoretical support via Rune's windowing backend, but are currently community-validated."*
-  - Cross-reference `steam-tui` in `README.md` as the proven headless engine precursor, and add a pure optional "buy a coffee" tip-jar link (GitHub Sponsors / Ko-fi) in the footer (no gated features).
-- [ ] **Cross-link `steam-tui` repository**: Add a maintenance/precursor note on `steam-tui` pointing users who want a graphical UI to this client.
-- [ ] **Bump version & ship release artifacts**:
-  - Set `version = "1.0.0"` in `Cargo.toml` and commit a hermetic `Cargo.lock`.
-  - Deploy Arch **AUR `PKGBUILD`** pair under the finalized package name (e.g. `rune-steam-git` / `crank-git` source build + `-bin` pre-compiled release binary, plus clean-prefix `--destdir` support in `install.sh` if needed).
-  - Publish a **GitHub Release tarball** (compiled binary, sample config, `.desktop`, custom SVG icon, `LICENSE`, `README.md`) + tag `v1.0.0`.
+- [x] **Rewrite `README.md`**:
+  - Replaced baseline doc with visual-proof game-dossier layout, verified `/proc/<pid>/smaps_rollup` (`127,208 kB` PSS) + `ldd` telemetry, `--snap` screenshots (`docs/screenshots/`), runtime dependency matrix, `config.env` + user-provided Goldberg shim setup, install/build guide, Valve legal disclaimer, Hyprland + NVIDIA disclaimer, and `steam-tui` cross-link.
+- [ ] **Add Ko-fi / Sponsors tip-jar link** to `README.md` footer & `.github/FUNDING.yml` once Ko-fi URL is finalized.
+- [ ] **Cross-link `steam-tui` repository**: Add a maintenance/precursor note on `steam-tui` pointing users who want a graphical UI to `jJohn313/vapor`.
+- [x] **Bump `Cargo.toml` to `1.0.0` + `Cargo.lock` + `--destdir` + AUR `PKGBUILD`s (`packaging/aur/vapor-git/PKGBUILD`, `packaging/aur/vapor-bin/PKGBUILD`, `packaging/config.env.example`)**.
+- [ ] **Rename GitHub/Forgejo repo to `jJohn313/vapor`, build release tarball, tag `v1.0.0`, and push AUR packages**.
 
 ---
 
@@ -78,21 +74,20 @@
 ## 4. Pre-Release Verification Matrix
 
 1. **Automated Tests & Live Benchmarks:**
-   - `cargo test` (`22/22` pass, `0` warnings)
-   - `cargo test -- --ignored` (live Steam HLS trailer RAM + live `cgroup v2` reclaim benchmarks)
+   - [x] `cargo test --locked` (`22/22` pass, `0` warnings)
+   - [ ] `cargo test -- --ignored` (live Steam HLS trailer RAM + live `cgroup v2` reclaim benchmarks)
 2. **At-Desk Functional Checks:**
-   - Live `Sync Workshop` on alt-owned S.T.A.L.K.E.R. 2 (`1c2bc77`) via `journalctl --user -u steam-rust-backend -f`
-   - Secondary-drive silent install + manifest re-hydration
-   - 0 MB Shim save round-trip under `userdata/<uid>/<appid>/remote/`
+   - [ ] Live `Sync Workshop` on alt-owned S.T.A.L.K.E.R. 2 (`1c2bc77`) via `journalctl --user -u vapor-backend -f`
+   - [ ] Secondary-drive silent install + manifest re-hydration
+   - [ ] 0 MB Shim save round-trip under `userdata/<uid>/<appid>/remote/`
 3. **Clean First-Run Sandbox (`Ephemeral Home`):**
-   - `HOME=/tmp/sr_fresh ./target/release/steam-rust` (verify zero config, zero SteamGridDB/Steam Web API key, empty caches work cleanly without panics)
-   - Smoke test with missing optional tools (`mpv`, `zenity`, `7z`, `steamcmd`) to verify graceful fallbacks + System Readiness chips.
+   - [x] `HOME=/tmp/vapor_fresh_smoke ./target/release/vapor` (3s cold startup, `0` panics)
+   - [x] Restricted-`PATH` smoke test (`Archives`, `Picker`, `cgroup v2` amber chips + graceful fallback verified)
 4. **Visual Snapshot Sweep (`1920x1080` + `2560x1080`):**
-   - `--scene` + `--snap` across `tier1`, `tier2`, `tier2-workshop`, `tier2-achievements`, `accounts-modal`, and `store`.
+   - [x] `--scene` + `--snap` across `tier1`, `tier2-overview`, `tier2-workshop`, `launch-wizard`, `accounts-modal`, `add-game-modal`, `store-landing`, `store-dossier` (`docs/screenshots/`)
 5. **Cross-DE / Multi-Distro Smoke Tests:**
-   - X11 backend: `WINIT_UNIX_BACKEND=x11 ./target/release/steam-rust`
-   - Nested Wayland: `cage -- ./target/release/steam-rust` or `gamescope -W 1920 -H 1080 -- ./target/release/steam-rust`
-   - Ubuntu / Fedora `distrobox` smoke test (`/usr/games/steam`, Debian `/usr/lib/x86_64-linux-gnu/libmpv.so.2`).
+   - [x] X11 backend: `WINIT_UNIX_BACKEND=x11 DISPLAY=:0 ./target/release/vapor` (3s clean run)
+   - [ ] Nested Wayland (`gamescope -W 1920 -H 1080 -- vapor`; `cage` & `distrobox` not installed on host)
 
 ---
 

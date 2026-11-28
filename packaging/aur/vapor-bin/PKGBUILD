@@ -1,0 +1,42 @@
+# Maintainer: John <https://github.com/jJohn313>
+pkgname=vapor-bin
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Lightweight, Linux-native Rust/GPU client for Steam (~125 MB PSS, 0 MB idle Steam)"
+arch=('x86_64')
+url="https://github.com/jJohn313/vapor"
+license=('GPL-3.0-or-later')
+depends=(
+  'coreutils'
+  'curl'
+  'procps-ng'
+  'steam'
+  'vulkan-icd-loader'
+  'xdg-utils'
+)
+optdepends=(
+  'mpv: embedded Dossier video trailers via libmpv.so.2'
+  'libarchive: one-click mod archive extraction (bsdtar)'
+  'unzip: .zip mod archive extraction fallback'
+  'p7zip: .7z mod archive extraction'
+  'zenity: native file picker for non-Steam games and mod archives'
+  'kdialog: KDE native file picker alternative'
+  'steamcmd: optional CLI Workshop downloads'
+  'gamescope: micro-compositor wrapper in Guided Launch Setup'
+  'gamemode: Feral GameMode wrapper in Guided Launch Setup'
+)
+provides=('vapor')
+conflicts=('vapor' 'vapor-git')
+source=("vapor-v${pkgver}-x86_64.tar.gz::https://github.com/jJohn313/vapor/releases/download/v${pkgver}/vapor-v${pkgver}-x86_64.tar.gz")
+# Update with `sha256sum vapor-v1.0.0-x86_64.tar.gz` when publishing the GitHub Release tarball.
+sha256sums=('SKIP')
+
+package() {
+  cd "$srcdir/vapor-v${pkgver}-x86_64"
+  install -Dm755 vapor "$pkgdir/usr/bin/vapor"
+  install -Dm644 vapor.desktop "$pkgdir/usr/share/applications/vapor.desktop"
+  install -Dm644 vapor.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/vapor.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 config.env.example "$pkgdir/usr/share/doc/$pkgname/config.env.example"
+}

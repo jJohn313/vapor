@@ -1,46 +1,58 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
   <defs>
-    <!-- Deep obsidian squircle base -->
+    <!-- Deep obsidian squircle -->
     <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#191E28"/>
-      <stop offset="55%" stop-color="#10141C"/>
-      <stop offset="100%" stop-color="#090C11"/>
+      <stop offset="0%" stop-color="#0B1320"/>
+      <stop offset="55%" stop-color="#080D16"/>
+      <stop offset="100%" stop-color="#05070C"/>
     </linearGradient>
 
-    <!-- Subtle Matugen-style copper + dusk aurora glow -->
-    <radialGradient id="aurora-warm" cx="72%" cy="28%" r="60%">
-      <stop offset="0%" stop-color="#E87448" stop-opacity="0.28"/>
-      <stop offset="55%" stop-color="#C95232" stop-opacity="0.08"/>
-      <stop offset="100%" stop-color="#090C11" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="aurora-cool" cx="22%" cy="82%" r="55%">
-      <stop offset="0%" stop-color="#6A7FD6" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#090C11" stop-opacity="0"/>
+    <!-- Cool icy-blue core glow behind the V -->
+    <radialGradient id="glow-cool" cx="44%" cy="56%" r="54%">
+      <stop offset="0%" stop-color="#4FA4E8" stop-opacity="0.38"/>
+      <stop offset="52%" stop-color="#225B94" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#05070C" stop-opacity="0"/>
     </radialGradient>
 
-    <!-- Forged rust-copper -> warm peach metal gradient -->
-    <linearGradient id="copper" x1="20%" y1="10%" x2="85%" y2="95%">
-      <stop offset="0%" stop-color="#F7BA90"/>
-      <stop offset="48%" stop-color="#E47144"/>
-      <stop offset="100%" stop-color="#B94124"/>
+    <!-- Warm copper-amber glow in upper-right -->
+    <radialGradient id="glow-warm" cx="76%" cy="22%" r="52%">
+      <stop offset="0%" stop-color="#E46836" stop-opacity="0.38"/>
+      <stop offset="52%" stop-color="#9B391C" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#05070C" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Volumetric shaded vapor silhouette -->
+    <linearGradient id="plume-base" x1="20%" y1="92%" x2="82%" y2="12%">
+      <stop offset="0%" stop-color="#487BB0"/>
+      <stop offset="48%" stop-color="#87BAE6"/>
+      <stop offset="100%" stop-color="#CBE7FF"/>
     </linearGradient>
 
-    <!-- Subtle metallic ring gradient -->
-    <linearGradient id="gear-ring" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#F2A479" stop-opacity="0.48"/>
-      <stop offset="55%" stop-color="#C75C38" stop-opacity="0.26"/>
-      <stop offset="100%" stop-color="#7B3E31" stop-opacity="0.18"/>
+    <!-- Mid bright vapor body -->
+    <linearGradient id="plume-mid" x1="18%" y1="88%" x2="84%" y2="14%">
+      <stop offset="0%" stop-color="#94C6EE"/>
+      <stop offset="45%" stop-color="#DCF0FF"/>
+      <stop offset="100%" stop-color="#F7FBFF"/>
     </linearGradient>
 
-    <!-- Inner rim border -->
+    <!-- Highlight curl ribbons -->
+    <linearGradient id="plume-hi" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#E2F3FF" stop-opacity="0.45"/>
+      <stop offset="65%" stop-color="#FFFFFF" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#FFE6D4" stop-opacity="0.95"/>
+    </linearGradient>
+
     <linearGradient id="rim" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>
     </linearGradient>
 
-    <!-- Soft drop shadow behind crank -->
-    <filter id="crank-shadow" x="-20%" y="-20%" width="140%" height="140%">
-      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#000000" flood-opacity="0.55"/>
+    <filter id="mist-aura" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="8"/>
+    </filter>
+
+    <filter id="cloud-drop" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="8" flood-color="#030812" flood-opacity="0.65"/>
     </filter>
 
     <clipPath id="squircle-clip">
@@ -48,50 +60,96 @@
     </clipPath>
   </defs>
 
-  <!-- Base squircle + aurora layers -->
   <g clip-path="url(#squircle-clip)">
     <rect x="12" y="12" width="232" height="232" rx="56" ry="56" fill="url(#bg-grad)"/>
-    <rect x="12" y="12" width="232" height="232" fill="url(#aurora-warm)"/>
-    <rect x="12" y="12" width="232" height="232" fill="url(#aurora-cool)"/>
+    <rect x="12" y="12" width="232" height="232" fill="url(#glow-cool)"/>
+    <rect x="12" y="12" width="232" height="232" fill="url(#glow-warm)"/>
 
-    <!-- Subtle precision gear ring (Rust homage) -->
-    <g transform="translate(128, 128)" opacity="0.92">
-      <circle r="79" fill="none" stroke="url(#gear-ring)" stroke-width="5"/>
-      <!-- 12 crisp gear lugs -->
-      <g fill="url(#gear-ring)">
-        <rect x="-6" y="-91" width="12" height="11" rx="3"/>
-        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(30)"/>
-        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(60)"/>
-        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(90)"/>
-        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(120)"/>
-        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(150)"/>
-        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(180)"/>
-        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(210)"/>
-        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(240)"/>
-        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(270)"/>
-        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(300)"/>
-        <rect x="-6" y="-91" width="12" height="11" rx="3" transform="rotate(330)"/>
-      </g>
-    </g>
+    <!-- Subtle orbital ring -->
+    <circle cx="128" cy="128" r="82" fill="none" stroke="#DCEBFF" stroke-opacity="0.11" stroke-width="1.8"/>
 
-    <!-- Forged Copper Crank / Piston Linkage (Steam homage) -->
-    <g filter="url(#crank-shadow)">
-      <!-- Left piston drive arm entering from edge -->
-      <line x1="28" y1="128" x2="100" y2="162" stroke="url(#copper)" stroke-width="20" stroke-linecap="round"/>
+    <!-- Soft ambient mist aura behind the V -->
+    <path d="M 118 214 C 122 195, 90 154, 74 106 C 64 78, 52 67, 40 58 C 60 56, 78 63, 92 84 C 106 106, 118 138, 128 156 C 138 136, 152 104, 168 82 C 184 62, 204 56, 218 50 C 206 66, 194 78, 184 106 C 168 152, 134 192, 118 214 Z"
+          fill="#62B2F2" fill-opacity="0.28" filter="url(#mist-aura)"/>
 
-      <!-- Tapered forged connecting rod from lower pivot (100,162) to main drive wheel (156,98) -->
-      <polygon points="88,151 134,82 174,114 114,173" fill="url(#copper)"/>
+    <!-- Sculpted Flowing Vector Vapor "V" -->
+    <g filter="url(#cloud-drop)">
+      <!-- Base volumetric vapor silhouette -->
+      <path d="M 116 222
+               C 122 208, 116 196, 108 184
+               C 98 170, 94 156, 94 146
+               C 81 141, 76 126, 82 115
+               C 69 111, 64 95, 70 84
+               C 55 83, 44 73, 38 58
+               C 49 62, 61 55, 74 60
+               C 87 65, 95 79, 92 92
+               C 103 98, 108 112, 106 123
+               C 116 129, 122 142, 128 154
+               C 134 140, 142 128, 152 121
+               C 149 108, 156 95, 168 89
+               C 167 74, 176 62, 190 58
+               C 202 55, 213 55, 222 46
+               C 217 61, 207 71, 195 77
+               C 199 90, 191 105, 179 111
+               C 182 124, 174 139, 162 145
+               C 163 158, 153 171, 141 178
+               C 134 188, 127 205, 116 222 Z"
+            fill="url(#plume-base)"/>
 
-      <!-- Main upper-right drive wheel -->
-      <circle cx="156" cy="98" r="34" fill="#10141C" stroke="url(#copper)" stroke-width="11"/>
-      <circle cx="156" cy="98" r="13" fill="url(#copper)"/>
+      <!-- Mid-tone continuous billowing ribbons (smooth organic contours, zero beads) -->
+      <path d="M 121 186
+               C 112 178, 103 162, 102 145
+               C 90 139, 85 123, 91 112
+               C 78 106, 73 91, 78 80
+               C 64 78, 53 71, 47 61
+               C 58 63, 70 59, 80 66
+               C 91 74, 93 88, 89 97
+               C 100 104, 104 118, 101 128
+               C 112 135, 119 149, 128 164
+               C 136 148, 144 134, 155 127
+               C 152 115, 159 102, 171 95
+               C 168 82, 177 69, 190 64
+               C 201 60, 210 59, 217 52
+               C 211 64, 201 72, 190 78
+               C 192 91, 184 103, 173 108
+               C 175 121, 167 134, 156 140
+               C 156 153, 147 166, 136 173
+               C 131 181, 126 196, 118 214
+               C 122 201, 124 191, 121 186 Z"
+            fill="url(#plume-mid)"/>
 
-      <!-- Lower-left pivot wheel -->
-      <circle cx="100" cy="162" r="24" fill="#10141C" stroke="url(#copper)" stroke-width="9"/>
-      <circle cx="100" cy="162" r="9.5" fill="url(#copper)"/>
+      <!-- Lit top-curl vapor ribbons (gives sculpted aerodynamic smoke ridges) -->
+      <path d="M 55 64
+               C 68 65, 79 73, 82 86
+               C 92 92, 96 105, 92 115
+               C 102 122, 107 135, 105 147
+               C 114 154, 120 165, 124 176
+               C 117 166, 110 155, 101 146
+               C 101 134, 96 123, 87 116
+               C 89 105, 84 94, 75 88
+               C 74 76, 65 69, 55 64 Z"
+            fill="url(#plume-hi)"/>
+
+      <path d="M 129 175
+               C 134 158, 143 144, 155 136
+               C 155 123, 162 110, 173 103
+               C 173 89, 181 76, 194 69
+               C 202 64, 210 61, 216 54
+               C 208 65, 198 73, 189 82
+               C 186 95, 179 105, 169 111
+               C 168 125, 160 137, 150 144
+               C 146 156, 138 167, 129 175 Z"
+            fill="url(#plume-hi)"/>
+
+      <!-- Organic curved smoke wisps trailing off the plumes -->
+      <path d="M 68 122 C 56 118, 49 109, 53 101 C 55 107, 61 112, 71 114 Z"
+            fill="#A5D3F5" fill-opacity="0.65"/>
+      <path d="M 183 128 C 195 123, 202 114, 198 105 C 195 112, 189 117, 180 120 Z"
+            fill="#D8EEFF" fill-opacity="0.65"/>
+      <path d="M 98 92 C 103 82, 111 76, 116 74 C 110 81, 105 88, 102 97 Z"
+            fill="#E5F4FF" fill-opacity="0.55"/>
     </g>
   </g>
 
-  <!-- Crisp glass rim -->
   <rect x="13" y="13" width="230" height="230" rx="55" ry="55" fill="none" stroke="url(#rim)" stroke-width="2"/>
 </svg>

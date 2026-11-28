@@ -1,0 +1,69 @@
+# Maintainer: John <https://github.com/jJohn313>
+pkgname=vapor-git
+pkgver=1.0.0.r0.g0000000
+pkgrel=1
+pkgdesc="Lightweight, Linux-native Rust/GPU client for Steam (~125 MB PSS, 0 MB idle Steam)"
+arch=('x86_64')
+url="https://github.com/jJohn313/vapor"
+license=('GPL-3.0-or-later')
+depends=(
+  'coreutils'
+  'curl'
+  'procps-ng'
+  'steam'
+  'vulkan-icd-loader'
+  'xdg-utils'
+)
+makedepends=('cargo' 'git')
+optdepends=(
+  'mpv: embedded Dossier video trailers via libmpv.so.2'
+  'libarchive: one-click mod archive extraction (bsdtar)'
+  'unzip: .zip mod archive extraction fallback'
+  'p7zip: .7z mod archive extraction'
+  'zenity: native file picker for non-Steam games and mod archives'
+  'kdialog: KDE native file picker alternative'
+  'steamcmd: optional CLI Workshop downloads'
+  'gamescope: micro-compositor wrapper in Guided Launch Setup'
+  'gamemode: Feral GameMode wrapper in Guided Launch Setup'
+)
+provides=('vapor')
+conflicts=('vapor' 'vapor-bin')
+source=("$pkgname::git+https://github.com/jJohn313/vapor.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/$pkgname"
+  if git describe --long --tags --abbrev=7 >/dev/null 2>&1; then
+    git describe --long --tags --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+  else
+    printf "1.0.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+  fi
+}
+
+prepare() {
+  cd "$srcdir/$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$srcdir/$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --locked
+}
+
+check() {
+  cd "$srcdir/$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --locked
+}
+
+package() {
+  cd "$srcdir/$pkgname"
+  ./install.sh --no-build --prefix /usr --destdir "$pkgdir"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 packaging/config.env.example "$pkgdir/usr/share/doc/$pkgname/config.env.example"
+}
