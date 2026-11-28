@@ -32,7 +32,7 @@ use crate::steam::{
     CachedStoreMeta, CloudStateRaw, CloudSyncReport, DOWNLOAD_REGIONS, GameDlcEntry,
     InstallDriveOption, LaunchContext, LiveDownloadTelemetry, LocalModEntry, NonSteamGame,
     OrphanBloatEntry, OwnedGameStub, SteamAccount, SystemReadiness, UserGameOverride,
-    WorkshopSyncEvent, apply_download_region_live_cdp, delete_orphan_dir, detect_system_readiness,
+    WorkshopSyncEvent, app_data_dir, apply_download_region_live_cdp, delete_orphan_dir, detect_system_readiness,
     discover_install_drives, discover_proton_runtimes, dispatch_real_download,
     dispatch_real_game_launch, dispatch_real_uninstall, dispatch_toggle_dlc, download_region_name,
     ensure_steam_library_skeleton, fetch_live_steam_telemetry, format_relative_timestamp,
@@ -3319,7 +3319,13 @@ impl AppState {
             probe_in_flight: false,
             switched_from_primary: !ran_with_shim && is_alt_launch,
         });
-        if !ran_with_shim && is_alt_launch {
+        let shim_missing = use_shim && !ran_with_shim;
+        if shim_missing {
+            self.toast(
+                "0 MB Shim missing in ~/.local/share/vapor/shim/ — launched via Headless Steam"
+                    .into(),
+            );
+        } else if !ran_with_shim && is_alt_launch {
             if auto_ready {
                 self.toast(format!(
                     "Auto-switched Steam to {persona_name} · launching {title}"
@@ -3739,10 +3745,14 @@ impl AppState {
             }
         });
         self.account_modal_open = false;
-        self.toast(
-            "Opened Steam Account Picker — sign into alt with 'Remember me' checked, then close Steam"
-                .into(),
-        );
+        let tray_hint = if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+            " (use Steam -> Exit in tray if minimized)"
+        } else {
+            ""
+        };
+        self.toast(format!(
+            "Opened Steam Account Picker — sign into alt with 'Remember me' checked, then close Steam{tray_hint}"
+        ));
     }
 
     pub fn refresh_steam_accounts(&mut self) {
@@ -3935,7 +3945,7 @@ impl AppState {
                 // Re-trigger live telemetry for selected game with the newly saved keys
                 self.fetched_appids.clear();
                 self.request_live_telemetry_for_selected();
-                self.toast("Saved API keys to ~/.config/steam-rust/config.env (0600)".into());
+                self.toast("Saved API keys to ~/.config/vapor/config.env (0600)".into());
             }
             Err(e) => self.toast(format!("Failed to save config.env: {e}")),
         }
@@ -4688,9 +4698,7 @@ impl AppState {
             .parent()
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        let compat_data_path = home_dir()
-            .join(".local/share/steam-rust/prefixes")
-            .join(id.to_string());
+        let compat_data_path = app_data_dir().join("prefixes").join(id.to_string());
 
         let entry = NonSteamGame {
             id,
@@ -4764,7 +4772,12 @@ impl AppState {
             }
         });
         self.account_modal_open = false;
-        self.toast("Opened official Steam login — Steam will close & free VRAM when done".into());
+        let msg = if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+            "Opened Steam login — fully quit Steam (Steam -> Exit in tray) when done"
+        } else {
+            "Opened official Steam login — Steam will close & free VRAM when done"
+        };
+        self.toast(msg.into());
     }
 
     pub fn toast(&mut self, msg: String) {
@@ -6163,7 +6176,7 @@ fn build_uninstalled_game_entry(
         install_dir_name: String::new(),
         game_path: "Not installed locally".into(),
         saves_path: format!("~/.local/share/Steam/steamapps/compatdata/{appid}/pfx"),
-        mods_dir: format!("~/.local/share/steam-rust/mods/{appid}"),
+        mods_dir: format!("~/.local/share/vapor/mods/{appid}"),
         mod_engine_hint: None,
         mod_roots: Vec::new(),
         description: cached.short_desc.unwrap_or_else(|| {
@@ -6450,7 +6463,7 @@ fn spawn_single_art_worker(
         }
     };
     let _ = std::thread::Builder::new()
-        .name("steam-rust-art".into())
+        .name("vapor-art".into())
         .spawn(move || {
             let mut last_latest_at = std::time::Instant::now() - std::time::Duration::from_secs(5);
             loop {

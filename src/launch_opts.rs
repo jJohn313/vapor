@@ -1747,7 +1747,7 @@ fn lookup_token_doc(kind: TokenKind, token: &str) -> TokenDoc {
                 token,
                 "Bypasses the third-party publisher launcher and boots directly into the game.",
                 "Saves startup time, reduces background RAM/Chromium bloat, and avoids launcher crashes on Proton/handhelds.",
-                Some("May skip launcher-managed mod profiles or news feeds (use Steam Rust's Mod tab instead)."),
+                Some("May skip launcher-managed mod profiles or news feeds (use Vapor's Mod tab instead)."),
                 SuggestionCategory::Recommended,
                 &[GuideGoal::Balanced, GuideGoal::FpsLatency, GuideGoal::LowPower, GuideGoal::Troubleshoot],
             ),
@@ -4024,7 +4024,7 @@ fn percent_encode(s: &str) -> String {
 
 fn curl_get_quiet(url: &str) -> Option<String> {
     let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "5", "-A", "steam-rust/0.1", url])
+        .args(["-fsSL", "--max-time", "5", "-A", "vapor/0.2", url])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -4037,54 +4037,47 @@ fn curl_get_quiet(url: &str) -> Option<String> {
 
 /// Fetch and cache (14 days) Valve's official Steam Deck Compatibility Report for `appid`.
 pub fn fetch_deck_compat_report(appid: u32) -> Option<DeckCompatReport> {
-    if let Some(home) = std::env::var_os("HOME") {
-        let cache = PathBuf::from(home)
-            .join(".cache/steam-rust/deck_compat")
-            .join(format!("{appid}.txt"));
-        if let Ok(meta) = fs::metadata(&cache) {
-            if let Ok(age) = meta.modified().and_then(|m| SystemTime::now().duration_since(m).map_err(|_| std::io::Error::other("time"))) {
-                if age < Duration::from_secs(14 * 86400) {
-                    if let Ok(raw) = fs::read_to_string(&cache) {
-                        let p: Vec<&str> = raw.trim().split('\t').collect();
-                        if p.len() >= 6 {
-                            return Some(DeckCompatReport {
-                                category: p[0].parse().unwrap_or(0),
-                                requires_launcher: p[1] == "1",
-                                requires_online: p[2] == "1",
-                                has_anticheat_issue: p[3] == "1",
-                                needs_manual_gfx: p[4] == "1",
-                                small_text: p[5] == "1",
-                            });
-                        }
+    let cache = crate::steam::app_cache_dir()
+        .join("deck_compat")
+        .join(format!("{appid}.txt"));
+    if let Ok(meta) = fs::metadata(&cache) {
+        if let Ok(age) = meta.modified().and_then(|m| SystemTime::now().duration_since(m).map_err(|_| std::io::Error::other("time"))) {
+            if age < Duration::from_secs(14 * 86400) {
+                if let Ok(raw) = fs::read_to_string(&cache) {
+                    let p: Vec<&str> = raw.trim().split('\t').collect();
+                    if p.len() >= 6 {
+                        return Some(DeckCompatReport {
+                            category: p[0].parse().unwrap_or(0),
+                            requires_launcher: p[1] == "1",
+                            requires_online: p[2] == "1",
+                            has_anticheat_issue: p[3] == "1",
+                            needs_manual_gfx: p[4] == "1",
+                            small_text: p[5] == "1",
+                        });
                     }
                 }
             }
         }
-        let url = format!(
-            "https://store.steampowered.com/saleaction/ajaxgetdeckappcompatibilityreport?nAppID={appid}"
-        );
-        let raw = curl_get_quiet(&url)?;
-        let report = parse_deck_compat_json(&raw)?;
-        if let Some(parent) = cache.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let payload = format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\n",
-            report.category,
-            if report.requires_launcher { "1" } else { "0" },
-            if report.requires_online { "1" } else { "0" },
-            if report.has_anticheat_issue { "1" } else { "0" },
-            if report.needs_manual_gfx { "1" } else { "0" },
-            if report.small_text { "1" } else { "0" },
-        );
-        let _ = fs::write(&cache, payload);
-        return Some(report);
     }
     let url = format!(
         "https://store.steampowered.com/saleaction/ajaxgetdeckappcompatibilityreport?nAppID={appid}"
     );
     let raw = curl_get_quiet(&url)?;
-    parse_deck_compat_json(&raw)
+    let report = parse_deck_compat_json(&raw)?;
+    if let Some(parent) = cache.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let payload = format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\n",
+        report.category,
+        if report.requires_launcher { "1" } else { "0" },
+        if report.requires_online { "1" } else { "0" },
+        if report.has_anticheat_issue { "1" } else { "0" },
+        if report.needs_manual_gfx { "1" } else { "0" },
+        if report.small_text { "1" } else { "0" },
+    );
+    let _ = fs::write(&cache, payload);
+    Some(report)
 }
 
 /// Pure parser for Valve's `ajaxgetdeckappcompatibilityreport` JSON response.
@@ -4325,8 +4318,7 @@ pub fn lookup_renodx_hdr(title: &str) -> Option<String> {
     if target.len() < 2 {
         return None;
     }
-    let home = std::env::var_os("HOME")?;
-    let cache_path = PathBuf::from(home).join(".cache/steam-rust/renodx_hdr.tsv");
+    let cache_path = crate::steam::app_cache_dir().join("renodx_hdr.tsv");
     let fresh = fs::metadata(&cache_path)
         .ok()
         .and_then(|m| m.modified().ok())
@@ -4363,10 +4355,9 @@ pub fn lookup_renodx_hdr(title: &str) -> Option<String> {
 }
 
 fn cache_path_for(appid: u32) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
     Some(
-        PathBuf::from(home)
-            .join(".cache/steam-rust/launch_hints_v5")
+        crate::steam::app_cache_dir()
+            .join("launch_hints_v5")
             .join(format!("{appid}.tsv")),
     )
 }

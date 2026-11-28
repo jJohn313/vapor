@@ -337,12 +337,12 @@ fn resolve_worker_exe() -> Result<std::path::PathBuf, String> {
     #[cfg(test)]
     {
         let rel = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/release/steam-rust");
+            .join("target/release/vapor");
         if rel.is_file() {
             return Ok(rel);
         }
         let dbg = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/debug/steam-rust");
+            .join("target/debug/vapor");
         if dbg.is_file() {
             return Ok(dbg);
         }
@@ -522,7 +522,7 @@ pub fn run_video_worker_process(url: &str, start_muted: bool) {
         c"mute",
         if start_muted { c"yes" } else { c"no" },
     );
-    set_opt(api, mpv, c"user-agent", c"steam-rust/0.2");
+    set_opt(api, mpv, c"user-agent", c"vapor/0.2");
 
     let init_rc = unsafe { (api.mpv_initialize)(mpv) };
     if init_rc < 0 {

@@ -1,8 +1,8 @@
 [package]
-name = "steam-rust"
+name = "vapor"
 version = "0.1.0"
 edition = "2024"
-description = "Lean, anti-clutter Steam library UI built in Rust with Rune"
+description = "Vapor: A fast, 135MB native Rust client for Steam with integrated mod management, 0MB offline execution, and multi-account library merging."
 
 [dependencies]
 rune = { path = "../rune/crates/rune" }

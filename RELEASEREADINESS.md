@@ -33,28 +33,34 @@
   - **Important:** `~/1_Projects/rune` (`dev`) currently has **11 locally modified uncommitted files** (`image.rs`, `overlay.rs`, `overlay/draw.rs`, `overlay/input.rs`, `overlay/requests.rs`, `platform/layer_shell.rs`, `render/backdrop_blur.rs`, `window.rs`, `window/create.rs`, `window/pacing.rs`).
   - Before changing `Cargo.toml` to a Git URL / fork / submodule for external builders & AUR `makepkg`, those Rune patches must be committed/pushed to a fork (or upstreamed/vendored) and verified against a fresh clone.
 
-### B. Licensing & Legal / Valve Compliance
+### B. Licensing, Branding & IP Defense
 - [ ] **Pick & commit `LICENSE`**:
-  - **Option 1 — `GPL-3.0-or-later` (Recommended for Linux/AUR/distros):** True OSI copyleft; makes closed-source/proprietary commercial forks illegal while remaining acceptable to Arch AUR, Fedora, and Flathub.
+  - **Option 1 — `GPL-3.0-or-later` (Recommended for Linux/AUR/FOSS launch):** True OSI copyleft; 100% libre with no locked features, blocks closed-source commercial forks, and keeps Arch AUR / Fedora / Flathub + Linux community trust intact.
   - **Option 2 — `PolyForm Noncommercial 1.0.0`:** Source-available with an explicit legal ban on all commercial use (accepted on GitHub & AUR, excluded from strict OSI distro repos).
-- [ ] **Brand / Trademark Decision**: Decide whether to keep **`Steam Rust`** with prominent disclaimer (*"Unofficial, unaffiliated community project. Steam is a trademark of Valve Corporation."*) or rename cleanly (e.g., `Crank`) before public launch.
+- [x] **Finalize User-Facing Name & Binary (Trademark Defense)**:
+  - Chosen brand: **`Vapor`** (`vapor` binary & AUR package, `vapor.desktop` with `Name=Vapor`, `GenericName=Steam Client`, `Comment=Lightweight native Rust client for Steam`, `vapor-backend.service`, XDG paths `~/.config/vapor`, `~/.cache/vapor`, `~/.local/share/vapor` with automatic one-time migration from `steam-rust`).
+- [x] **Audit Icons & Assets**: Kept custom Forged Copper Crank SVG (`assets/vapor.svg`) — zero Valve logo/trademark assets shipped.
+- [x] **Add Mandatory Legal Disclaimer (UI Settings/About modal)** / [ ] **(`README.md`)**:
+  > *"Not affiliated with or endorsed by Valve Corporation. Steam and the Steam logo are trademarks or registered trademarks of Valve Corporation in the U.S. and/or other countries. All game artwork provided via SteamGridDB and Steam CDN endpoints remains the property of their respective owners."*
 - [ ] **Verify README/Docs Framing**: Clearly state that 0 MB Shim support requires user-provided Goldberg files for legitimately owned local offline copies and never ships DRM-bypass tooling.
 
 ### C. Code & Cross-DE Polish
-- [ ] **Audit / Remove legacy `steam_tui` fallback paths** in `src/steam.rs`:
-  - `~/.cache/steam_tui/owned_cache.json` (`~L1913`)
-  - `~/.config/steam_tui/config.env` (`~L2100`)
-  - `~/.local/share/steam_tui/shim` (`~L3684`)
-- [ ] **0 MB Shim Setup Notice**: When Goldberg DLLs/SOs are missing in `~/.local/share/steam-rust/shim/`, surface a clearer UI toast/hint instead of silently routing through headless Steam.
-- [ ] **Non-Hyprland Steam GUI Close Hint**: In `launch_official_steam_login` / `launch_official_steam_add_account`, non-Hyprland DEs (KDE/GNOME/Sway) fall back to `pgrep -x steam`. If closing Steam's window minimizes Steam to the system tray, remind the user to choose `Steam -> Exit` from the tray.
-- [ ] **Verify Non-NVIDIA GPU Telemetry**: Double-check AMD/Intel VRAM (`lspci` / sysfs) fallback in `src/launch_opts.rs` and `src/perf_est.rs`.
+- [x] **Audit / Remove legacy `steam_tui` fallback paths** in `src/steam.rs` (`owned_cache.json`, `config.env`, `steam_tui/shim` removed).
+- [x] **0 MB Shim Setup Notice**: Clearer Settings readiness notice + launch fallback toast (`0 MB Shim missing in ~/.local/share/vapor/shim/ — launched via Headless Steam`).
+- [x] **Non-Hyprland Steam GUI Close Hint**: Added `Steam -> Exit` tray reminder in `trigger_steam_sign_in()` and `link_alt_account_via_steam()` when `HYPRLAND_INSTANCE_SIGNATURE` is unset.
+- [x] **Verify Non-NVIDIA GPU Telemetry**: Audited `detect_gpu_and_vram()` (`src/perf_est.rs`) and `query_gpu_vram_mb()` (`src/steam.rs`); added Intel `xe` sysfs (`tile0/memory/vram0/*`, `lmem_total_bytes`) and `/sys/class/drm/*/device/vendor` fallback when `lspci` is absent.
 
-### D. Documentation & Distribution
-- [ ] **Rewrite `README.md`**: Replace the Nov 24 baseline doc with current architecture, screenshots, exact required vs optional runtime dependency matrix, config/API key setup, and install/build guide.
+### D. Documentation, Packaging & Release Artifacts
+- [ ] **Rewrite `README.md`**:
+  - Replace the Nov 24 baseline doc with current architecture, screenshots, exact required vs optional runtime dependency matrix, config/API key setup, and install/build guide.
+  - Include the **Mandatory Valve Legal Disclaimer** (see 2B).
+  - Include the **Hardware & Compositor Support Disclaimer**: *"Tested daily on Hyprland (Wayland) + NVIDIA. Other compositors (KDE, GNOME, Sway) and X11 have theoretical support via Rune's windowing backend, but are currently community-validated."*
+  - Cross-reference `steam-tui` in `README.md` as the proven headless engine precursor, and add a pure optional "buy a coffee" tip-jar link (GitHub Sponsors / Ko-fi) in the footer (no gated features).
+- [ ] **Cross-link `steam-tui` repository**: Add a maintenance/precursor note on `steam-tui` pointing users who want a graphical UI to this client.
 - [ ] **Bump version & ship release artifacts**:
-  - Set `version = "1.0.0"` in `Cargo.toml`.
-  - Add an Arch **AUR `PKGBUILD`** (and clean-prefix `--destdir` support in `install.sh` if needed for packaging).
-  - Publish a **GitHub Release tarball** (`steam-rust`, `assets/steam-rust.desktop`, `assets/steam-rust.svg`, `LICENSE`, `README.md`) + tag `v1.0.0`.
+  - Set `version = "1.0.0"` in `Cargo.toml` and commit a hermetic `Cargo.lock`.
+  - Deploy Arch **AUR `PKGBUILD`** pair under the finalized package name (e.g. `rune-steam-git` / `crank-git` source build + `-bin` pre-compiled release binary, plus clean-prefix `--destdir` support in `install.sh` if needed).
+  - Publish a **GitHub Release tarball** (compiled binary, sample config, `.desktop`, custom SVG icon, `LICENSE`, `README.md`) + tag `v1.0.0`.
 
 ---
 
@@ -90,3 +96,30 @@
    - X11 backend: `WINIT_UNIX_BACKEND=x11 ./target/release/steam-rust`
    - Nested Wayland: `cage -- ./target/release/steam-rust` or `gamescope -W 1920 -H 1080 -- ./target/release/steam-rust`
    - Ubuntu / Fedora `distrobox` smoke test (`/usr/games/steam`, Debian `/usr/lib/x86_64-linux-gnu/libmpv.so.2`).
+
+---
+
+## 5. Post-Tag Launch & Community Distribution (Zero-Budget / Proof Over Pitch)
+
+> Run only **after** Sections 2–4 are complete, `v1.0.0` is tagged with a GitHub Release tarball, and AUR packages are live. Zero paid ads/sponsored posts.
+
+### Step 1: Capture Launch Media
+- [ ] **30–45s Silent Demo Video** (uncompressed, high-FPS `.mp4` / `.webm`) showing:
+  1. Instant launch alongside `btop` (~125 MB PSS / ~135 MB RSS).
+  2. `Play (Shim)` on an offline single-player title (instant start, 0 MB background Steam).
+  3. Live multi-account session swap launching a game from an alt library.
+  4. Atomic `.disabled/` mod toggle on a multi-folder title (e.g., Cyberpunk 2077).
+- [ ] **3–4 Clean Screenshots** showing `21:9` ultrawide and `16:9` OLED-black Hyprland/Wayland layouts.
+
+### Step 2: Community & Press Drops
+- [ ] **`r/linux_gaming` (Reddit)**:
+  - *Focus:* Performance, memory reduction, and anti-CEF utility.
+  - *Pitch:* *"I built an open-source, native Rust client for Steam (135MB RAM, multi-account library merging, built-in mod toggler, and 0MB offline Goldberg shim)."*
+  - *Follow-up:* Immediate top-level comment covering architecture, local credential safety, and build/AUR instructions.
+- [ ] **`r/unixporn` (Reddit)**:
+  - *Focus:* Aesthetic craft, typography, OLED-black styling, and Hyprland/Wayland integration (`21:9` + `16:9` screenshots).
+- [ ] **Hacker News (`Show HN`)**:
+  - *Title:* `Show HN: A native, 135MB Rust frontend for Steam with integrated mod management`
+  - *Angle:* Technical trade-offs (Rune GPU UI, headless Steam/CDP suppression + `cgroup v2` reclaim, atomic `.disabled/` mod trees, browser-only checkout).
+- [ ] **GamingOnLinux (Direct Press Tip)**:
+  - Send a concise 4-line email to Liam Dawe with the repo link, key metrics (~135 MB RAM vs 1 GB+ CEF), and demo video.

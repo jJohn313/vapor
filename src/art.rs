@@ -301,10 +301,9 @@ pub fn load_game_art_into(
 }
 
 fn fast_hero_cache_path(appid: u32) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
     Some(
-        PathBuf::from(home)
-            .join(".cache/steam-rust/art")
+        crate::steam::app_cache_dir()
+            .join("art")
             .join(appid.to_string())
             .join("hero_1280.jpg"),
     )
@@ -316,7 +315,7 @@ pub fn find_in_librarycache(appid: u32, filenames: &[&str]) -> Option<PathBuf> {
 
     // Prefer SteamGridDB / downloaded high-res cache first, then Steam's local librarycache
     let bases = [
-        home_path.join(".cache/steam-rust/art"),
+        crate::steam::app_cache_dir().join("art"),
         home_path.join(".local/share/Steam/appcache/librarycache"),
     ];
 
@@ -462,8 +461,8 @@ pub fn prefetch_achievement_icons_parallel(appid: u32, items: &[(String, String,
     let Some(home) = std::env::var_os("HOME") else {
         return;
     };
-    let dir = PathBuf::from(&home)
-        .join(".cache/steam-rust/ach_icons")
+    let dir = crate::steam::app_cache_dir()
+        .join("ach_icons")
         .join(appid.to_string());
     let _ = fs::create_dir_all(&dir);
     let libcache = PathBuf::from(&home)
@@ -551,8 +550,8 @@ fn load_cached_achievement_icon_raw(
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .collect();
     let suffix = if unlocked { "on" } else { "off" };
-    let dir = PathBuf::from(&home)
-        .join(".cache/steam-rust/ach_icons")
+    let dir = crate::steam::app_cache_dir()
+        .join("ach_icons")
         .join(appid.to_string());
     let path = dir.join(format!("{safe}_{suffix}.img"));
     let fallback_path = dir.join(format!("{safe}_on.img"));

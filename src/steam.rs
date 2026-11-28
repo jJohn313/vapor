@@ -266,18 +266,47 @@ pub fn steam_root() -> PathBuf {
     p1
 }
 
-pub fn app_config_dir() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
+fn xdg_dir(env_var: &str, fallback_rel: &str) -> PathBuf {
+    std::env::var_os(env_var)
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".config"))
-        .join("steam-rust")
+        .unwrap_or_else(|| home_dir().join(fallback_rel))
+}
+
+fn migrate_legacy_xdg_once() {
+    if cfg!(test) {
+        return;
+    }
+    static MIGRATED: OnceLock<()> = OnceLock::new();
+    MIGRATED.get_or_init(|| {
+        for (base_env, fallback_rel) in [
+            ("XDG_CONFIG_HOME", ".config"),
+            ("XDG_CACHE_HOME", ".cache"),
+            ("XDG_DATA_HOME", ".local/share"),
+        ] {
+            let base = xdg_dir(base_env, fallback_rel);
+            let old_dir = base.join("steam-rust");
+            let new_dir = base.join("vapor");
+            if !new_dir.exists() && old_dir.is_dir() {
+                let _ = fs::rename(&old_dir, &new_dir);
+            }
+        }
+    });
+}
+
+pub fn app_config_dir() -> PathBuf {
+    migrate_legacy_xdg_once();
+    xdg_dir("XDG_CONFIG_HOME", ".config").join("vapor")
 }
 
 pub fn app_cache_dir() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".cache"))
-        .join("steam-rust")
+    migrate_legacy_xdg_once();
+    xdg_dir("XDG_CACHE_HOME", ".cache").join("vapor")
+}
+
+pub fn app_data_dir() -> PathBuf {
+    migrate_legacy_xdg_once();
+    xdg_dir("XDG_DATA_HOME", ".local/share").join("vapor")
 }
 
 /// Read all logged-in Steam accounts from `config/loginusers.vdf` so the lightweight shim
@@ -1907,17 +1936,11 @@ pub fn load_owned_games_catalog_ext(
             .map(|age| age.as_secs() > 120)
             .unwrap_or(true);
 
-    // 1. Check local JSON owned-game caches (steam-rust own cache or steam_tui shared cache)
-    let cache_paths = [
-        own_cache,
-        home_dir().join(".cache/steam_tui/owned_cache.json"),
-    ];
-    for path in &cache_paths {
-        if let Ok(raw) = fs::read_to_string(path) {
-            for stub in parse_owned_cache_json(&raw) {
-                if !is_filtered_tool(&stub.name) {
-                    by_id.entry(stub.appid).or_insert(stub);
-                }
+    // 1. Check local JSON owned-game cache
+    if let Ok(raw) = fs::read_to_string(&own_cache) {
+        for stub in parse_owned_cache_json(&raw) {
+            if !is_filtered_tool(&stub.name) {
+                by_id.entry(stub.appid).or_insert(stub);
             }
         }
     }
@@ -2095,20 +2118,15 @@ pub fn read_config_key(key: &str) -> Option<String> {
             return Some(t.to_string());
         }
     }
-    let env_files = [
-        app_config_dir().join("config.env"),
-        home_dir().join(".config/steam_tui/config.env"),
-    ];
+    let env_path = app_config_dir().join("config.env");
     let prefix = format!("{key}=");
-    for p in env_files {
-        if let Ok(raw) = fs::read_to_string(p) {
-            for line in raw.lines() {
-                let t = line.trim();
-                if let Some(rest) = t.strip_prefix(&prefix) {
-                    let val = rest.trim().trim_matches('"').trim_matches('\'');
-                    if !val.is_empty() {
-                        return Some(val.to_string());
-                    }
+    if let Ok(raw) = fs::read_to_string(env_path) {
+        for line in raw.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix(&prefix) {
+                let val = rest.trim().trim_matches('"').trim_matches('\'');
+                if !val.is_empty() {
+                    return Some(val.to_string());
                 }
             }
         }
@@ -2525,7 +2543,7 @@ pub fn shutdown_steam_reclaim_vram() {
         .stderr(Stdio::null())
         .status();
     let _ = Command::new("systemctl")
-        .args(["--user", "stop", "steam-rust-backend.service"])
+        .args(["--user", "stop", "vapor-backend.service"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -2925,7 +2943,7 @@ pub fn spawn_headless_steam_in_cgroup(offline: bool) {
 
     if has_systemd_run {
         let _ = Command::new("systemctl")
-            .args(["--user", "reset-failed", "steam-rust-backend.service"])
+            .args(["--user", "reset-failed", "vapor-backend.service"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2949,7 +2967,7 @@ pub fn spawn_headless_steam_in_cgroup(offline: bool) {
         let mut cmd = Command::new("systemd-run");
         cmd.args([
             "--user",
-            "--unit=steam-rust-backend",
+            "--unit=vapor-backend",
             "--collect",
             "-p",
             "Delegate=yes",
@@ -3450,9 +3468,7 @@ pub fn load_custom_non_steam_games() -> Vec<NonSteamGame> {
             let compat_data_path = if !parts[4].trim().is_empty() {
                 PathBuf::from(parts[4].trim())
             } else {
-                home_dir()
-                    .join(".local/share/steam-rust/prefixes")
-                    .join(id.to_string())
+                app_data_dir().join("prefixes").join(id.to_string())
             };
             let runtime = parts[5].trim().to_string();
             let launch_options = parts.get(6).copied().unwrap_or("").trim().to_string();
@@ -3676,14 +3692,9 @@ pub fn dispatch_real_game_launch(ctx: &LaunchContext) -> Result<(u32, bool), Str
 }
 
 fn find_shim_dir() -> Option<PathBuf> {
-    let own = home_dir().join(".local/share/steam-rust/shim");
+    let own = app_data_dir().join("shim");
     if own.is_dir() {
         return Some(own);
-    }
-    // Seamlessly discover existing Goldberg shim binaries if installed on the system
-    let legacy = home_dir().join(".local/share/steam_tui/shim");
-    if legacy.is_dir() {
-        return Some(legacy);
     }
     None
 }
@@ -3894,11 +3905,14 @@ pub fn restore_shim_prefix_dlls(compat_data_path: &Path) {
             continue;
         }
         for dll in ["steamclient64.dll", "steamclient.dll"] {
-            let bak = dir.join(format!("{dll}.steam-rust-orig"));
             let dst = dir.join(dll);
-            if bak.is_file() {
-                let _ = fs::remove_file(&dst);
-                let _ = fs::rename(&bak, &dst);
+            for suffix in ["vapor-orig", "steam-rust-orig"] {
+                let bak = dir.join(format!("{dll}.{suffix}"));
+                if bak.is_file() {
+                    let _ = fs::remove_file(&dst);
+                    let _ = fs::rename(&bak, &dst);
+                    break;
+                }
             }
         }
     }
@@ -4040,9 +4054,10 @@ fn launch_via_native_shim(ctx: &LaunchContext) -> Result<u32, String> {
                     let dst_dir = ctx.compat_data_path.join(sub);
                     if dst_dir.is_dir() {
                         let dst = dst_dir.join(dll);
-                        let bak = dst_dir.join(format!("{dll}.steam-rust-orig"));
+                        let bak = dst_dir.join(format!("{dll}.vapor-orig"));
+                        let legacy_bak = dst_dir.join(format!("{dll}.steam-rust-orig"));
                         // Preserve original Valve DLL once so Official Steam launches restore cleanly
-                        if dst.is_file() && !bak.is_file() {
+                        if dst.is_file() && !bak.is_file() && !legacy_bak.is_file() {
                             let _ = fs::copy(&dst, &bak);
                         }
                         let _ = fs::remove_file(&dst);
@@ -4168,16 +4183,18 @@ pub fn is_game_or_launcher_alive(child_pid: u32, appid: u32, install_dir_name: &
     false
 }
 
-/// Query real GPU VRAM usage (MB) from AMD sysfs or `nvidia-smi` (non-failing).
+/// Query real GPU VRAM usage (MB) from AMD/Intel DRM sysfs or `nvidia-smi` (non-failing).
 pub fn query_gpu_vram_mb() -> u32 {
-    // AMD / Intel DRM sysfs
+    // AMD (`amdgpu`) / Intel (`xe`) DRM sysfs
     if let Ok(rd) = fs::read_dir("/sys/class/drm") {
         for e in rd.flatten() {
-            let p = e.path().join("device/mem_info_vram_used");
-            if let Ok(raw) = fs::read_to_string(p) {
-                if let Ok(bytes) = raw.trim().parse::<u64>() {
-                    if bytes > 0 {
-                        return (bytes / (1024 * 1024)) as u32;
+            for rel in ["device/mem_info_vram_used", "device/tile0/memory/vram0/used"] {
+                let p = e.path().join(rel);
+                if let Ok(raw) = fs::read_to_string(p) {
+                    if let Ok(bytes) = raw.trim().parse::<u64>() {
+                        if bytes > 0 {
+                            return (bytes / (1024 * 1024)) as u32;
+                        }
                     }
                 }
             }
@@ -5125,7 +5142,7 @@ fn fetch_steamgriddb_art(appid: u32, title: &str, api_key: &str, art_dir: &Path)
             "https://www.steamgriddb.com/api/v2/search/autocomplete/{encoded}"
         );
         let Some(search_json) =
-            curl_get_with_headers(&search_url, &[&auth, "User-Agent: steam-rust/0.1"])
+            curl_get_with_headers(&search_url, &[&auth, "User-Agent: vapor/0.2"])
         else {
             return false;
         };
@@ -5146,7 +5163,7 @@ fn fetch_steamgriddb_art(appid: u32, title: &str, api_key: &str, art_dir: &Path)
     // Fetch Hero banner
     if let Some(json) = curl_get_with_headers(
         &hero_url,
-        &[&auth, "User-Agent: steam-rust/0.1"],
+        &[&auth, "User-Agent: vapor/0.2"],
     ) {
         if let Some(url) = extract_json_str(&json, "\"url\":\"") {
             let ext = if url.ends_with(".webp") {
@@ -5166,7 +5183,7 @@ fn fetch_steamgriddb_art(appid: u32, title: &str, api_key: &str, art_dir: &Path)
     // Fetch Transparent Logo
     if let Some(json) = curl_get_with_headers(
         &logo_url,
-        &[&auth, "User-Agent: steam-rust/0.1"],
+        &[&auth, "User-Agent: vapor/0.2"],
     ) {
         if let Some(url) = extract_json_str(&json, "\"url\":\"") {
             let ext = if url.ends_with(".webp") {
@@ -5922,12 +5939,12 @@ pub fn delete_orphan_dir(path: &Path) -> Result<(), String> {
     fs::remove_dir_all(path).map_err(|e| e.to_string())
 }
 
-/// Create a timestamped `.tar.gz` snapshot of a game's local save directory under `~/Backups/steam-rust-saves/`.
+/// Create a timestamped `.tar.gz` snapshot of a game's local save directory under `~/Backups/vapor-saves/`.
 pub fn snapshot_save_directory(appid: u32, title: &str, save_dir: &Path) -> Result<PathBuf, String> {
     if !save_dir.exists() {
         return Err("Save directory does not exist on disk yet".into());
     }
-    let backup_root = home_dir().join("Backups/steam-rust-saves");
+    let backup_root = home_dir().join("Backups/vapor-saves");
     fs::create_dir_all(&backup_root).map_err(|e| e.to_string())?;
     let slug: String = title
         .chars()

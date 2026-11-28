@@ -3,7 +3,7 @@ use crate::perf_est::{
     RigFpsEstimate, ValveFrameRateStats, estimate_rig_performance, fetch_valve_framerate_stats,
     local_rig_profile,
 };
-use crate::steam::{fetch_hltb_hours, home_dir, load_awacy_anticheat_map};
+use crate::steam::{fetch_hltb_hours, load_awacy_anticheat_map};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
@@ -219,17 +219,11 @@ pub fn palette_seed_for_appid(appid: u32) -> [[u8; 3]; 3] {
 }
 
 fn store_cache_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".cache/steam-rust/store_art")
+    crate::steam::app_cache_dir().join("store_art")
 }
 
 fn watchlist_path() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".config/steam-rust/watchlist.tsv")
+    crate::steam::app_config_dir().join("watchlist.tsv")
 }
 
 pub fn load_local_watchlist() -> Vec<u32> {
@@ -258,7 +252,7 @@ pub fn save_local_watchlist(ids: &[u32]) {
 
 fn curl_get_text(url: &str, timeout_s: &str) -> Option<String> {
     let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", timeout_s, "-A", "steam-rust/0.2", url])
+        .args(["-fsSL", "--max-time", timeout_s, "-A", "vapor/0.2", url])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -274,7 +268,7 @@ fn curl_get_bytes(url: &str, timeout_s: &str) -> Option<Vec<u8>> {
         return None;
     }
     let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", timeout_s, "-A", "steam-rust/0.2", url])
+        .args(["-fsSL", "--max-time", timeout_s, "-A", "vapor/0.2", url])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -367,7 +361,7 @@ pub fn prefetch_store_images_parallel(jobs: &[(u32, &str, String)]) {
             "--max-time",
             "4",
             "-A",
-            "steam-rust/0.2",
+            "vapor/0.2",
             "-K",
             "-",
         ])
@@ -989,7 +983,7 @@ fn extract_appdetails_descriptions(raw: &str, array_key: &str, max: usize) -> Ve
 
 /// Fetch all-time historical low price (USD) from CheapShark's free public API (24h disk cache).
 fn fetch_historical_low_usd(appid: u32) -> Option<f32> {
-    let cache_dir = home_dir().join(".cache/steam-rust/hist_low");
+    let cache_dir = crate::steam::app_cache_dir().join("hist_low");
     let cache_p = cache_dir.join(format!("{appid}.txt"));
     if let Ok(meta) = fs::metadata(&cache_p) {
         let fresh = meta

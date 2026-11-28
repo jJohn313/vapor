@@ -29,7 +29,7 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         .pixels_fit(get_aurora_surface(), SurfaceFit::Fill);
 
     let mut root = el()
-        .key("steam-rust-root")
+        .key("vapor-root")
         .w_full()
         .h_full()
         .fill(gp.bg_deep)
@@ -380,7 +380,7 @@ fn account_auth_modal(s: &AppState, gp: GamePalette) -> El {
                 .wrap(),
         );
 
-    // Compact API Integrations section (stored locally in ~/.config/steam-rust/config.env, chmod 600)
+    // Compact API Integrations section (stored locally in ~/.config/vapor/config.env, chmod 600)
     let key_dot = |configured: bool| {
         row()
             .w(78.0)
@@ -420,7 +420,7 @@ fn account_auth_modal(s: &AppState, gp: GamePalette) -> El {
                         .color(palette::TEXT_SECONDARY),
                 )
                 .child(
-                    text("~/.config/steam-rust/config.env  (chmod 600)")
+                    text("~/.config/vapor/config.env  (chmod 600)")
                         .font(typo::MONO_SM)
                         .color(palette::TEXT_MUTED),
                 ),
@@ -680,23 +680,38 @@ fn account_auth_modal(s: &AppState, gp: GamePalette) -> El {
         );
     if !sr.goldberg_shim_ok {
         readiness_section = readiness_section.child(
-            text("Optional 0 MB Shim: place Goldberg binaries in ~/.local/share/steam-rust/shim/")
+            text("0 MB Shim missing — place Goldberg (gbe_fork) libs in ~/.local/share/vapor/shim/ (using Headless Steam)")
                 .font(typo::MONO_SM)
-                .color(palette::TEXT_MUTED),
+                .color(palette::UPDATE_AMBER)
+                .wrap(),
         );
     }
 
-    let modal = col()
-        .key("account-modal-card")
-        .w(620.0)
-        .padding(24.0)
-        .gap(14.0)
-        .radius(16.0)
-        .fill(gp.bg_deep.alpha(0.95))
-        .border(1.0, gp.accent_border)
-        .backdrop_blur(28.0)
-        .child(header)
-        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+    let about_disclaimer = col()
+        .w_full()
+        .gap(3.0)
+        .child(
+            text(format!(
+                "Vapor v{}  ·  Unofficial native Rust client for Steam (not affiliated with or endorsed by Valve Corporation).",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .font(typo::MONO_SM)
+            .color(palette::TEXT_MUTED)
+            .wrap(),
+        )
+        .child(
+            text("Steam and the Steam logo are trademarks of Valve Corporation. Game artwork belongs to respective owners.")
+                .font(typo::MONO_SM)
+                .color(palette::TEXT_MUTED)
+                .wrap(),
+        );
+
+    let modal_body = col()
+        .key("account-modal-scroll")
+        .w_full()
+        .gap(12.0)
+        .max_h(530.0)
+        .scroll(ScrollSpec { stick_bottom: false })
         .child(accounts_col)
         .child(account_actions)
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
@@ -704,7 +719,22 @@ fn account_auth_modal(s: &AppState, gp: GamePalette) -> El {
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
         .child(readiness_section)
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
-        .child(api_section);
+        .child(api_section)
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        .child(about_disclaimer);
+
+    let modal = col()
+        .key("account-modal-card")
+        .w(640.0)
+        .padding(20.0)
+        .gap(12.0)
+        .radius(16.0)
+        .fill(gp.bg_deep.alpha(0.95))
+        .border(1.0, gp.accent_border)
+        .backdrop_blur(28.0)
+        .child(header)
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        .child(modal_body);
 
     el().key("account-modal-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

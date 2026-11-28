@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Vapor
+GenericName=Steam Client
+Comment=Lightweight native Rust client for Steam
+Exec=vapor
+Icon=vapor
+Terminal=false
+Categories=Game;
+Keywords=steam;games;launcher;proton;gaming;rust;library;store;vapor;
+StartupNotify=true
+StartupWMClass=vapor

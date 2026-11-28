@@ -195,11 +195,31 @@ fn configure_lean_allocator() {
 fn main() {
     configure_lean_allocator();
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("--video-worker") {
-        let url = args.get(2).cloned().unwrap_or_default();
-        let start_muted = args.get(3).map(String::as_str) == Some("1");
-        video::run_video_worker_process(&url, start_muted);
-        return;
+    match args.get(1).map(String::as_str) {
+        Some("-h" | "--help") => {
+            println!(
+                "Vapor {} — Lightweight native Rust client for Steam\n\n\
+                 Usage: vapor [OPTIONS]\n\n\
+                 Options:\n  \
+                   --scene <NAME>   Render a verification scene\n  \
+                   --snap <PATH>    Save headless PNG snapshot (requires --scene)\n  \
+                   -V, --version    Print version information\n  \
+                   -h, --help       Print this help message",
+                env!("CARGO_PKG_VERSION")
+            );
+            return;
+        }
+        Some("-V" | "--version") => {
+            println!("vapor {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some("--video-worker") => {
+            let url = args.get(2).cloned().unwrap_or_default();
+            let start_muted = args.get(3).map(String::as_str) == Some("1");
+            video::run_video_worker_process(&url, start_muted);
+            return;
+        }
+        _ => {}
     }
     let scenes: &[(&str, fn(&mut AppState))] = &[
         ("tier1", |_| {}),
@@ -586,14 +606,14 @@ fn main() {
         }),
     ];
 
-    rune::set_app_id("steam-rust");
+    rune::set_app_id("vapor");
     rune::run(AppSpec::<AppState> {
         min_size: Some((960.0, 620.0)),
         scenes,
         setup: Some(setup_background_api),
         poll: Some(on_poll),
         on_key: Some(on_key),
-        ..AppSpec::new("Steam Rust", (1260.0, 780.0), AppState::new, ui::root_view)
+        ..AppSpec::new("Vapor", (1260.0, 780.0), AppState::new, ui::root_view)
     });
 }
 

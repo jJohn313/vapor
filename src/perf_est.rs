@@ -716,17 +716,34 @@ fn detect_gpu_and_vram() -> (String, f32) {
         }
     }
 
-    // 2. AMD/Intel via sysfs VRAM + lspci
+    // 2. AMD/Intel via sysfs VRAM + lspci / DRM vendor fallback
     let mut vram_gb = 0.0f32;
+    let mut sysfs_vendor: Option<&'static str> = None;
     if let Ok(rd) = fs::read_dir("/sys/class/drm") {
         for e in rd.flatten() {
-            let p = e.path().join("device/mem_info_vram_total");
-            if let Ok(raw) = fs::read_to_string(p) {
-                if let Ok(bytes) = raw.trim().parse::<u64>() {
-                    let gb = bytes as f32 / (1024.0 * 1024.0 * 1024.0);
-                    if gb > vram_gb {
-                        vram_gb = gb;
+            let dev = e.path().join("device");
+            for rel in [
+                "mem_info_vram_total",
+                "tile0/memory/vram0/total",
+                "lmem_total_bytes",
+            ] {
+                if let Ok(raw) = fs::read_to_string(dev.join(rel)) {
+                    if let Ok(bytes) = raw.trim().parse::<u64>() {
+                        let gb = bytes as f32 / (1024.0 * 1024.0 * 1024.0);
+                        if gb > vram_gb {
+                            vram_gb = gb;
+                        }
                     }
+                }
+            }
+            if sysfs_vendor.is_none() {
+                if let Ok(v) = fs::read_to_string(dev.join("vendor")) {
+                    sysfs_vendor = match v.trim() {
+                        "0x1002" => Some("AMD Radeon GPU"),
+                        "0x8086" => Some("Intel Graphics"),
+                        "0x10de" => Some("NVIDIA GPU"),
+                        _ => None,
+                    };
                 }
             }
         }
@@ -736,7 +753,10 @@ fn detect_gpu_and_vram() -> (String, f32) {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout);
             for line in s.lines() {
-                if line.contains("VGA compatible controller") || line.contains("3D controller") {
+                if line.contains("VGA compatible controller")
+                    || line.contains("3D controller")
+                    || line.contains("Display controller")
+                {
                     if let Some((_, desc)) = line.split_once(": ") {
                         return (desc.trim().to_string(), vram_gb);
                     }
@@ -745,7 +765,7 @@ fn detect_gpu_and_vram() -> (String, f32) {
         }
     }
 
-    ("Unknown GPU".to_string(), vram_gb)
+    (sysfs_vendor.unwrap_or("Unknown GPU").to_string(), vram_gb)
 }
 
 fn detect_cpu_info() -> (String, u32) {

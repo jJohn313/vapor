@@ -48,14 +48,13 @@ A lightweight, **Linux-native** Rust/GPU alternative to the Chromium Steam clien
 
 ## Remaining Work for `v1.0.0` (See [RELEASEREADINESS.md](file:///home/john/1_Projects/steam-rust/RELEASEREADINESS.md) for full checklist)
 - [ ] **Unblock External `cargo build` (`../rune` dependency)**: Upstream/push local uncommitted Rune patches (`~/1_Projects/rune` on `dev`: 11 modified files across `image.rs`, `overlay*`, `layer_shell.rs`, `backdrop_blur.rs`, `window*`) or vendor/submodule `rune`, then switch `Cargo.toml` from `../rune/...` paths to a pinned Git revision so anyone (and AUR `makepkg`) can build cleanly.
-- [ ] **License & Valve Branding Decision**:
+- [ ] **License & Remainder of Branding Docs**:
   - Choose and commit `LICENSE`: **`GPL-3.0-or-later`** (OSI copyleft — blocks proprietary/closed-source forks, distro/AUR standard) vs **`PolyForm Noncommercial 1.0.0`** (legally bans commercial use; OK for GitHub + AUR).
-  - Decide whether to keep `Steam Rust` + prominent *"Unofficial, unaffiliated community project. Steam is a trademark of Valve Corporation."* disclaimer or rebrand cleanly (e.g. `Crank`) before public launch.
-- [ ] **Code & UX Polish**:
-  - **Clean Legacy `steam_tui` Fallbacks** (`~/.cache/steam_tui`, `~/.config/steam_tui`, `~/.local/share/steam_tui/shim` in `src/steam.rs`) — audit or drop before public release.
-  - **0 MB Shim Missing Notice**: Surface a clearer setup hint when falling back to headless Steam because Goldberg binaries aren't placed in `~/.local/share/steam-rust/shim/`.
-  - **Non-Hyprland Sign-In Tray Hint**: Mention in the Steam sign-in toast that on KDE/GNOME/Sway users should fully quit Steam from the tray (`Steam -> Exit`) rather than just minimizing its window.
-  - **AMD / Intel VRAM Telemetry Check**: Verify `lspci` / sysfs VRAM fallback on non-NVIDIA GPUs (`src/perf_est.rs` / `src/launch_opts.rs`).
+  - Rebranded codebase/binary/XDG paths/desktop entry to **`Vapor`** (`vapor`, `vapor.desktop`, `vapor.svg`) with UI legal disclaimer in Settings.
+- [x] **Code & UX Polish (`Point 1`)**:
+  - Removed legacy `steam_tui` fallbacks (`owned_cache.json`, `config.env`, `steam_tui/shim` in `src/steam.rs`).
+  - Added missing 0 MB Shim notice/toast (`~/.local/share/vapor/shim/`) and non-Hyprland `Steam -> Exit` tray hint.
+  - Audited/enhanced AMD & Intel VRAM + sysfs vendor telemetry (`src/perf_est.rs` / `src/steam.rs`).
 - [ ] **Documentation & Distribution**:
   - Rewrite [README.md](file:///home/john/1_Projects/steam-rust/README.md) with accurate features, fresh screenshots, runtime dependency table, optional Goldberg user-setup instructions (zero binaries bundled), and install commands.
   - Bump `Cargo.toml` to `1.0.0`, add an Arch AUR `PKGBUILD` + GitHub Release binary/tarball, and run the clean-`HOME`, missing-optional-tool, multi-compositor (X11 / `cage` / `gamescope` / Ubuntu+Fedora `distrobox`), and `--snap` visual test matrix.

@@ -1,5 +1,5 @@
 use crate::model::expand_tilde;
-use crate::steam::{LocalModEntry, app_cache_dir, app_config_dir, home_dir};
+use crate::steam::{LocalModEntry, app_cache_dir, app_config_dir, app_data_dir};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -39,10 +39,6 @@ pub struct ArchiveInstallOutcome {
 }
 
 static THUNDERSTORE_BG_STARTED: OnceLock<()> = OnceLock::new();
-
-fn app_data_dir() -> PathBuf {
-    home_dir().join(".local/share/steam-rust")
-}
 
 pub fn mod_staging_root(appid: u32) -> PathBuf {
     app_data_dir().join("mod_staging").join(appid.to_string())
@@ -1246,7 +1242,7 @@ pub fn pick_mod_archive_dialog() -> Option<PathBuf> {
     if let Ok(out) = Command::new("zenity")
         .args([
             "--file-selection",
-            "--title=Install Mod Archive (Steam Rust)",
+            "--title=Install Mod Archive (Vapor)",
             &format!("--file-filter=Mod Archives | {filter}"),
             "--file-filter=All Files | *",
         ])
@@ -1487,7 +1483,7 @@ pub fn install_mod_archive(
         .to_string();
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "steam-rust-mod-extract-{}-{}",
+        "vapor-mod-extract-{}-{}",
         std::process::id(),
         now_unix_secs()
     ));

@@ -11,7 +11,7 @@ for arg in "$@"; do
         --purge) PURGE=1 ;;
         -h|--help)
             echo "Usage: ./uninstall.sh [--purge]"
-            echo "  --purge  Also remove ~/.config/steam-rust and ~/.cache/steam-rust"
+            echo "  --purge  Also remove ~/.config/vapor and ~/.cache/vapor"
             exit 0
             ;;
         *)
@@ -21,6 +21,7 @@ for arg in "$@"; do
     esac
 done
 
+rm -f "$BIN_DIR/vapor" "$APP_DIR/vapor.desktop" "$ICON_DIR/vapor.svg"
 rm -f "$BIN_DIR/steam-rust" "$APP_DIR/steam-rust.desktop" "$ICON_DIR/steam-rust.svg"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
@@ -31,8 +32,8 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 
 if [[ "$PURGE" -eq 1 ]]; then
-    rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/steam-rust" "${XDG_CACHE_HOME:-$HOME/.cache}/steam-rust"
+    rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/vapor" "${XDG_CACHE_HOME:-$HOME/.cache}/vapor"
     echo "==> Purged config and cache directories."
 fi
 
-echo "==> Uninstalled steam-rust from $BIN_DIR and XDG desktop entries."
+echo "==> Uninstalled vapor from $BIN_DIR and XDG desktop entries."
