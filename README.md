@@ -113,7 +113,7 @@ Import existing Steam `shortcuts.vdf` entries or add standalone `.exe` installer
 | Tier | Dependency | Purpose | Fallback When Missing |
 | :--- | :--- | :--- | :--- |
 | **Required** | `steam` (native), `curl`, `procps-ng` (`pgrep`/`pkill`), `xdg-utils`, `coreutils` (`df`/`kill`), Vulkan driver | Core launcher, CDN/API fetches, headless Steam lifecycle, GPU UI | Core dependency |
-| **Optional** | Goldberg (`gbe_fork`) libs in `~/.local/share/vapor/shim/` | 0 MB offline single-player execution | Falls back to headless Steam |
+| **Recommended (Core)** | Goldberg (`gbe_fork`) libs in `~/.local/share/vapor/shim/` (user-provided) | 0 MB offline single-player execution (primary zero-Steam launch path) | Falls back to headless Steam |
 | **Optional** | `libmpv.so.2` (`mpv`) | Embedded Dossier video trailers (`dlopen`) | Opens trailer in browser |
 | **Optional** | `bsdtar` (`libarchive`) / `unzip` / `7z` | One-click mod archive extraction | Error toast listing required tool |
 | **Optional** | `zenity` / `kdialog` | Native file picker (`+ Add`, `Run EXE`, custom mod folders) | Manual path input |
@@ -145,9 +145,23 @@ cd packaging/aur/vapor-git && makepkg -si
 
 ---
 
-## Optional Configuration
+## Setup & Configuration
 
-### 1. API Keys (Zero Required — Quick Setup)
+### 1. 0 MB Offline Shim (Recommended Core Feature — User-Provided)
+0 MB execution is Vapor's core zero-overhead launch path for legitimately owned offline single-player games. Vapor ships **zero** proprietary Valve binaries and **zero** DRM-bypass tools, so place your own `gbe_fork` build into `~/.local/share/vapor/shim/`:
+```text
+~/.local/share/vapor/shim/
+├── proton/
+│   ├── steamclient64.dll
+│   └── steamclient.dll
+├── x64/
+│   └── steamclient.so
+└── x32/
+    └── steamclient.so
+```
+Once placed, **Settings → System Readiness** flips `0 MB Shim` to green automatically. If omitted (or for VAC/anti-cheat/SteamStub titles), Vapor falls back cleanly to headless Steam.
+
+### 2. API Keys (Optional — Quick Setup)
 Vapor runs out of the box without any API keys. To unlock full `GetOwnedGames` playtime sync and high-res SteamGridDB heroes/logos:
 
 1. Get your **Steam Web API Key** → [https://steamcommunity.com/dev/apikey](https://steamcommunity.com/dev/apikey) *(any domain such as `localhost` works)*
@@ -161,9 +175,6 @@ EOF
 chmod 600 ~/.config/vapor/config.env
 ```
 *(Template also available at [packaging/config.env.example](packaging/config.env.example).)*
-
-### 2. Optional 0 MB Offline Shim (User-Provided)
-Vapor ships **zero** proprietary Valve binaries and **zero** DRM-bypass tools. If you choose to use the optional 0 MB offline execution path for legitimately owned offline copies, place your own `gbe_fork` build under `~/.local/share/vapor/shim/` (`proton/steamclient64.dll`, `proton/steamclient.dll`, `x64/steamclient.so`, `x32/steamclient.so`). When absent, Vapor falls back cleanly to headless Steam.
 
 ---
 
