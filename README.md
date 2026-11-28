@@ -8,7 +8,7 @@
 
 `Linux-native` · `GPL-3.0-or-later` · `Zero Electron / Zero CEF Idle`
 
-[Runtime Proof](#01--zero-bloat-footprint-verified-runtime-proof) · [Library UI](#02--two-tier-library-aurora-ui--ultrawide-support) · [Mod Manager](#03--4-layer-mod-manager--1-click-headless-workshop-sync) · [Guided Launch](#04--dynamic-guided-launch-options--guided-setup) · [Multi-Account](#05--multi-account-merging-live-cdn-switcher--system-readiness) · [Store](#07--minimal-anti-clutter-store--archival-dossier) · [Install](#build--install)
+[Runtime Proof](#01--zero-bloat-footprint-verified-runtime-proof) · [Library UI](#02--two-tier-library-aurora-ui--ultrawide-support) · [Mod Manager](#03--4-layer-mod-manager--1-click-headless-workshop-sync) · [Guided Launch](#04--dynamic-guided-launch-options--guided-setup) · [Multi-Account](#05--multi-account-merging-live-cdn-switcher--system-readiness) · [Store](#07--minimal-anti-clutter-store--archival-dossier) · [Install](#build--install) · [Support](#08--support-vapor)
 
 <img src="docs/screenshots/tier1_1080p.png" alt="Vapor Tier 1 Library View (1920x1080)" width="100%"/>
 
@@ -182,7 +182,16 @@ chmod 600 ~/.config/vapor/config.env
 
 - **Hardware & Compositor Support:** *Tested daily on Hyprland (Wayland) + NVIDIA. Other compositors (KDE, GNOME, Sway) and X11 have theoretical support via Rune's windowing backend, but are currently community-validated.*
 - **Headless Engine Precursor:** Built on the dual-engine architecture proven in [`steam-tui`](https://github.com/jJohn313/steam-tui).
-- **Support (Optional Tip Jar):** Vapor is 100% libre (`GPL-3.0-or-later`) — zero gated features, zero telemetry, zero Chromium bloat. If Vapor freed up ~1 GB of your RAM and you'd like to drop a tip, you can [buy a Reclaimed Megabyte on Ko-fi](https://ko-fi.com/jjohn31360024).
+
+---
+
+## 08 // Support Vapor
+
+<div align="center">
+
+<a href="https://ko-fi.com/jjohn31360024"><img src="docs/screenshots/kofi_card.png" alt="Buy a Reclaimed Megabyte on Ko-fi" width="760"/></a>
+
+</div>
 
 ---
 
