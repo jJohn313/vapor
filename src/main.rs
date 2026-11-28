@@ -364,6 +364,23 @@ fn main() {
             s.open_tier2(0); // Sekiro: non-Workshop -> Universal Local / Nexus Mod Folder
             s.detail_tab = DetailTab::Workshop;
         }),
+        ("tier2-cyberpunk-mods", |s| {
+            let idx = s
+                .games
+                .iter()
+                .position(|g| g.appid == 1091500)
+                .unwrap_or(0);
+            s.open_tier2(idx);
+            s.detail_tab = DetailTab::Workshop;
+            s.load_active_art(idx);
+            s.aurora_colors = s.games[idx].palette.aurora_rgb;
+            let gp = s.games[idx].palette;
+            art::update_aurora_surface(
+                &s.aurora_colors,
+                [gp.bg_deep.r * 255.0, gp.bg_deep.g * 255.0, gp.bg_deep.b * 255.0],
+                2.1,
+            );
+        }),
         ("tier2-mod-page", |s| {
             s.open_tier2(0);
             s.detail_tab = DetailTab::Workshop;

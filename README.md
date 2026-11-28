@@ -4,9 +4,11 @@
 
 # Vapor
 
-**A fast, ~125 MB PSS native Rust/GPU client for Steam on Linux — integrated 4-layer mod manager, 0 MB offline execution, headless `cgroup v2` Steam reclaim, and multi-account library merging.**
+**A fast, Linux-native Rust/GPU client for Steam — ~120 MB PSS / 0 MB background Steam when idle, 4-layer mod management, 0 MB offline execution, and multi-account library merging.**
 
 `Linux-native` · `GPL-3.0-or-later` · `Zero Electron / Zero CEF Idle`
+
+[Runtime Proof](#01--zero-bloat-footprint-verified-runtime-proof) · [Library UI](#02--two-tier-library-aurora-ui--ultrawide-support) · [Mod Manager](#03--4-layer-mod-manager--1-click-headless-workshop-sync) · [Guided Launch](#04--dynamic-guided-launch-options--guided-setup) · [Multi-Account](#05--multi-account-merging-live-cdn-switcher--system-readiness) · [Store](#07--minimal-anti-clutter-store--archival-dossier) · [Install](#build--install)
 
 <img src="docs/screenshots/tier1_1080p.png" alt="Vapor Tier 1 Library View (1920x1080)" width="100%"/>
 
@@ -16,20 +18,17 @@
 
 ## 01 // Zero-Bloat Footprint (Verified Runtime Proof)
 
-Vapor renders directly on the GPU via [Rune](https://github.com/jJohn313/rune) and leaves Valve's Chromium/CEF client completely off when idle (**0 MB background Steam**). On a real **1,138-game** library (`target/release/vapor`), `/proc/<pid>/smaps_rollup`, `ps`, and `ldd` measure:
+Vapor renders directly on the GPU via [Rune](https://github.com/jJohn313/rune) and leaves Valve's Chromium/CEF client completely off when idle (**0 MB background Steam**). On a live **1,138-game** library (`target/release/vapor`), `btop`, `/proc/<pid>/smaps_rollup`, and `ldd` measure:
+
+<img src="docs/screenshots/ram_btop_proof.png" alt="btop showing live Vapor memory footprint on a 1,138-game library" width="100%"/>
 
 ```text
-$ ps -p 189431 -o pid,rss:10,vsz:12,%mem,comm
-    PID        RSS          VSZ %MEM COMMAND
- 189431     181752       508024  0.5 vapor
-
-$ grep -E "^(Rss|Pss|Anonymous|Private_Dirty|Swap):" /proc/189431/smaps_rollup
-Rss:              171048 kB    (~167.0 MB incl. shared system/Vulkan libs)
-Pss:              127208 kB    (~124.2 MB proportional memory footprint)
-Private_Dirty:     58572 kB    (~57.2 MB private dirty heap)
-Anonymous:         52228 kB
+$ grep -E "^(Rss|Pss|Private_Dirty|Swap):" /proc/293457/smaps_rollup
+Rss:              166088 kB    (~162 MiB RSS / 171M in btop incl. shared Vulkan & system libs)
+Pss:              119686 kB    (~117 MiB proportional physical RAM)
+Private_Dirty:     53132 kB    (~52 MiB private Rust heap & UI allocations)
 Swap:                  0 kB
-STEAM_PIDS=none                (0 MB background Steam / steamwebhelper)
+# STEAM_PIDS=none              (0 MB background Steam / steamwebhelper)
 
 $ ldd target/release/vapor
 	linux-vdso.so.1
@@ -39,8 +38,8 @@ $ ldd target/release/vapor
 	/lib64/ld-linux-x86-64.so.2
 ```
 
-- Embedded store trailers load `libmpv.so.2` lazily via `dlopen` in an isolated child process and drop back to **0 MB** on exit.
-- When Steam *is* woken for official launches, downloads, or Workshop syncs, `vapor-backend.service` splits `core/` and `webhelper/` (`cpu.weight = 10`) under delegated `cgroup v2` and triggers one-shot `memory.reclaim` into `zram0`, then shuts Steam down when idle.
+- **Why PSS (~117–125 MB) vs `btop` RSS (`171M`):** `btop`'s `MemB` column reports **RSS**, which counts 100% of shared system/Vulkan/Mesa `.so` mappings; Linux **PSS** (`smaps_rollup`) gives Vapor's true proportional share (~120 MB), and **`Private_Dirty`** (~52 MB) is Vapor's own private allocation.
+- **Lazy Video & `cgroup v2` Isolation:** Store trailers load `libmpv.so.2` via `dlopen` in an isolated child process and return to **0 MB** on exit. When Steam is woken for official launches, downloads, or Workshop syncs, `vapor-backend.service` splits `core/` and `webhelper/` (`cpu.weight = 10`) under delegated `cgroup v2`, triggers one-shot `memory.reclaim` into `zram0`, and shuts Steam down when idle.
 
 ---
 
@@ -56,18 +55,25 @@ A clutter-free split library (**Tier 1**) expands into a full-screen game dossie
 
 ## 03 // 4-Layer Mod Manager & 1-Click Headless Workshop Sync
 
-Manage Steam Workshop subscriptions and local mods from one pane:
-- **4-Layer Mod Resolver:** Curated AAA multi-root manifest + Thunderstore `ecosystem-schema` JSON + Engine/Loader auto-detection (Unreal `~mods`/UE4SS, Unity BepInEx/MelonLoader, Creation Engine, RE Engine) + custom folders.
-- **Archive Sniffing & Atomic `.disabled/` Toggles:** Extracts `.zip`/`.7z`/`.tar.*` packages into `~/.local/share/vapor/mod_staging/<appid>/` and deploys via hardlinks with zero-copy enable/disable toggles.
+Works seamlessly across both **non-Workshop / local mod setups** (including multi-root AAA titles and Non-Steam games) and **Steam Workshop titles**:
+
+- **4-Layer Mod Resolver:** Curated AAA multi-root manifest + Thunderstore `ecosystem-schema` JSON + Engine/Loader auto-detection (Unreal `~mods`/UE4SS, Unity BepInEx/MelonLoader, Creation Engine, RE Engine, REDengine 4) + custom folders.
+- **Archive Sniffing & Atomic `.disabled/` Toggles:** Extracts `.zip`/`.7z`/`.tar.*` archives into `~/.local/share/vapor/mod_staging/<appid>/` and hardlink-deploys across roots with instant non-destructive `.disabled/` toggles.
 - **1-Click `Sync Workshop`:** Wakes headless cgroup-reclaimed Steam over local CDP (auto-switching to the owning alt account if needed) and pulls subscribed items with live progress.
 
-<img src="docs/screenshots/tier2_workshop.png" alt="Vapor Workshop and Mod Manager" width="100%"/>
+**Multi-Root Local Mods — Cyberpunk 2077 (`1,645` mods across 6 REDengine 4 folders):**
+<img src="docs/screenshots/cyberpunk_mods.png" alt="Cyberpunk 2077 Multi-Root Mod Manager in Vapor" width="100%"/>
+
+**Steam Workshop + Headless Sync — DayZ (`61` subscribed mods):**
+<img src="docs/screenshots/tier2_workshop.png" alt="DayZ Steam Workshop and Mod Manager in Vapor" width="100%"/>
 
 ---
 
 ## 04 // Dynamic Guided Launch Options (`✦ Guided Setup`)
 
 Inspects your compositor (`hyprctl`, `wlr-randr`, `kscreen-doctor`, `xrandr`), HDR/VRR state, GPU/VRAM, `$PATH` wrappers (`gamemoderun`, `gamescope`, `mangohud`), Khronos Vulkan layers, 15 proxy DLLs, 11 engines, `umu-protonfixes`, Lutris, PCGamingWiki, Valve Deck Compat, ProtonDB, and RenoDX HDR mods — with mutually exclusive radio groups and **Guide Focus** presets (`Balanced`, `Max FPS`, `Visuals & HDR`, `Low Power`, `Stability`) written straight back to `localconfig.vdf`.
+
+> **Status note:** Dynamic Launch Options are functional and behave well across common engines and compositors, though edge cases and minor tweaks are still being refined.
 
 <img src="docs/screenshots/launch_wizard.png" alt="Vapor Dynamic Guided Launch Setup" width="100%"/>
 
@@ -78,7 +84,7 @@ Inspects your compositor (`hyprctl`, `wlr-randr`, `kscreen-doctor`, `xrandr`), H
 Unifies libraries across your Primary and linked Alt accounts (`loginusers.vdf`):
 - **Silent Auto-Switch:** Automatically switches `AutoLoginUser` + `MostRecent` for **Install/Update**, **Sync Workshop**, and **Play (Steam)**, restoring your Primary account on completion/exit (with cross-account download queue guard).
 - **0 MB Goldberg Shim (`Option A`):** Launches supported offline single-player titles without Steam, using the owning account's `SteamID64` and `GseSavePath` pointing directly at `~/.local/share/Steam/userdata/<uid>` so saves stay unified.
-- **Live CDP Download Region (CDN) Switcher & System Readiness Strip:** Swap Steam's CDN cell mid-download with zero restart, and see live green/amber status for optional dependencies.
+- **Live CDP Download Region (CDN) Switcher & System Readiness Strip:** Swap Steam's CDN cell mid-download with zero restart, and spot optional dependency status at a glance.
 
 <img src="docs/screenshots/accounts_modal.png" alt="Vapor Accounts, CDN Switcher, and System Readiness" width="100%"/>
 
@@ -118,13 +124,6 @@ Import existing Steam `shortcuts.vdf` entries or add standalone `.exe` installer
 
 ## Build & Install
 
-### Arch Linux (AUR)
-```bash
-paru -S vapor-git   # build from source (packaging/aur/vapor-git/PKGBUILD)
-# or pre-compiled release binary:
-paru -S vapor-bin   # packaging/aur/vapor-bin/PKGBUILD
-```
-
 ### Build From Source (Any Linux Distro)
 ```bash
 git clone https://github.com/jJohn313/vapor.git
@@ -136,17 +135,32 @@ For development (`~/.local/bin/vapor` symlinked to `target/release/vapor`):
 ./install.sh --dev
 ```
 
+### Arch Linux (`makepkg` / AUR PKGBUILDs)
+`PKGBUILD` recipes are included in [packaging/aur/vapor-git/PKGBUILD](packaging/aur/vapor-git/PKGBUILD) and [packaging/aur/vapor-bin/PKGBUILD](packaging/aur/vapor-bin/PKGBUILD):
+```bash
+cd packaging/aur/vapor-git && makepkg -si
+# Once published to AUR:
+# paru -S vapor-git   (or paru -S vapor-bin)
+```
+
 ---
 
 ## Optional Configuration
 
-### 1. API Keys (Zero Required)
-Vapor runs out-of-the-box without any API keys. To unlock full `GetOwnedGames` playtime sync and high-res SteamGridDB heroes/logos, copy [packaging/config.env.example](packaging/config.env.example) to `~/.config/vapor/config.env` (`chmod 600`) or paste keys inside the **Settings / Accounts** modal:
+### 1. API Keys (Zero Required — Quick Setup)
+Vapor runs out of the box without any API keys. To unlock full `GetOwnedGames` playtime sync and high-res SteamGridDB heroes/logos:
+
+1. Get your **Steam Web API Key** → [https://steamcommunity.com/dev/apikey](https://steamcommunity.com/dev/apikey) *(any domain such as `localhost` works)*
+2. Get your **SteamGridDB API Key** → [https://www.steamgriddb.com/profile/preferences/api](https://www.steamgriddb.com/profile/preferences/api)
+3. Replace the placeholders below with your keys and run (or paste them directly inside the **Settings / Accounts** modal):
 ```bash
-mkdir -p ~/.config/vapor
-cp packaging/config.env.example ~/.config/vapor/config.env
+mkdir -p ~/.config/vapor && cat <<'EOF' > ~/.config/vapor/config.env
+STEAM_API_KEY="YOUR_STEAM_API_KEY"
+STEAMGRIDDB_API_KEY="YOUR_STEAMGRIDDB_API_KEY"
+EOF
 chmod 600 ~/.config/vapor/config.env
 ```
+*(Template also available at [packaging/config.env.example](packaging/config.env.example).)*
 
 ### 2. Optional 0 MB Offline Shim (User-Provided)
 Vapor ships **zero** proprietary Valve binaries and **zero** DRM-bypass tools. If you choose to use the optional 0 MB offline execution path for legitimately owned offline copies, place your own `gbe_fork` build under `~/.local/share/vapor/shim/` (`proton/steamclient64.dll`, `proton/steamclient.dll`, `x64/steamclient.so`, `x32/steamclient.so`). When absent, Vapor falls back cleanly to headless Steam.
