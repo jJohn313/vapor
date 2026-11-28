@@ -18,15 +18,15 @@
 
 ## 01 // Zero-Bloat Footprint (Verified Runtime Proof)
 
-Vapor renders directly on the GPU via [Rune](https://github.com/jJohn313/rune) and leaves Valve's Chromium/CEF client completely off when idle (**0 MB background Steam**). On a live **1,138-game** library (`target/release/vapor`), `btop`, `/proc/<pid>/smaps_rollup`, and `ldd` measure:
+Vapor renders directly on the GPU via [Rune](https://github.com/jJohn313/rune) and leaves Valve's Chromium/CEF client completely off when idle (**0 MB background Steam**). On a live multi-account library (**430+ owned games across 3 linked accounts, 1,138 GB installed across 63 manifests**), `btop`, `/proc/<pid>/smaps_rollup`, and `ldd` measure:
 
-<img src="docs/screenshots/ram_btop_proof.png" alt="btop showing live Vapor memory footprint on a 1,138-game library" width="100%"/>
+<img src="docs/screenshots/ram_btop_proof.png" alt="btop showing live Vapor memory footprint on a multi-account library" width="100%"/>
 
 ```text
-$ grep -E "^(Rss|Pss|Private_Dirty|Swap):" /proc/293457/smaps_rollup
-Rss:              166088 kB    (~162 MiB RSS / 171M in btop incl. shared Vulkan & system libs)
-Pss:              119686 kB    (~117 MiB proportional physical RAM)
-Private_Dirty:     53132 kB    (~52 MiB private Rust heap & UI allocations)
+$ grep -E "^(Rss|Pss|Private_Dirty|Swap):" /proc/379201/smaps_rollup
+Rss:              170844 kB    (~167 MiB RSS / 175M in btop incl. shared Vulkan & system libs)
+Pss:              126915 kB    (~124 MiB proportional physical RAM)
+Private_Dirty:     59228 kB    (~58 MiB private Rust heap & UI allocations)
 Swap:                  0 kB
 # STEAM_PIDS=none              (0 MB background Steam / steamwebhelper)
 
@@ -38,7 +38,7 @@ $ ldd target/release/vapor
 	/lib64/ld-linux-x86-64.so.2
 ```
 
-- **Why PSS (~117–125 MB) vs `btop` RSS (`171M`):** `btop`'s `MemB` column reports **RSS**, which counts 100% of shared system/Vulkan/Mesa `.so` mappings; Linux **PSS** (`smaps_rollup`) gives Vapor's true proportional share (~120 MB), and **`Private_Dirty`** (~52 MB) is Vapor's own private allocation.
+- **Why PSS (~124 MB) vs `btop` RSS (`175M`):** `btop`'s `MemB` column reports **RSS**, which counts 100% of shared system/Vulkan/Mesa `.so` mappings; Linux **PSS** (`smaps_rollup`) gives Vapor's true proportional share (~124 MiB), and **`Private_Dirty`** (~58 MiB) is Vapor's own private allocation.
 - **Lazy Video & `cgroup v2` Isolation:** Store trailers load `libmpv.so.2` via `dlopen` in an isolated child process and return to **0 MB** on exit. When Steam is woken for official launches, downloads, or Workshop syncs, `vapor-backend.service` splits `core/` and `webhelper/` (`cpu.weight = 10`) under delegated `cgroup v2`, triggers one-shot `memory.reclaim` into `zram0`, and shuts Steam down when idle.
 
 ---
