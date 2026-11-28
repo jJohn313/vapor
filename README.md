@@ -182,6 +182,7 @@ chmod 600 ~/.config/vapor/config.env
 
 - **Hardware & Compositor Support:** *Tested daily on Hyprland (Wayland) + NVIDIA. Other compositors (KDE, GNOME, Sway) and X11 have theoretical support via Rune's windowing backend, but are currently community-validated.*
 - **Headless Engine Precursor:** Built on the dual-engine architecture proven in [`steam-tui`](https://github.com/jJohn313/steam-tui).
+- **Support (Optional Tip Jar):** Vapor is 100% libre (`GPL-3.0-or-later`) — zero gated features, zero telemetry, zero Chromium bloat. If Vapor freed up ~1 GB of your RAM and you'd like to drop a tip, you can [buy a Reclaimed Megabyte on Ko-fi](https://ko-fi.com/jjohn31360024).
 
 ---
 

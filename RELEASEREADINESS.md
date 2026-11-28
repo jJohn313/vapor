@@ -50,10 +50,10 @@
 ### D. Documentation, Packaging & Release Artifacts
 - [x] **Rewrite `README.md`**:
   - Replaced baseline doc with visual-proof game-dossier layout, verified `/proc/<pid>/smaps_rollup` (`127,208 kB` PSS) + `ldd` telemetry, `--snap` screenshots (`docs/screenshots/`), runtime dependency matrix, `config.env` + user-provided Goldberg shim setup, install/build guide, Valve legal disclaimer, Hyprland + NVIDIA disclaimer, and `steam-tui` cross-link.
-- [ ] **Add Ko-fi / Sponsors tip-jar link** to `README.md` footer & `.github/FUNDING.yml` once Ko-fi URL is finalized.
+- [x] **Add Ko-fi tip-jar link** to `README.md` footer & `.github/FUNDING.yml` (`https://ko-fi.com/jjohn31360024`).
 - [ ] **Cross-link `steam-tui` repository**: Add a maintenance/precursor note on `steam-tui` pointing users who want a graphical UI to `jJohn313/vapor`.
 - [x] **Bump `Cargo.toml` to `1.0.0` + `Cargo.lock` + `--destdir` + AUR `PKGBUILD`s (`packaging/aur/vapor-git/PKGBUILD`, `packaging/aur/vapor-bin/PKGBUILD`, `packaging/config.env.example`)**.
-- [ ] **Rename GitHub/Forgejo repo to `jJohn313/vapor`, build release tarball, tag `v1.0.0`, and push AUR packages**.
+- [ ] **Build release tarball, tag `v1.0.0`, and publish AUR packages** (repo already renamed to `jJohn313/vapor`).
 
 ---
 
