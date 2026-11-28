@@ -56,7 +56,7 @@ A lightweight, **Linux-native** Rust/GPU alternative to the Chromium Steam clien
 - [x] **Documentation & Packaging (`v1.0.0` Prep)**:
   - Rewrote [README.md](file:///home/john/1_Projects/steam-rust/README.md) with game-dossier visual proof (`docs/screenshots/`), real `smaps_rollup`/`ldd` footprint, runtime dependency matrix, and redesigned `Vapor` SVG icon ([vapor.svg](file:///home/john/1_Projects/steam-rust/assets/vapor.svg)).
   - Bumped `Cargo.toml` / `Cargo.lock` to `1.0.0`, added `--destdir` to `install.sh`, added AUR `PKGBUILD`s under `packaging/aur/`, and verified clean-`HOME`, `--snap`, and X11 smoke checks.
-- [ ] **Final Release Steps (Point 2 — awaiting green light)**: Cross-link `steam-tui`, align Forgejo repo slug + flip `jJohn313/vapor` Public + enable Sponsorships, cut `v1.0.0` tarball + tag + GitHub Release, and publish AUR `vapor-git` / `vapor-bin` (Ko-fi link & `jJohn313/vapor` rename done).
+- [/] **Final Release Steps (awaiting manual Public flip -> AUR)**: `steam-tui` cross-linked & `v1.0.0` release tarball (`09b5c809...`) + `vapor-bin` SHA-256 prepped; next: manual `jJohn313/vapor` Public + Sponsorships toggle, `v1.0.0` tag & GitHub Release asset upload, then AUR `vapor-git` / `vapor-bin` publish.
 
 ---
 

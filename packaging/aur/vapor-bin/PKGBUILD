@@ -28,8 +28,7 @@ optdepends=(
 provides=('vapor')
 conflicts=('vapor' 'vapor-git')
 source=("vapor-v${pkgver}-x86_64.tar.gz::https://github.com/jJohn313/vapor/releases/download/v${pkgver}/vapor-v${pkgver}-x86_64.tar.gz")
-# Update with `sha256sum vapor-v1.0.0-x86_64.tar.gz` when publishing the GitHub Release tarball.
-sha256sums=('SKIP')
+sha256sums=('09b5c809e6b14586a9c6e601d21155153ecb7fdb38f0400514c30979543ee897')
 
 package() {
   cd "$srcdir/vapor-v${pkgver}-x86_64"

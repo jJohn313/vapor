@@ -51,9 +51,9 @@
 - [x] **Rewrite `README.md`**:
   - Replaced baseline doc with visual-proof game-dossier layout, verified `/proc/<pid>/smaps_rollup` (`127,208 kB` PSS) + `ldd` telemetry, `--snap` screenshots (`docs/screenshots/`), runtime dependency matrix, `config.env` + user-provided Goldberg shim setup, install/build guide, Valve legal disclaimer, Hyprland + NVIDIA disclaimer, and `steam-tui` cross-link.
 - [x] **Add Ko-fi tip-jar link** to `README.md` footer & `.github/FUNDING.yml` (`https://ko-fi.com/jjohn31360024`).
-- [ ] **Cross-link `steam-tui` repository**: Add a maintenance/precursor note on `steam-tui` pointing users who want a graphical UI to `jJohn313/vapor`.
+- [x] **Cross-link `steam-tui` repository**: Added a prominent precursor notice on `jJohn313/steam-tui` pointing desktop GUI users to `jJohn313/vapor`.
 - [x] **Bump `Cargo.toml` to `1.0.0` + `Cargo.lock` + `--destdir` + AUR `PKGBUILD`s (`packaging/aur/vapor-git/PKGBUILD`, `packaging/aur/vapor-bin/PKGBUILD`, `packaging/config.env.example`)**.
-- [ ] **Build release tarball, tag `v1.0.0`, and publish AUR packages** (repo already renamed to `jJohn313/vapor`).
+- [/] **Build release tarball, tag `v1.0.0`, and publish AUR packages**: `vapor-v1.0.0-x86_64.tar.gz` (`09b5c809...`) assembled & hashed into `vapor-bin/PKGBUILD`; awaiting manual Public flip + `v1.0.0` tag/release + AUR push.
 
 ---
 
