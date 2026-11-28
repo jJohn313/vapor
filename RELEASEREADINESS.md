@@ -28,15 +28,12 @@
 ## 2. Not Done Yet (Must Finish Before Tagging `v1.0.0`)
 
 ### A. Build & Dependency Blockers (Critical)
-- [ ] **Remove local `../rune` path dependency in `Cargo.toml`**:
-  - Currently `rune` and 4 `[patch.crates-io]` crates (`wgpu-hal`, `winit`, `parley_engine`, `accesskit_windows`) point to `../rune/...`.
-  - **Important:** `~/1_Projects/rune` (`dev`) currently has **11 locally modified uncommitted files** (`image.rs`, `overlay.rs`, `overlay/draw.rs`, `overlay/input.rs`, `overlay/requests.rs`, `platform/layer_shell.rs`, `render/backdrop_blur.rs`, `window.rs`, `window/create.rs`, `window/pacing.rs`).
-  - Before changing `Cargo.toml` to a Git URL / fork / submodule for external builders & AUR `makepkg`, those Rune patches must be committed/pushed to a fork (or upstreamed/vendored) and verified against a fresh clone.
+- [x] **Remove local `../rune` path dependency in `Cargo.toml`**:
+  - Committed the 10 Linux/Wayland/overlay/blur patches in `~/1_Projects/rune` onto branch `vapor` (`dfccef98`) and pushed to fork `https://github.com/jJohn313/rune.git`.
+  - Pinned `rune` and all 4 `[patch.crates-io]` crates (`wgpu-hal`, `winit`, `parley_engine`, `accesskit_windows`) in `Cargo.toml` to `rev = "dfccef9878f125202aa95dca1bf87c876fe8cf3d"` with updated `Cargo.lock`.
 
 ### B. Licensing, Branding & IP Defense
-- [ ] **Pick & commit `LICENSE`**:
-  - **Option 1 — `GPL-3.0-or-later` (Recommended for Linux/AUR/FOSS launch):** True OSI copyleft; 100% libre with no locked features, blocks closed-source commercial forks, and keeps Arch AUR / Fedora / Flathub + Linux community trust intact.
-  - **Option 2 — `PolyForm Noncommercial 1.0.0`:** Source-available with an explicit legal ban on all commercial use (accepted on GitHub & AUR, excluded from strict OSI distro repos).
+- [x] **Pick & commit `LICENSE`**: Committed `GPL-3.0-or-later` (`LICENSE`).
 - [x] **Finalize User-Facing Name & Binary (Trademark Defense)**:
   - Chosen brand: **`Vapor`** (`vapor` binary & AUR package, `vapor.desktop` with `Name=Vapor`, `GenericName=Steam Client`, `Comment=Lightweight native Rust client for Steam`, `vapor-backend.service`, XDG paths `~/.config/vapor`, `~/.cache/vapor`, `~/.local/share/vapor` with automatic one-time migration from `steam-rust`).
 - [x] **Audit Icons & Assets**: Kept custom Forged Copper Crank SVG (`assets/vapor.svg`) — zero Valve logo/trademark assets shipped.

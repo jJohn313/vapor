@@ -47,9 +47,9 @@ A lightweight, **Linux-native** Rust/GPU alternative to the Chromium Steam clien
 ---
 
 ## Remaining Work for `v1.0.0` (See [RELEASEREADINESS.md](file:///home/john/1_Projects/steam-rust/RELEASEREADINESS.md) for full checklist)
-- [ ] **Unblock External `cargo build` (`../rune` dependency)**: Upstream/push local uncommitted Rune patches (`~/1_Projects/rune` on `dev`: 11 modified files across `image.rs`, `overlay*`, `layer_shell.rs`, `backdrop_blur.rs`, `window*`) or vendor/submodule `rune`, then switch `Cargo.toml` from `../rune/...` paths to a pinned Git revision so anyone (and AUR `makepkg`) can build cleanly.
-- [ ] **License & Remainder of Branding Docs**:
-  - Choose and commit `LICENSE`: **`GPL-3.0-or-later`** (OSI copyleft — blocks proprietary/closed-source forks, distro/AUR standard) vs **`PolyForm Noncommercial 1.0.0`** (legally bans commercial use; OK for GitHub + AUR).
+- [x] **Unblock External `cargo build` (`../rune` dependency)**: Committed the 10 Rune patches to `jJohn313/rune` (`vapor` branch @ `dfccef98`) and pinned `Cargo.toml` + `Cargo.lock` to the HTTPS Git rev so external builders and AUR `makepkg` build cleanly.
+- [x] **License & Branding**:
+  - Committed `GPL-3.0-or-later` in [LICENSE](file:///home/john/1_Projects/steam-rust/LICENSE).
   - Rebranded codebase/binary/XDG paths/desktop entry to **`Vapor`** (`vapor`, `vapor.desktop`, `vapor.svg`) with UI legal disclaimer in Settings.
 - [x] **Code & UX Polish (`Point 1`)**:
   - Removed legacy `steam_tui` fallbacks (`owned_cache.json`, `config.env`, `steam_tui/shim` in `src/steam.rs`).

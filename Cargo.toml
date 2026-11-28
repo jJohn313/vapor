@@ -5,14 +5,14 @@ edition = "2024"
 description = "Vapor: A fast, 135MB native Rust client for Steam with integrated mod management, 0MB offline execution, and multi-account library merging."
 
 [dependencies]
-rune = { path = "../rune/crates/rune" }
+rune = { git = "https://github.com/jJohn313/rune.git", rev = "dfccef9878f125202aa95dca1bf87c876fe8cf3d" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 [patch.crates-io]
-wgpu-hal = { path = "../rune/vendor/wgpu-hal" }
-winit = { path = "../rune/vendor/winit" }
-parley_engine = { path = "../rune/vendor/parley_engine" }
-accesskit_windows = { path = "../rune/vendor/accesskit_windows" }
+wgpu-hal = { git = "https://github.com/jJohn313/rune.git", rev = "dfccef9878f125202aa95dca1bf87c876fe8cf3d" }
+winit = { git = "https://github.com/jJohn313/rune.git", rev = "dfccef9878f125202aa95dca1bf87c876fe8cf3d" }
+parley_engine = { git = "https://github.com/jJohn313/rune.git", rev = "dfccef9878f125202aa95dca1bf87c876fe8cf3d" }
+accesskit_windows = { git = "https://github.com/jJohn313/rune.git", rev = "dfccef9878f125202aa95dca1bf87c876fe8cf3d" }
 
 [profile.release]
 lto = "thin"
