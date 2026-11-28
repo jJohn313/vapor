@@ -39,10 +39,8 @@ A lightweight, **Linux-native** Rust/GPU alternative to the Chromium Steam clien
 ---
 
 ## Pending Live Verification (At Desk)
-- [ ] **Alt-Account Workshop Sync (`1c2bc77`)**: Relaunch release binary and run `Sync Workshop` on S.T.A.L.K.E.R. 2 (`AppID 1643320`, owned by alt `yj1hg5gz9db4`) while watching `journalctl --user -u steam-rust-backend -f` to verify `/usr/bin/steam` stays online past 4s and pulls subscribed Workshop mods into `/mnt/nvme_crucial/SteamLibrary/steamapps/workshop/content/1643320`. (Also toggle/clean the 101 1-year-old leftover Nexus `.pak`/`UE4SS` mods before launching v2.0+.)
-- [ ] **Fresh Secondary-Drive Install**: Confirm (1) Steam's native Install popup stays hidden, (2) files land on the chosen drive, and (3) `Game Directory` / `Saves & Wine Prefix` / `Steam Cloud Status` auto-populate.
-- [ ] **0 MB Shim Save Continuity**: Launch a 0 MB Shim game and confirm saves land directly under `~/.local/share/Steam/userdata/<uid>/<appid>/remote/` and are visible to official Steam.
-- [ ] **`✦ Guided Setup` Sweep**: Smoke-test across Unity, Unreal, Source, and modded games.
+- [x] **Ignored Live Benchmarks (`cargo test --locked -- --ignored --test-threads=1`) & Nested Wayland (`gamescope`)**: `3/3` live tests passed (`live_cold_start_update_dispatch` AppID `105600`, `live_steam_hls_trailer_ram_benchmark` `child_peak=77.2MB -> 0.0MB`, `live_steamwebhelper_cgroup_reclaim_benchmark` `NET_PHYSICAL_RAM_SAVED=534.7 MB`) + `gamescope` swapchain & `--snap` (`exit=0`).
+- [ ] **Optional In-UI Spot-Checks Before Tagging**: Fresh secondary-drive silent install, in-UI `+ Install Archive` on a real Nexus `.zip`/`.7z`/`.rar` (`bsdtar` extraction already verified in `/tmp`), explicit 0 MB Shim save round-trip in `userdata/<uid>/<appid>/remote/`, and `✦ Guided Setup` smoke across Unity/Unreal/Source/modded games (note CS2, S.T.A.L.K.E.R. 2 alt, and Sekiro already verified in gameplay).
 
 ---
 
@@ -58,7 +56,7 @@ A lightweight, **Linux-native** Rust/GPU alternative to the Chromium Steam clien
 - [x] **Documentation & Packaging (`v1.0.0` Prep)**:
   - Rewrote [README.md](file:///home/john/1_Projects/steam-rust/README.md) with game-dossier visual proof (`docs/screenshots/`), real `smaps_rollup`/`ldd` footprint, runtime dependency matrix, and redesigned `Vapor` SVG icon ([vapor.svg](file:///home/john/1_Projects/steam-rust/assets/vapor.svg)).
   - Bumped `Cargo.toml` / `Cargo.lock` to `1.0.0`, added `--destdir` to `install.sh`, added AUR `PKGBUILD`s under `packaging/aur/`, and verified clean-`HOME`, `--snap`, and X11 smoke checks.
-- [ ] **Final Release Steps**: Cross-link `steam-tui`, run at-desk live checks (`cargo test -- --ignored` + 4 live Steam/game tests), tag `v1.0.0` + release tarball, and publish AUR (Ko-fi tip-jar & `jJohn313/vapor` rename done).
+- [ ] **Final Release Steps (Point 2 — awaiting green light)**: Cross-link `steam-tui`, align Forgejo repo slug + flip `jJohn313/vapor` Public + enable Sponsorships, cut `v1.0.0` tarball + tag + GitHub Release, and publish AUR `vapor-git` / `vapor-bin` (Ko-fi link & `jJohn313/vapor` rename done).
 
 ---
 

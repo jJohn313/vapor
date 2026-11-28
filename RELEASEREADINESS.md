@@ -62,7 +62,7 @@
 | Tier | Dependency | Purpose | Fallback When Missing |
 | :--- | :--- | :--- | :--- |
 | **Required** | `steam` (native), `curl`, `procps-ng` (`pgrep`/`pkill`), `xdg-utils`, `coreutils` (`df`/`kill`), Vulkan driver | Core launcher, CDN/API fetches, headless Steam lifecycle, GPU UI | Core dependency |
-| **Optional** | Goldberg (`gbe_fork`) libs in `~/.local/share/steam-rust/shim/` | 0 MB offline game launching | Falls back to headless Steam |
+| **Optional** | Goldberg (`gbe_fork`) libs in `~/.local/share/vapor/shim/` | 0 MB offline game launching | Falls back to headless Steam |
 | **Optional** | `libmpv.so.2` (`mpv`) | Embedded Dossier video trailers (`dlopen`) | Opens trailer in browser |
 | **Optional** | `bsdtar` (`libarchive`) / `unzip` / `7z` | One-click mod archive extraction | Error toast with tool requirement |
 | **Optional** | `zenity` / `kdialog` | Native file picker (`+ Add`, `Run EXE`, custom mod folders) | Cancel / manual path input |
@@ -75,11 +75,9 @@
 
 1. **Automated Tests & Live Benchmarks:**
    - [x] `cargo test --locked` (`22/22` pass, `0` warnings)
-   - [ ] `cargo test -- --ignored` (live Steam HLS trailer RAM + live `cgroup v2` reclaim benchmarks)
-2. **At-Desk Functional Checks:**
-   - [ ] Live `Sync Workshop` on alt-owned S.T.A.L.K.E.R. 2 (`1c2bc77`) via `journalctl --user -u vapor-backend -f`
-   - [ ] Secondary-drive silent install + manifest re-hydration
-   - [ ] 0 MB Shim save round-trip under `userdata/<uid>/<appid>/remote/`
+   - [x] `cargo test --locked -- --ignored --test-threads=1 --nocapture` (`3/3` pass: `live_cold_start_update_dispatch` AppID `105600` `StateFlags=4`, `live_steam_hls_trailer_ram_benchmark` `45` frames `child_peak=77.2MB -> 0.0MB`, `live_steamwebhelper_cgroup_reclaim_benchmark` `-537.9 MB` PSS / `NET_PHYSICAL_RAM_SAVED=534.7 MB`)
+2. **At-Desk / Manual Functional Checks:**
+   - [ ] Explicit end-to-end UI spot-checks (alt-account `Sync Workshop` while tailing `journalctl --user -u vapor-backend -f`, fresh secondary-drive silent install + manifest re-hydration, in-UI `+ Install Archive` pick/deploy, and explicit 0 MB Shim save round-trip under `userdata/<uid>/<appid>/remote/`; CS2, S.T.A.L.K.E.R. 2 alt, and Sekiro gameplay + `1643320` Workshop content on disk already verified)
 3. **Clean First-Run Sandbox (`Ephemeral Home`):**
    - [x] `HOME=/tmp/vapor_fresh_smoke ./target/release/vapor` (3s cold startup, `0` panics)
    - [x] Restricted-`PATH` smoke test (`Archives`, `Picker`, `cgroup v2` amber chips + graceful fallback verified)
@@ -87,7 +85,7 @@
    - [x] `--scene` + `--snap` across `tier1`, `tier2-overview`, `tier2-workshop`, `launch-wizard`, `accounts-modal`, `add-game-modal`, `store-landing`, `store-dossier` (`docs/screenshots/`)
 5. **Cross-DE / Multi-Distro Smoke Tests:**
    - [x] X11 backend: `WINIT_UNIX_BACKEND=x11 DISPLAY=:0 ./target/release/vapor` (3s clean run)
-   - [ ] Nested Wayland (`gamescope -W 1920 -H 1080 -- vapor`; `cage` & `distrobox` not installed on host)
+   - [x] Nested Wayland: `gamescope -W 1920 -H 1080 -- ./target/release/vapor --scene tier1-showcase` (175 Hz WSI swapchain held cleanly) + `gamescope -W 1280 -H 720 -- ... --snap` (`exit=0`, `1.7M` PNG; `cage` & `distrobox` not installed on host)
 
 ---
 
