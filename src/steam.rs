@@ -170,6 +170,9 @@ pub struct CachedStoreMeta {
     pub workshop_items: Vec<WorkshopItemMeta>,
     pub workshop_discover: Vec<WorkshopItemMeta>,
     pub art_updated: bool,
+    pub drm_notice: Option<String>,
+    pub is_online_only: bool,
+    pub protonfix_advisories: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -178,6 +181,8 @@ pub struct UserGameOverride {
     pub launch_options: Option<String>,
     pub runtime: Option<String>,
     pub custom_exe: Option<String>,
+    /// Empirical 0 MB Shim result learned from real launches (`"verified"` or `"blocked"`).
+    pub shim_compat: Option<String>,
 }
 
 use std::sync::OnceLock;
@@ -1098,14 +1103,19 @@ pub fn inspect_install_binary_and_ac(
     let mut found_exe = false;
 
     let mut dirs_to_scan = vec![(install_path.to_path_buf(), 0usize)];
+    let mut visited_entries = 0usize;
     while let Some((dir, depth)) = dirs_to_scan.pop() {
-        if depth > 3 {
+        if depth > 5 || visited_entries > 2500 {
             continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            visited_entries += 1;
+            if visited_entries > 2500 {
+                break;
+            }
             let p = entry.path();
             let name_low = entry
                 .file_name()
@@ -1123,26 +1133,79 @@ pub fn inspect_install_binary_and_ac(
                     anticheat = Some("BattlEye Anti-Cheat".into());
                 } else if name_low.contains("gameguard") || name_low.contains("nprotect") {
                     anticheat = Some("nProtect GameGuard".into());
+                } else if name_low.contains("eaanticheat") || name_low.contains("javelin") {
+                    anticheat = Some("EA Javelin Anti-Cheat".into());
+                } else if name_low.contains("xigncode") {
+                    anticheat = Some("XIGNCODE3 Anti-Cheat".into());
+                } else if name_low == "anticheatexpert" || name_low == "ace" {
+                    anticheat = Some("Anti-Cheat Expert (ACE)".into());
                 }
-                if depth < 3
+                if depth < 5
                     && !name_low.starts_with('.')
-                    && name_low != "mono"
-                    && name_low != "data"
-                    && name_low != "maps"
-                    && name_low != "sounds"
-                    && name_low != "textures"
+                    && !matches!(
+                        name_low.as_str(),
+                        "mono"
+                            | "data"
+                            | "maps"
+                            | "sounds"
+                            | "sound"
+                            | "audio"
+                            | "textures"
+                            | "paks"
+                            | "streamingassets"
+                            | "assets"
+                            | "movies"
+                            | "videos"
+                            | "shaders"
+                            | "localization"
+                            | "locales"
+                            | "_commonredist"
+                            | "redist"
+                    )
                 {
                     dirs_to_scan.push((p, depth + 1));
                 }
                 continue;
             }
 
+            // Anti-cheat binaries
             if name_low.contains("easyanticheat") || name_low == "start_protected_game.exe" {
                 anticheat.get_or_insert_with(|| "Easy Anti-Cheat (EAC)".into());
             } else if name_low.contains("beservice") || name_low.contains("beclient") {
                 anticheat.get_or_insert_with(|| "BattlEye Anti-Cheat".into());
             } else if name_low == "vac.dll" || name_low == "libvac.so" {
                 anticheat.get_or_insert_with(|| "Valve Anti-Cheat (VAC)".into());
+            } else if name_low.contains("eaanticheat") || name_low.contains("javelin") {
+                anticheat.get_or_insert_with(|| "EA Javelin Anti-Cheat".into());
+            } else if name_low.contains("xigncode") || name_low == "x3.xem" {
+                anticheat.get_or_insert_with(|| "XIGNCODE3 Anti-Cheat".into());
+            } else if name_low.contains("anticheatexpert") || name_low.starts_with("ace-base") {
+                anticheat.get_or_insert_with(|| "Anti-Cheat Expert (ACE)".into());
+            } else if name_low.starts_with("mhyprot") || name_low.contains("ricochet") {
+                anticheat.get_or_insert_with(|| "Kernel Anti-Cheat".into());
+            }
+
+            // Hard 3rd-party DRM & publisher launcher DLLs/EXEs that break 0 MB Goldberg Shim
+            if steamstub_drm.is_none() {
+                if name_low == "dbdata.dll" || name_low.contains("denuvo") {
+                    steamstub_drm = Some("Denuvo Anti-Tamper DRM");
+                } else if name_low == "upc.exe"
+                    || name_low.starts_with("uplay_r1_loader")
+                    || name_low.starts_with("uplay_r2_loader")
+                    || name_low.starts_with("ubiorbitapi")
+                {
+                    steamstub_drm = Some("Ubisoft Connect Launcher DRM");
+                } else if name_low == "eadesktop.exe"
+                    || name_low == "link2ea.exe"
+                    || name_low == "activationui.exe"
+                {
+                    steamstub_drm = Some("EA App / Origin Launcher DRM");
+                } else if name_low == "socialclub.dll"
+                    || name_low == "playgtav.exe"
+                    || name_low.starts_with("rockstarlauncher")
+                {
+                    steamstub_drm = Some("Rockstar Games Launcher DRM");
+                }
             }
 
             if name_low.ends_with(".exe")
@@ -1152,8 +1215,10 @@ pub fn inspect_install_binary_and_ac(
                 && !name_low.contains("unins")
             {
                 found_exe = true;
-                if steamstub_drm.is_none() && pe_has_steamstub(&p) {
-                    steamstub_drm = Some("Valve SteamStub DRM");
+                if steamstub_drm.is_none() {
+                    if let Some(drm) = inspect_pe_drm(&p) {
+                        steamstub_drm = Some(drm);
+                    }
                 }
             } else if name_low.ends_with(".x86_64") || name_low.ends_with(".x86") || !name_low.contains('.') {
                 if is_elf_binary(&p) {
@@ -1253,26 +1318,8 @@ pub fn inspect_steam_cloud_and_saves(
         }
     }
 
-    // Check recent Steam cloud_log.txt for any explicit sync error/conflict on this AppID
-    let mut cloud_log_error: Option<String> = None;
-    let cloud_log = steam_root().join("logs/cloud_log.txt");
-    if let Ok(raw) = fs::read_to_string(cloud_log) {
-        let needle = format!("[AppID {appid}]");
-        for line in raw.lines().rev().take(350) {
-            if line.contains(&needle) {
-                let low = line.to_lowercase();
-                if low.contains("conflict") {
-                    cloud_log_error = Some("Cloud Save Conflict".to_string());
-                    break;
-                } else if low.contains("failed") || low.contains("error") {
-                    cloud_log_error = Some("Cloud Sync Failed".to_string());
-                    break;
-                } else if low.contains("file is in sync") || low.contains("already synced") {
-                    break;
-                }
-            }
-        }
-    }
+    // Check recent Steam cloud_log.txt once per process (instead of re-reading the log N times at startup)
+    let cloud_log_error: Option<String> = read_cloud_log_error_for_app(appid);
 
     // Resolve concrete local save directory on disk
     let primary_save_dir = if let Some((root_id, rel)) = first_rel_path {
@@ -1348,6 +1395,44 @@ pub fn inspect_steam_cloud_and_saves(
     }
 }
 
+/// Parse the tail of Steam's `logs/cloud_log.txt` ONCE per process into a map of `appid -> error`,
+/// avoiding N redundant full-file reads during startup library indexing.
+fn read_cloud_log_error_for_app(appid: u32) -> Option<String> {
+    static CLOUD_ERRORS: OnceLock<HashMap<u32, Option<String>>> = OnceLock::new();
+    let map = CLOUD_ERRORS.get_or_init(|| {
+        let mut out: HashMap<u32, Option<String>> = HashMap::new();
+        let cloud_log = steam_root().join("logs/cloud_log.txt");
+        let Ok(raw) = fs::read_to_string(cloud_log) else {
+            return out;
+        };
+        for line in raw.lines().rev().take(500) {
+            let Some(pos) = line.find("[AppID ") else {
+                continue;
+            };
+            let rest = &line[pos + "[AppID ".len()..];
+            let Some(end) = rest.find(']') else {
+                continue;
+            };
+            let Ok(id) = rest[..end].trim().parse::<u32>() else {
+                continue;
+            };
+            if out.contains_key(&id) {
+                continue;
+            }
+            let low = line.to_lowercase();
+            if low.contains("conflict") {
+                out.insert(id, Some("Cloud Save Conflict".to_string()));
+            } else if low.contains("failed") || low.contains("error") {
+                out.insert(id, Some("Cloud Sync Failed".to_string()));
+            } else if low.contains("file is in sync") || low.contains("already synced") {
+                out.insert(id, None);
+            }
+        }
+        out
+    });
+    map.get(&appid).and_then(|v| v.clone())
+}
+
 fn is_elf_binary(path: &Path) -> bool {
     use std::io::Read;
     let Ok(mut f) = fs::File::open(path) else {
@@ -1357,38 +1442,98 @@ fn is_elf_binary(path: &Path) -> bool {
     f.read_exact(&mut magic).is_ok() && &magic == b"\x7fELF"
 }
 
-fn pe_has_steamstub(path: &Path) -> bool {
-    use std::io::Read;
+/// Inspect a Windows PE binary's section headers (seeking directly past any DOS stub / rich header
+/// so section tables past 4 KB are never missed) for Valve SteamStub (`.bind`/`.steam`) or Denuvo.
+pub fn inspect_pe_drm(path: &Path) -> Option<&'static str> {
+    use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = fs::File::open(path) else {
-        return false;
+        return None;
     };
-    let mut header = [0u8; 4096];
-    let Ok(n) = f.read(&mut header) else {
-        return false;
+    let mut dos = [0u8; 64];
+    if f.read_exact(&mut dos).is_err() || &dos[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32::from_le_bytes([dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f]]) as u64;
+    if pe_off > 16 * 1024 * 1024 || f.seek(SeekFrom::Start(pe_off)).is_err() {
+        return None;
+    }
+    let mut coff = [0u8; 24];
+    if f.read_exact(&mut coff).is_err() || &coff[0..4] != b"PE\0\0" {
+        return None;
+    }
+    let num_sec = (u16::from_le_bytes([coff[6], coff[7]]) as usize).min(64);
+    let opt_sz = u16::from_le_bytes([coff[20], coff[21]]) as u64;
+    if f.seek(SeekFrom::Start(pe_off + 24 + opt_sz)).is_err() {
+        return None;
+    }
+    let mut sec_buf = vec![0u8; num_sec * 40];
+    let Ok(n) = f.read(&mut sec_buf) else {
+        return None;
     };
-    if n < 128 || &header[0..2] != b"MZ" {
-        return false;
-    }
-    let pe_off = u32::from_le_bytes([header[0x3c], header[0x3d], header[0x3e], header[0x3f]]) as usize;
-    if pe_off + 24 > n || &header[pe_off..pe_off + 4] != b"PE\0\0" {
-        return false;
-    }
-    let num_sec = u16::from_le_bytes([header[pe_off + 6], header[pe_off + 7]]) as usize;
-    let opt_sz = u16::from_le_bytes([header[pe_off + 20], header[pe_off + 21]]) as usize;
-    let mut sec_off = pe_off + 24 + opt_sz;
-    for _ in 0..num_sec.min(32) {
-        if sec_off + 40 > n {
-            break;
-        }
-        let sec_name = std::str::from_utf8(&header[sec_off..sec_off + 8])
+    let full_secs = n / 40;
+    for i in 0..full_secs {
+        let off = i * 40;
+        let sec_name = std::str::from_utf8(&sec_buf[off..off + 8])
             .unwrap_or("")
             .trim_end_matches('\0');
         if sec_name == ".bind" || sec_name == ".steam" {
-            return true;
+            return Some("Valve SteamStub DRM");
         }
-        sec_off += 40;
+        if sec_name.eq_ignore_ascii_case(".denuvo") || sec_name.eq_ignore_ascii_case(".arch0") {
+            return Some("Denuvo Anti-Tamper DRM");
+        }
     }
-    false
+    None
+}
+
+/// Classify whether Steam Store `appdetails` DRM / account / online-only metadata blocks 0 MB Shim.
+pub fn store_meta_shim_block_reason(
+    drm_notice: Option<&str>,
+    is_online_only: bool,
+) -> Option<&'static str> {
+    if let Some(drm) = drm_notice {
+        let l = drm.to_lowercase();
+        if l.contains("denuvo") {
+            return Some("Denuvo Anti-Tamper DRM (Steam Store)");
+        }
+        if l.contains("ubisoft") || l.contains("uplay") {
+            return Some("Ubisoft Connect DRM (Steam Store)");
+        }
+        if l.contains("ea app") || l.contains("origin") || l.contains("electronic arts") {
+            return Some("EA App / Origin DRM (Steam Store)");
+        }
+        if l.contains("rockstar") {
+            return Some("Rockstar Games Launcher (Steam Store)");
+        }
+        if l.contains("battle.net") || l.contains("2k launcher") || l.contains("securom") {
+            return Some("Third-Party DRM / Launcher (Steam Store)");
+        }
+        if l.contains("always-online")
+            || l.contains("active internet")
+            || l.contains("third-party account")
+            || l.contains("requires 3rd-party account")
+        {
+            return Some("Mandatory Online / 3rd-Party Account (Steam Store)");
+        }
+    }
+    if is_online_only {
+        return Some("Online-Only Multiplayer (Steam Store)");
+    }
+    None
+}
+
+/// Inspect a crashed 0 MB Shim game's log tail for Steam initialization / DRM / license errors.
+pub fn log_indicates_shim_drm_failure(log_tail: &str) -> bool {
+    let l = log_tail.to_lowercase();
+    l.contains("steamapi_init")
+        || l.contains("unable to initialize steam")
+        || l.contains("steam must be running")
+        || l.contains("steam is not running")
+        || l.contains("no licenses")
+        || l.contains("denuvo")
+        || l.contains("steamstub")
+        || l.contains("failed to load steamclient")
+        || l.contains("application load error")
 }
 
 /// Parse Valve's local binary `UserGameStatsSchema_<appid>.bin` + `UserGameStats_<uid>_<appid>.bin`
@@ -1812,6 +1957,10 @@ pub fn load_user_overrides() -> HashMap<u32, UserGameOverride> {
                             .get(4)
                             .filter(|s| !s.is_empty())
                             .map(|s| (*s).to_string()),
+                        shim_compat: parts
+                            .get(5)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| (*s).to_string()),
                     },
                 );
             }
@@ -1826,12 +1975,13 @@ pub fn save_user_overrides(map: &HashMap<u32, UserGameOverride>) {
     let mut lines = Vec::new();
     for (appid, ov) in map {
         lines.push(format!(
-            "{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}",
             appid,
             ov.mods_dir.as_deref().unwrap_or("").replace('\t', " "),
             ov.launch_options.as_deref().unwrap_or("").replace('\t', " "),
             ov.runtime.as_deref().unwrap_or("").replace('\t', " "),
-            ov.custom_exe.as_deref().unwrap_or("").replace('\t', " ")
+            ov.custom_exe.as_deref().unwrap_or("").replace('\t', " "),
+            ov.shim_compat.as_deref().unwrap_or("").replace('\t', " ")
         ));
     }
     let _ = fs::write(dir.join("overrides.tsv"), lines.join("\n"));
@@ -1872,7 +2022,10 @@ pub fn discover_proton_runtimes() -> Vec<String> {
         if let Ok(entries) = fs::read_dir(dir) {
             for e in entries.flatten() {
                 let p = e.path();
-                if p.is_dir() && (p.join("compatibilitytool.vdf").is_file() || p.join("proton").is_file()) {
+                if p.is_dir()
+                    && (p.join("compatibilitytool.vdf").is_file() || p.join("proton").is_file())
+                    && proton_dir_matches_host_arch(&p)
+                {
                     if let Some(name) = e.file_name().to_str() {
                         if seen.insert(name.to_string()) {
                             found.push(name.to_string());
@@ -1917,6 +2070,468 @@ pub fn discover_proton_runtimes() -> Vec<String> {
         rank(a).cmp(&rank(b)).then_with(|| b.cmp(a))
     });
     found
+}
+
+/// Latest GE-Proton GitHub release metadata for 1-click / automatic Proton updates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtonReleaseInfo {
+    pub tag: String,
+    pub tarball_url: String,
+    pub sha512_url: Option<String>,
+}
+
+/// Outcome of an in-place GE-Proton install/upgrade.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtonInstallOutcome {
+    pub installed_name: String,
+    pub replaced: Vec<String>,
+}
+
+/// Normalize a Proton directory/tag name for version comparison (strips trailing arch suffixes).
+fn normalize_proton_tag(s: &str) -> String {
+    let low = s.trim().to_lowercase();
+    for suffix in ["-x86_64", "_x86_64", "-aarch64", "_aarch64", "-arm64", "_arm64"] {
+        if let Some(stripped) = low.strip_suffix(suffix) {
+            return stripped.to_string();
+        }
+    }
+    low
+}
+
+/// Check whether a release asset filename / directory name is compatible with `host_arch`
+/// (e.g. rejects `-aarch64`/`-arm64` on `x86_64`, and rejects `-x86_64` on `aarch64`).
+pub fn asset_matches_host_arch(name: &str, host_arch: &str) -> bool {
+    let low = name.to_lowercase();
+    let is_arm = low.contains("aarch64") || low.contains("arm64");
+    let is_x64 = low.contains("x86_64") || low.contains("amd64") || low.contains("x64");
+    match host_arch {
+        "x86_64" => !is_arm,
+        "aarch64" => is_arm && !is_x64,
+        _ => !is_arm,
+    }
+}
+
+/// Read the ELF `e_machine` field (bytes 18..20 LE) from a binary (`0x3E` = x86_64, `0xB7` = aarch64).
+fn elf_machine_type(path: &Path) -> Option<u16> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 20];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != b"\x7fELF" {
+        return None;
+    }
+    Some(u16::from_le_bytes([hdr[18], hdr[19]]))
+}
+
+/// Verify a Proton directory matches the host CPU architecture via both directory name and
+/// ELF `e_machine` inspection of its bundled `wineserver`/`wine64`/`wine` binary.
+pub fn proton_dir_matches_host_arch(dir: &Path) -> bool {
+    let host_arch = std::env::consts::ARCH;
+    if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+        if !asset_matches_host_arch(name, host_arch) {
+            return false;
+        }
+    }
+    let expected_em: Option<u16> = match host_arch {
+        "x86_64" => Some(0x003E),
+        "aarch64" => Some(0x00B7),
+        _ => None,
+    };
+    if let Some(want_em) = expected_em {
+        for rel in [
+            "files/bin/wineserver",
+            "files/bin/wine64",
+            "files/bin/wine",
+            "dist/bin/wineserver",
+            "dist/bin/wine64",
+        ] {
+            let cand = dir.join(rel);
+            if let Some(em) = elf_machine_type(&cand) {
+                return em == want_em;
+            }
+        }
+    }
+    true
+}
+
+/// Pure parser for GitHub Releases JSON (`GloriousEggroll/proton-ge-custom/releases/latest`).
+/// Selects the tarball and matching `.sha512sum` strictly for the current machine's architecture.
+pub fn parse_ge_proton_release_json(raw: &str) -> Option<ProtonReleaseInfo> {
+    parse_ge_proton_release_json_for_arch(raw, std::env::consts::ARCH)
+}
+
+/// Architecture-parameterized GitHub Releases parser (enables unit testing both `x86_64` and `aarch64`).
+pub fn parse_ge_proton_release_json_for_arch(raw: &str, host_arch: &str) -> Option<ProtonReleaseInfo> {
+    let tag = extract_json_str(raw, "\"tag_name\":\"")
+        .or_else(|| extract_json_str(raw, "\"tag_name\": \""))?;
+    if tag.is_empty() {
+        return None;
+    }
+    let mut tarballs: Vec<String> = Vec::new();
+    let mut checksums: Vec<String> = Vec::new();
+    let mut rest = raw;
+    while let Some(idx) = rest.find("\"browser_download_url\":") {
+        let slice = &rest[idx + "\"browser_download_url\":".len()..];
+        let trimmed = slice.trim_start();
+        if let Some(after_q) = trimmed.strip_prefix('"') {
+            if let Some(end_q) = after_q.find('"') {
+                let url = after_q[..end_q].replace("\\/", "/");
+                if url.ends_with(".tar.gz") {
+                    tarballs.push(url);
+                } else if url.ends_with(".sha512sum") {
+                    checksums.push(url);
+                }
+            }
+        }
+        rest = &rest[idx + "\"browser_download_url\":".len()..];
+    }
+
+    // Prefer exact host-arch tagged tarball, then any arch-compatible tarball
+    let tarball_url = tarballs
+        .iter()
+        .find(|u| {
+            let l = u.to_lowercase();
+            match host_arch {
+                "x86_64" => l.contains("x86_64") || l.contains("amd64"),
+                "aarch64" => l.contains("aarch64") || l.contains("arm64"),
+                _ => false,
+            }
+        })
+        .or_else(|| tarballs.iter().find(|u| asset_matches_host_arch(u, host_arch)))
+        .cloned()?;
+
+    let tar_stem = tarball_url
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(".tar.gz")
+        .to_lowercase();
+    let sha512_url = checksums
+        .iter()
+        .find(|u| {
+            let fname = u.rsplit('/').next().unwrap_or("").to_lowercase();
+            !tar_stem.is_empty() && fname.starts_with(&tar_stem)
+        })
+        .or_else(|| checksums.iter().find(|u| asset_matches_host_arch(u, host_arch)))
+        .cloned();
+
+    Some(ProtonReleaseInfo {
+        tag,
+        tarball_url,
+        sha512_url,
+    })
+}
+
+/// Check if a GE-Proton release tag is already installed in `available_runtimes`
+/// (checks normalized directory names AND the `version` file inside aliases like `Proton-GE Latest`).
+pub fn is_proton_runtime_installed(tag: &str, available_runtimes: &[String]) -> bool {
+    let want = normalize_proton_tag(tag);
+    if available_runtimes
+        .iter()
+        .any(|r| asset_matches_host_arch(r, std::env::consts::ARCH) && normalize_proton_tag(r) == want)
+    {
+        return true;
+    }
+    // Also inspect `version` file inside user/system compatibilitytools.d aliases (e.g. "Proton-GE Latest")
+    if !cfg!(test) {
+        let compat_dir = steam_root().join("compatibilitytools.d");
+        for r in available_runtimes {
+            let p = compat_dir.join(r);
+            if !p.is_dir() || !proton_dir_matches_host_arch(&p) {
+                continue;
+            }
+            if let Ok(ver_raw) = fs::read_to_string(p.join("version")) {
+                if ver_raw
+                    .split_whitespace()
+                    .any(|tok| normalize_proton_tag(tok) == want)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// List user-owned `GE-Proton*` directories in `~/.local/share/Steam/compatibilitytools.d/`
+/// (excludes symlinks like system-managed `Proton-GE Latest`).
+pub fn user_installed_ge_proton_dirs() -> Vec<String> {
+    let compat_dir = steam_root().join("compatibilitytools.d");
+    let Ok(rd) = fs::read_dir(&compat_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        if let Some(name) = e.file_name().to_str() {
+            if name.to_lowercase().starts_with("ge-proton")
+                && (p.join("proton").is_file() || p.join("compatibilitytool.vdf").is_file())
+            {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out.sort_by(|a, b| b.cmp(a));
+    out
+}
+
+/// True when `name` is a user-owned custom Proton directory in `~/.local/share/Steam/compatibilitytools.d/`
+/// that Vapor can safely uninstall without touching Steam-managed or `/usr/share` runtimes.
+pub fn is_user_removable_proton(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains("..") {
+        return false;
+    }
+    let p = steam_root().join("compatibilitytools.d").join(name);
+    fs::symlink_metadata(&p)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Uninstall a user-owned custom Proton directory from `~/.local/share/Steam/compatibilitytools.d/`.
+pub fn uninstall_custom_proton_runtime(name: &str) -> Result<(), String> {
+    if !is_user_removable_proton(name) {
+        return Err(format!(
+            "'{name}' is managed by Steam or system packages (only user installs in compatibilitytools.d/ can be removed)"
+        ));
+    }
+    let target = steam_root().join("compatibilitytools.d").join(name);
+    fs::remove_dir_all(&target).map_err(|e| format!("Failed to remove {name}: {e}"))?;
+    Ok(())
+}
+
+/// Fetch latest GE-Proton release metadata from GitHub (24h cached on disk so startup stays instant).
+pub fn fetch_latest_ge_proton_release(force_refresh: bool) -> Option<ProtonReleaseInfo> {
+    if cfg!(test) {
+        return None;
+    }
+    let cache = app_cache_dir().join("ge_proton_latest.txt");
+    if !force_refresh {
+        let fresh = fs::metadata(&cache)
+            .and_then(|m| m.modified())
+            .and_then(|t| t.elapsed().map_err(|_| std::io::Error::other("clock")))
+            .map(|d| d.as_secs() < 86_400)
+            .unwrap_or(false);
+        if fresh {
+            if let Ok(raw) = fs::read_to_string(&cache) {
+                let mut lines = raw.lines();
+                let tag = lines.next().unwrap_or("").trim().to_string();
+                let tarball_url = lines.next().unwrap_or("").trim().to_string();
+                let sha512_url = lines
+                    .next()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if !tag.is_empty()
+                    && !tarball_url.is_empty()
+                    && asset_matches_host_arch(&tarball_url, std::env::consts::ARCH)
+                {
+                    return Some(ProtonReleaseInfo {
+                        tag,
+                        tarball_url,
+                        sha512_url,
+                    });
+                }
+            }
+        }
+    }
+    let raw = curl_get(
+        "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest",
+    )?;
+    let info = parse_ge_proton_release_json(&raw)?;
+    if let Some(p) = cache.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    let payload = format!(
+        "{}\n{}\n{}\n",
+        info.tag,
+        info.tarball_url,
+        info.sha512_url.as_deref().unwrap_or("")
+    );
+    let _ = fs::write(&cache, payload);
+    Some(info)
+}
+
+/// Download, SHA-512 verify, extract, and cleanly replace older user-installed `GE-Proton*` versions
+/// inside `~/.local/share/Steam/compatibilitytools.d/`, reporting live step-by-step progress.
+pub fn install_ge_proton_release_with_progress(
+    rel: &ProtonReleaseInfo,
+    replace_older_ge: bool,
+    on_progress: impl Fn(String),
+) -> Result<ProtonInstallOutcome, String> {
+    let compat_dir = steam_root().join("compatibilitytools.d");
+    fs::create_dir_all(&compat_dir)
+        .map_err(|e| format!("Failed to create compatibilitytools.d: {e}"))?;
+
+    let older_ge = if replace_older_ge {
+        user_installed_ge_proton_dirs()
+    } else {
+        Vec::new()
+    };
+    let transition_label = if let Some(prev) = older_ge.first() {
+        format!("{prev} → {}", rel.tag)
+    } else {
+        rel.tag.clone()
+    };
+
+    // Stage on the SAME filesystem as compatibilitytools.d so atomic rename never fails with EXDEV
+    let stage_dir = compat_dir.join(format!(".vapor-staging-{}", rel.tag));
+    let _ = fs::remove_dir_all(&stage_dir);
+    let extract_dir = stage_dir.join("extract");
+    fs::create_dir_all(&extract_dir)
+        .map_err(|e| format!("Failed to create staging dir: {e}"))?;
+
+    let tar_name = rel
+        .tarball_url
+        .rsplit('/')
+        .next()
+        .filter(|s| s.ends_with(".tar.gz"))
+        .map(String::from)
+        .unwrap_or_else(|| format!("{}.tar.gz", rel.tag));
+    let tar_path = stage_dir.join(&tar_name);
+
+    on_progress(format!("Updating {transition_label}: Downloading {tar_name}…"));
+    let dl_out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "12",
+            "--max-time",
+            "600",
+            "-o",
+        ])
+        .arg(&tar_path)
+        .arg(&rel.tarball_url)
+        .output()
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&stage_dir);
+            format!("Failed to launch curl: {e}")
+        })?;
+    if !dl_out.status.success() {
+        let err = String::from_utf8_lossy(&dl_out.stderr).trim().to_string();
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(if err.is_empty() {
+            format!("Download failed for {tar_name}")
+        } else {
+            format!("Download failed: {err}")
+        });
+    }
+
+    // Verify SHA-512 digest directly (robust against filename mismatches in upstream .sha512sum)
+    if let Some(ref sha_url) = rel.sha512_url {
+        on_progress(format!("Updating {transition_label}: Verifying SHA-512 checksum…"));
+        let sha_path = stage_dir.join("expected.sha512sum");
+        let sha_ok = Command::new("curl")
+            .args(["-fsSL", "--connect-timeout", "8", "--max-time", "30", "-o"])
+            .arg(&sha_path)
+            .arg(sha_url)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if sha_ok {
+            if let Ok(expected_raw) = fs::read_to_string(&sha_path) {
+                let expected_hex = expected_raw
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_lowercase();
+                if expected_hex.len() == 128 {
+                    let actual_out = Command::new("sha512sum").arg(&tar_path).output();
+                    if let Ok(out) = actual_out {
+                        if out.status.success() {
+                            let actual_hex = String::from_utf8_lossy(&out.stdout)
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or("")
+                                .to_lowercase();
+                            if actual_hex != expected_hex {
+                                let _ = fs::remove_dir_all(&stage_dir);
+                                return Err(format!(
+                                    "SHA-512 mismatch for {tar_name} (corrupted download)"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    on_progress(format!("Updating {transition_label}: Extracting archive…"));
+    let ext_out = Command::new("tar")
+        .args(["-xzf"])
+        .arg(&tar_path)
+        .arg("-C")
+        .arg(&extract_dir)
+        .output()
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&stage_dir);
+            format!("Failed to launch tar: {e}")
+        })?;
+    if !ext_out.status.success() {
+        let err = String::from_utf8_lossy(&ext_out.stderr).trim().to_string();
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(if err.is_empty() {
+            format!("Extraction failed for {tar_name}")
+        } else {
+            format!("Extraction failed: {err}")
+        });
+    }
+
+    // Locate the extracted root directory inside stage_dir/extract/
+    let extracted_entry = fs::read_dir(&extract_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find(|e| e.path().is_dir());
+    let Some(extracted) = extracted_entry else {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(format!("Archive {tar_name} contained no Proton directory"));
+    };
+    if !proton_dir_matches_host_arch(&extracted.path()) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(format!(
+            "Refused to install {} — binary architecture does not match this {} machine",
+            tar_name,
+            std::env::consts::ARCH
+        ));
+    }
+    let installed_name = extracted
+        .file_name()
+        .to_str()
+        .unwrap_or(&rel.tag)
+        .to_string();
+    let final_dir = compat_dir.join(&installed_name);
+
+    if final_dir.exists() {
+        let _ = fs::remove_dir_all(&final_dir);
+    }
+    fs::rename(extracted.path(), &final_dir).map_err(|e| {
+        let _ = fs::remove_dir_all(&stage_dir);
+        format!("Failed to move {installed_name} into compatibilitytools.d: {e}")
+    })?;
+    let _ = fs::remove_dir_all(&stage_dir);
+
+    // Replace older user-installed GE-Proton directories now that the new build is verified in place
+    let mut replaced = Vec::new();
+    for old in older_ge {
+        if !old.eq_ignore_ascii_case(&installed_name) {
+            on_progress(format!("Updating {transition_label}: Removing old {old}…"));
+            if uninstall_custom_proton_runtime(&old).is_ok() {
+                replaced.push(old);
+            }
+        }
+    }
+
+    Ok(ProtonInstallOutcome {
+        installed_name,
+        replaced,
+    })
 }
 
 /// Load ALL owned Steam games (including uninstalled titles) from local Steam/launcher caches
@@ -3245,20 +3860,313 @@ fn non_steam_hidden_path() -> PathBuf {
     app_config_dir().join("non_steam_hidden.txt")
 }
 
-pub fn generate_non_steam_id(exe_path: &Path, title: &str) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    for b in exe_path
-        .to_string_lossy()
-        .as_bytes()
-        .iter()
-        .chain(b"|")
-        .chain(title.as_bytes())
-    {
-        h ^= *b as u32;
-        h = h.wrapping_mul(0x0100_0193);
+/// Standard IEEE CRC-32 (0xEDB88320) matching Valve's `shortcuts.vdf` & `protontricks` shortcut AppID derivation.
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
     }
-    // High bit set (0x8000_0000..) matches Valve's own shortcut AppID namespace (never collides with real Steam AppIDs).
-    0x8000_0000 | (h & 0x7fff_ffff)
+    !crc
+}
+
+/// Compute Valve's canonical non-Steam shortcut AppID (`crc32(exe_quoted + app_name) | 0x80000000`)
+/// so Vapor, Steam, and `protontricks` agree on the exact same shortcut ID & `compatdata/<id>` prefix.
+pub fn compute_steam_shortcut_appid(exe_path: &Path, title: &str) -> u32 {
+    let quoted_exe = format!("\"{}\"", exe_path.to_string_lossy());
+    let mut input = Vec::with_capacity(quoted_exe.len() + title.len());
+    input.extend_from_slice(quoted_exe.as_bytes());
+    input.extend_from_slice(title.as_bytes());
+    crc32_ieee(&input) | 0x8000_0000
+}
+
+pub fn generate_non_steam_id(exe_path: &Path, title: &str) -> u32 {
+    compute_steam_shortcut_appid(exe_path, title)
+}
+
+#[derive(Clone, Debug)]
+enum BvdfVal {
+    Map(Vec<(String, BvdfVal)>),
+    Str(String),
+    U32(u32),
+    F32(u32),
+    U64(u64),
+}
+
+fn parse_bvdf_map(data: &[u8], pos: &mut usize) -> Vec<(String, BvdfVal)> {
+    let mut entries = Vec::new();
+    while *pos < data.len() {
+        let t = data[*pos];
+        *pos += 1;
+        if t == 0x08 {
+            break;
+        }
+        let Some(k) = read_cstr_ref(data, pos) else {
+            break;
+        };
+        let key = k.to_string();
+        match t {
+            0x00 => {
+                let sub = parse_bvdf_map(data, pos);
+                entries.push((key, BvdfVal::Map(sub)));
+            }
+            0x01 => {
+                let Some(v) = read_cstr_ref(data, pos) else {
+                    break;
+                };
+                entries.push((key, BvdfVal::Str(v.to_string())));
+            }
+            0x02 => {
+                let Some(v) = read_u32_le(data, pos) else {
+                    break;
+                };
+                entries.push((key, BvdfVal::U32(v)));
+            }
+            0x03 => {
+                let Some(v) = read_u32_le(data, pos) else {
+                    break;
+                };
+                entries.push((key, BvdfVal::F32(v)));
+            }
+            0x07 => {
+                let Some(v) = read_u64_le(data, pos) else {
+                    break;
+                };
+                entries.push((key, BvdfVal::U64(v)));
+            }
+            _ => break,
+        }
+    }
+    entries
+}
+
+fn write_bvdf_map(out: &mut Vec<u8>, entries: &[(String, BvdfVal)]) {
+    for (k, v) in entries {
+        match v {
+            BvdfVal::Map(sub) => {
+                out.push(0x00);
+                out.extend_from_slice(k.as_bytes());
+                out.push(0x00);
+                write_bvdf_map(out, sub);
+            }
+            BvdfVal::Str(s) => {
+                out.push(0x01);
+                out.extend_from_slice(k.as_bytes());
+                out.push(0x00);
+                out.extend_from_slice(s.as_bytes());
+                out.push(0x00);
+            }
+            BvdfVal::U32(n) => {
+                out.push(0x02);
+                out.extend_from_slice(k.as_bytes());
+                out.push(0x00);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            BvdfVal::F32(bits) => {
+                out.push(0x03);
+                out.extend_from_slice(k.as_bytes());
+                out.push(0x00);
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            BvdfVal::U64(n) => {
+                out.push(0x07);
+                out.extend_from_slice(k.as_bytes());
+                out.push(0x00);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+    }
+    out.push(0x08);
+}
+
+/// Lossless round-trip binary VDF updater for Valve's `shortcuts.vdf`.
+/// Preserves all existing shortcuts and unknown keys/tags, upserting `entry` by matching AppID or Exe+Title.
+pub fn upsert_steam_shortcuts_vdf_bytes(existing: &[u8], entry: &NonSteamGame) -> Vec<u8> {
+    let mut shortcuts: Vec<(String, BvdfVal)> = if existing.first() == Some(&0x00) {
+        let mut pos = 1usize;
+        if read_cstr_ref(existing, &mut pos).is_some_and(|k| k.eq_ignore_ascii_case("shortcuts")) {
+            parse_bvdf_map(existing, &mut pos)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let quoted_exe = format!("\"{}\"", entry.exe_path.to_string_lossy());
+    let quoted_start = format!("\"{}\"", entry.start_dir.to_string_lossy());
+
+    let new_fields = || -> Vec<(String, BvdfVal)> {
+        vec![
+            ("appid".into(), BvdfVal::U32(entry.id)),
+            ("AppName".into(), BvdfVal::Str(entry.title.clone())),
+            ("Exe".into(), BvdfVal::Str(quoted_exe.clone())),
+            ("StartDir".into(), BvdfVal::Str(quoted_start.clone())),
+            ("icon".into(), BvdfVal::Str(String::new())),
+            ("ShortcutPath".into(), BvdfVal::Str(String::new())),
+            ("LaunchOptions".into(), BvdfVal::Str(entry.launch_options.clone())),
+            ("IsHidden".into(), BvdfVal::U32(0)),
+            ("AllowDesktopConfig".into(), BvdfVal::U32(1)),
+            ("AllowOverlay".into(), BvdfVal::U32(1)),
+            ("OpenVR".into(), BvdfVal::U32(0)),
+            ("Devkit".into(), BvdfVal::U32(0)),
+            ("DevkitGameID".into(), BvdfVal::Str(String::new())),
+            ("DevkitOverrideAppID".into(), BvdfVal::U32(0)),
+            ("LastPlayTime".into(), BvdfVal::U32(entry.last_played as u32)),
+            ("FlatpakAppID".into(), BvdfVal::Str(String::new())),
+            ("tags".into(), BvdfVal::Map(Vec::new())),
+        ]
+    };
+
+    let mut updated = false;
+    for (_, val) in &mut shortcuts {
+        if let BvdfVal::Map(fields) = val {
+            let matches_id = fields.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("appid") && matches!(v, BvdfVal::U32(id) if *id == entry.id)
+            });
+            let matches_exe_title = fields.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("appname") && matches!(v, BvdfVal::Str(s) if s == &entry.title)
+            }) && fields.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("exe")
+                    && matches!(v, BvdfVal::Str(s) if s.trim_matches('"') == entry.exe_path.to_string_lossy())
+            });
+            if matches_id || matches_exe_title {
+                let set_field = |fields: &mut Vec<(String, BvdfVal)>, key: &str, new_v: BvdfVal| {
+                    if let Some((_, existing_v)) =
+                        fields.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    {
+                        *existing_v = new_v;
+                    } else {
+                        fields.push((key.to_string(), new_v));
+                    }
+                };
+                set_field(fields, "appid", BvdfVal::U32(entry.id));
+                set_field(fields, "AppName", BvdfVal::Str(entry.title.clone()));
+                set_field(fields, "Exe", BvdfVal::Str(quoted_exe.clone()));
+                set_field(fields, "StartDir", BvdfVal::Str(quoted_start.clone()));
+                set_field(fields, "LaunchOptions", BvdfVal::Str(entry.launch_options.clone()));
+                updated = true;
+                break;
+            }
+        }
+    }
+
+    if !updated {
+        let next_idx = shortcuts
+            .iter()
+            .filter_map(|(k, _)| k.parse::<usize>().ok())
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(shortcuts.len());
+        shortcuts.push((next_idx.to_string(), BvdfVal::Map(new_fields())));
+    }
+
+    let mut out = Vec::with_capacity(existing.len() + 256);
+    out.push(0x00);
+    out.extend_from_slice(b"shortcuts\0");
+    write_bvdf_map(&mut out, &shortcuts);
+    out.push(0x08);
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutSyncOutcome {
+    Written,
+    DeferredSteamRunning,
+}
+
+fn is_steam_client_running() -> bool {
+    Command::new("pgrep")
+        .args(["-x", "steam"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Safely write a Vapor non-Steam game into Valve's `userdata/<uid>/config/shortcuts.vdf`.
+/// Guards against Valve's lost-update race: refuses to write while the Steam client is running
+/// (since Steam overwrites `shortcuts.vdf` from memory on exit), writes atomically with `.bak` backup,
+/// and links Vapor's prefix into `<steam_root>/steamapps/compatdata/<id>` so `protontricks` works seamlessly.
+pub fn sync_non_steam_to_shortcuts_vdf(
+    account_id32: u32,
+    entry: &NonSteamGame,
+) -> Result<ShortcutSyncOutcome, String> {
+    if is_steam_client_running() {
+        return Ok(ShortcutSyncOutcome::DeferredSteamRunning);
+    }
+    let cfg_dir = steam_root()
+        .join("userdata")
+        .join(account_id32.to_string())
+        .join("config");
+    fs::create_dir_all(&cfg_dir).map_err(|e| format!("Cannot create Steam config dir: {e}"))?;
+    let vdf_path = cfg_dir.join("shortcuts.vdf");
+    let existing = fs::read(&vdf_path).unwrap_or_default();
+    if !existing.is_empty() {
+        let bak = cfg_dir.join("shortcuts.vdf.vapor.bak");
+        let _ = fs::write(&bak, &existing);
+    }
+    let updated = upsert_steam_shortcuts_vdf_bytes(&existing, entry);
+    let tmp = cfg_dir.join("shortcuts.vdf.vapor.tmp");
+    fs::write(&tmp, &updated).map_err(|e| format!("Failed writing shortcuts.vdf.tmp: {e}"))?;
+    fs::rename(&tmp, &vdf_path).map_err(|e| format!("Failed replacing shortcuts.vdf: {e}"))?;
+
+    // Expose prefix at Steam's compatdata/<id> so both Steam & protontricks find the exact same prefix
+    let steam_compat = steam_root()
+        .join("steamapps/compatdata")
+        .join(entry.id.to_string());
+    if entry.compat_data_path != steam_compat && entry.compat_data_path.is_dir() && !steam_compat.exists() {
+        if let Some(p) = steam_compat.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&entry.compat_data_path, &steam_compat);
+    }
+    Ok(ShortcutSyncOutcome::Written)
+}
+
+/// Launch `winetricks --gui` directly inside a game's Proton prefix (`WINEPREFIX=<compat_data>/pfx`)
+/// without needing Steam or `protontricks` to index `shortcuts.vdf`.
+pub fn launch_winetricks_in_prefix(compat_data_path: &Path, runtime: &str) -> Result<(), String> {
+    if !has_cli_on_path("winetricks") {
+        return Err("`winetricks` is not installed on PATH (install `winetricks` to manage prefix DLLs)".into());
+    }
+    let pfx = compat_data_path.join("pfx");
+    let _ = fs::create_dir_all(&pfx);
+
+    let mut cmd = Command::new("winetricks");
+    cmd.arg("--gui")
+        .env("WINEPREFIX", &pfx)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if let Some(proton_bin) = find_proton_binary(runtime) {
+        if let Some(proton_dir) = proton_bin.parent() {
+            for rel in ["files/bin/wine", "dist/bin/wine"] {
+                let cand = proton_dir.join(rel);
+                if cand.is_file() {
+                    cmd.env("WINE", &cand);
+                    if let Some(bin_dir) = cand.parent() {
+                        let cur_path = std::env::var("PATH").unwrap_or_default();
+                        cmd.env("PATH", format!("{}:{cur_path}", bin_dir.display()));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    cmd.spawn()
+        .map_err(|e| format!("Failed to start winetricks: {e}"))?;
+    Ok(())
 }
 
 /// Pure zero-dependency binary VDF parser for Valve's `userdata/<uid>/config/shortcuts.vdf`.
@@ -3586,6 +4494,7 @@ pub fn launch_non_steam_game(
         ("SteamGameId".into(), appid.to_string()),
     ];
 
+    let mut proton_bin_opt: Option<PathBuf> = None;
     let base_cmd: Vec<String> = if is_windows_bin {
         let proton_bin = find_proton_binary(runtime)
             .ok_or_else(|| format!("Proton runtime '{}' not found on disk", runtime))?;
@@ -3598,6 +4507,7 @@ pub fn launch_non_steam_game(
             "STEAM_COMPAT_DATA_PATH".into(),
             compat_data_path.to_string_lossy().into_owned(),
         ));
+        proton_bin_opt = Some(proton_bin.clone());
         vec![
             proton_bin.to_string_lossy().into_owned(),
             "run".into(),
@@ -3607,12 +4517,26 @@ pub fn launch_non_steam_game(
         vec![exe_path.to_string_lossy().into_owned()]
     };
 
+    let hardened = crate::launch_opts::harden_launch_options_for_exec(
+        launch_options,
+        proton_bin_opt.as_deref(),
+        !is_windows_bin,
+        true,
+    );
+    for (k, v) in hardened.env_vars {
+        env_vars.push((k, v));
+    }
+
     let quoted_base = base_cmd
         .iter()
         .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
         .collect::<Vec<_>>()
         .join(" ");
-    let full_shell = build_shim_shell_cmd(launch_options, &quoted_base);
+    let full_shell = build_hardened_shell_cmd(
+        &hardened.wrapper_cmd_prefix,
+        &quoted_base,
+        &hardened.game_args,
+    );
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
         .arg(full_shell)
@@ -3747,7 +4671,7 @@ fn find_primary_executable(install_path: &Path, prefer_elf: bool) -> Option<(Pat
     let mut stack = vec![(install_path.to_path_buf(), 0usize)];
 
     while let Some((dir, depth)) = stack.pop() {
-        if depth > 3 {
+        if depth > 5 {
             continue;
         }
         let Ok(rd) = fs::read_dir(&dir) else { continue };
@@ -3756,10 +4680,22 @@ fn find_primary_executable(install_path: &Path, prefer_elf: bool) -> Option<(Pat
             let low = entry.file_name().to_str().unwrap_or("").to_lowercase();
             if p.is_dir() {
                 if !low.starts_with('.')
-                    && low != "easyanticheat"
-                    && low != "battleye"
-                    && low != "_commonredist"
-                    && low != "redist"
+                    && !matches!(
+                        low.as_str(),
+                        "easyanticheat"
+                            | "battleye"
+                            | "_commonredist"
+                            | "redist"
+                            | "paks"
+                            | "streamingassets"
+                            | "movies"
+                            | "videos"
+                            | "audio"
+                            | "sounds"
+                            | "textures"
+                            | "shaders"
+                            | "localization"
+                    )
                 {
                     stack.push((p, depth + 1));
                 }
@@ -3923,7 +4859,7 @@ pub fn list_game_executables(install_path: &Path) -> Vec<String> {
     let mut found: Vec<(String, u64)> = Vec::new();
     let mut stack = vec![(install_path.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
-        if depth > 3 {
+        if depth > 5 {
             continue;
         }
         let Ok(rd) = fs::read_dir(&dir) else { continue };
@@ -3932,10 +4868,22 @@ pub fn list_game_executables(install_path: &Path) -> Vec<String> {
             let low = entry.file_name().to_str().unwrap_or("").to_lowercase();
             if p.is_dir() {
                 if !low.starts_with('.')
-                    && low != "easyanticheat"
-                    && low != "battleye"
-                    && low != "_commonredist"
-                    && low != "redist"
+                    && !matches!(
+                        low.as_str(),
+                        "easyanticheat"
+                            | "battleye"
+                            | "_commonredist"
+                            | "redist"
+                            | "paks"
+                            | "streamingassets"
+                            | "movies"
+                            | "videos"
+                            | "audio"
+                            | "sounds"
+                            | "textures"
+                            | "shaders"
+                            | "localization"
+                    )
                 {
                     stack.push((p, depth + 1));
                 }
@@ -4021,6 +4969,7 @@ fn launch_via_native_shim(ctx: &LaunchContext) -> Result<u32, String> {
     let (merged_overrides, cleaned_launch_opts) =
         merge_shim_winedlloverrides(&ctx.launch_options);
 
+    let mut proton_bin_opt: Option<PathBuf> = None;
     let base_cmd: Vec<String> = if is_elf {
         let ld = format!(
             "{}:{}:{}",
@@ -4034,6 +4983,7 @@ fn launch_via_native_shim(ctx: &LaunchContext) -> Result<u32, String> {
     } else {
         let proton_bin = find_proton_binary(&ctx.runtime)
             .ok_or_else(|| format!("Proton runtime '{}' not found on disk", ctx.runtime))?;
+        proton_bin_opt = Some(proton_bin.clone());
         let shim_proton = shim_dir.join("proton");
         let fake_steam = shim_dir.join("fake_steam");
         let fake_legacy = fake_steam.join("legacycompat");
@@ -4100,13 +5050,36 @@ fn launch_via_native_shim(ctx: &LaunchContext) -> Result<u32, String> {
     } else {
         cleaned_launch_opts.trim()
     };
-    let shell_cmd = build_shim_shell_cmd(eff_opts, &quoted_base);
+    let hardened = crate::launch_opts::harden_launch_options_for_exec(
+        eff_opts,
+        proton_bin_opt.as_deref(),
+        is_elf,
+        true,
+    );
+    for (k, v) in hardened.env_vars {
+        // Never allow user env to accidentally overwrite Goldberg shim WINEDLLOVERRIDES
+        if !is_elf && k == "WINEDLLOVERRIDES" {
+            continue;
+        }
+        env_vars.push((k, v));
+    }
+    let shell_cmd = build_hardened_shell_cmd(
+        &hardened.wrapper_cmd_prefix,
+        &quoted_base,
+        &hardened.game_args,
+    );
 
     let logs_dir = app_cache_dir().join("logs");
     let _ = fs::create_dir_all(&logs_dir);
-    let stderr_io = fs::File::create(logs_dir.join(format!("game_{}.log", ctx.appid)))
-        .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
+    let log_path = logs_dir.join(format!("game_{}.log", ctx.appid));
+    let mut log_file = fs::File::create(&log_path).ok();
+    if let Some(ref mut f) = log_file {
+        use std::io::Write;
+        for w in &hardened.warnings {
+            let _ = writeln!(f, "[vapor-launch-hardener] {w}");
+        }
+    }
+    let stderr_io = log_file.map(Stdio::from).unwrap_or_else(Stdio::null);
 
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
@@ -4122,20 +5095,47 @@ fn launch_via_native_shim(ctx: &LaunchContext) -> Result<u32, String> {
     Ok(child.id())
 }
 
+/// Assemble a clean `/bin/sh -c` exec line from already-hardened wrapper prefix, quoted base command,
+/// and trailing game arguments (env vars are already applied directly via `Command::env`).
+fn build_hardened_shell_cmd(wrapper_prefix: &str, quoted_base: &str, game_args: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let wp = wrapper_prefix.trim();
+    let ga = game_args.trim();
+    if !wp.is_empty() {
+        parts.push(wp);
+    }
+    parts.push(quoted_base);
+    if !ga.is_empty() {
+        parts.push(ga);
+    }
+    format!("exec {}", parts.join(" "))
+}
+
 /// Build the POSIX `/bin/sh -c` command line for 0 MB Shim launches.
-/// Uses `exec env` when expanding `%command%` so leading `KEY=VAL` assignments
-/// (e.g. `PROTON_ENABLE_NVAPI=1 PROTON_ENABLE_NGX_UPDATER=1 gamescope ... -- %command%`)
-/// are applied to the environment rather than failing POSIX `exec` with `not found`.
+/// Hardens token ordering, handles env vars even when `%command%` is omitted, and quotes env values
+/// with semicolons/spaces so `/bin/sh -c` never splits `WINEDLLOVERRIDES` or passes `KEY=VAL` as game args.
 pub fn build_shim_shell_cmd(eff_opts: &str, quoted_base: &str) -> String {
     let trimmed = eff_opts.trim();
     if trimmed.is_empty() {
-        format!("exec {quoted_base}")
-    } else if trimmed.contains("%command%") {
-        let expanded = trimmed.replace("%command%", quoted_base);
-        format!("exec env {expanded}")
-    } else {
-        format!("exec {quoted_base} {trimmed}")
+        return format!("exec {quoted_base}");
     }
+    let hardened = crate::launch_opts::harden_launch_options_for_exec(trimmed, None, false, false);
+    let mut parts: Vec<String> = Vec::new();
+    if !hardened.env_vars.is_empty() {
+        parts.push("env".to_string());
+        for (k, v) in &hardened.env_vars {
+            let escaped = v.replace('\'', "'\\''");
+            parts.push(format!("{k}='{escaped}'"));
+        }
+    }
+    if !hardened.wrapper_cmd_prefix.is_empty() {
+        parts.push(hardened.wrapper_cmd_prefix);
+    }
+    parts.push(quoted_base.to_string());
+    if !hardened.game_args.is_empty() {
+        parts.push(hardened.game_args);
+    }
+    format!("exec {}", parts.join(" "))
 }
 
 /// Check whether a spawned game session (either its launcher PID or the game process itself)
@@ -4980,6 +5980,99 @@ pub fn install_workshop_mod_real(appid: u32, mod_id: u64) -> &'static str {
 /// Fetch live player count, Store description/Workshop flag, global achievement rarity,
 /// SteamGridDB preferred high-res Hero & Logo (with official Steam CDN fallback),
 /// HLTB completion hours, Steam Web API achievement schema/icons & Workshop Discover/authors.
+/// Read cached Steam Store DRM & online-only flags (`meta/<appid>.drm`) if present.
+pub fn read_cached_drm_meta(appid: u32) -> (Option<String>, bool) {
+    let drm_file = app_cache_dir().join("meta").join(format!("{appid}.drm"));
+    let Ok(raw) = fs::read_to_string(drm_file) else {
+        return (None, false);
+    };
+    let mut lines = raw.lines();
+    let is_online_only = lines.next().is_some_and(|l| l.trim() == "1");
+    let drm_notice = lines
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    (drm_notice, is_online_only)
+}
+
+fn write_cached_drm_meta(appid: u32, drm_notice: Option<&str>, is_online_only: bool) {
+    let drm_file = app_cache_dir().join("meta").join(format!("{appid}.drm"));
+    if let Some(p) = drm_file.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    let payload = format!(
+        "{}\n{}\n",
+        if is_online_only { "1" } else { "0" },
+        drm_notice.unwrap_or("").replace('\n', " ")
+    );
+    let _ = fs::write(drm_file, payload);
+}
+
+fn extract_appdetails_drm_and_online(json: &str) -> (Option<String>, bool) {
+    let drm = extract_json_str(json, "\"drm_notice\":\"")
+        .map(|s| strip_html_entities(&s))
+        .filter(|s| !s.is_empty());
+    let ext_acc = extract_json_str(json, "\"ext_user_account_notice\":\"")
+        .map(|s| strip_html_entities(&s))
+        .filter(|s| !s.is_empty());
+    let combined = match (drm, ext_acc) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(format!("Requires 3rd-party account: {b}")),
+        (None, None) => None,
+    };
+    let has_sp = json.contains("\"Single-player\"") || json.contains("\"id\":2,");
+    let has_online_mp = json.contains("\"MMO\"")
+        || json.contains("\"Online PvP\"")
+        || json.contains("\"Online Co-op\"")
+        || json.contains("\"id\":20,");
+    let is_online_only = !has_sp && has_online_mp;
+    (combined, is_online_only)
+}
+
+/// Load or fetch (24h cached on disk) global achievement rarity percentages for `appid`.
+fn fetch_global_rarities_cached(appid: u32) -> Vec<(String, f32)> {
+    let cache_file = app_cache_dir()
+        .join("rarities")
+        .join(format!("{appid}.tsv"));
+    let fresh = fs::metadata(&cache_file)
+        .and_then(|m| m.modified())
+        .and_then(|t| t.elapsed().map_err(|_| std::io::Error::other("clock")))
+        .map(|d| d.as_secs() < 86_400)
+        .unwrap_or(false);
+    if fresh {
+        if let Ok(raw) = fs::read_to_string(&cache_file) {
+            let parsed: Vec<(String, f32)> = raw
+                .lines()
+                .filter_map(|line| {
+                    let (k, v) = line.split_once('\t')?;
+                    Some((k.to_string(), v.parse::<f32>().ok()?))
+                })
+                .collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    let Some(json) = curl_get(&format!(
+        "https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/?gameid={appid}"
+    )) else {
+        return Vec::new();
+    };
+    let rarities = extract_achievement_rarities(&json);
+    if !rarities.is_empty() {
+        if let Some(p) = cache_file.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let body: Vec<String> = rarities
+            .iter()
+            .map(|(k, v)| format!("{}\t{:.2}", k.replace('\t', " "), v))
+            .collect();
+        let _ = fs::write(&cache_file, body.join("\n"));
+    }
+    rarities
+}
+
 pub fn fetch_live_steam_telemetry(
     appid: u32,
     title: &str,
@@ -4987,131 +6080,232 @@ pub fn fetch_live_steam_telemetry(
     need_art: bool,
     workshop_ids: &[u64],
 ) -> CachedStoreMeta {
-    let mut meta = CachedStoreMeta::default();
     let steam_api_key = read_optional_steam_api_key();
     let sgdb_api_key = read_steamgriddb_api_key();
 
-    // 1. Live Player Count (No API key required)
-    if let Some(json) = curl_get(&format!(
-        "https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/?appid={appid}"
-    )) {
-        if let Some(n) = extract_json_u32(&json, "\"player_count\":") {
-            meta.live_players = Some(n);
-        }
-    }
+    // Run all independent endpoints concurrently via `std::thread::scope` (~0.4-0.8s instead of ~3-6s serial!)
+    let (
+        live_players,
+        appdetails_tuple,
+        hltb_hours,
+        deck_compat,
+        protonfix_advisories,
+        global_rarities,
+        api_achievements,
+        workshop_items,
+        art_updated,
+    ) = std::thread::scope(|s| {
+        // 1. Live Player Count
+        let h_players = s.spawn(move || {
+            if appid >= 0x8000_0000 {
+                return None;
+            }
+            curl_get(&format!(
+                "https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/?appid={appid}"
+            ))
+            .and_then(|json| extract_json_u32(&json, "\"player_count\":"))
+        });
 
-    // 2. Store AppDetails (Description, Developer, Release Year, Workshop Category id:30)
-    let cache_file = app_cache_dir().join("meta").join(format!("{appid}.txt"));
-    if let Ok(cached) = fs::read_to_string(&cache_file) {
-        let mut lines = cached.lines();
-        meta.developer = lines.next().filter(|s| !s.is_empty()).map(String::from);
-        meta.release_year = lines.next().and_then(|s| s.parse().ok());
-        meta.has_workshop = lines.next().map(|s| s == "1");
-        let desc: String = lines.collect::<Vec<_>>().join(" ");
-        if !desc.is_empty() {
-            meta.short_desc = Some(desc);
-        }
-    } else if let Some(json) = curl_get(&format!(
-        "https://store.steampowered.com/api/appdetails?appids={appid}&l=english"
-    )) {
-        meta.short_desc = extract_json_str(&json, "\"short_description\":\"")
-            .map(|s| strip_html_entities(&s));
-        meta.developer = extract_first_array_str(&json, "\"developers\":[");
-        meta.has_workshop = Some(json.contains("\"id\":30,") || json.contains("\"Steam Workshop\""));
-        if let Some(date_str) = extract_json_str(&json, "\"date\":\"") {
-            meta.release_year = date_str
-                .split(|c: char| !c.is_ascii_digit())
-                .find(|tok| tok.len() == 4)
-                .and_then(|y| y.parse::<u16>().ok());
-        }
-        if meta.short_desc.is_some() || meta.developer.is_some() {
-            let _ = fs::create_dir_all(cache_file.parent().unwrap());
-            let payload = format!(
-                "{}\n{}\n{}\n{}",
-                meta.developer.as_deref().unwrap_or(""),
-                meta.release_year.map(|y| y.to_string()).unwrap_or_default(),
-                if meta.has_workshop.unwrap_or(false) { "1" } else { "0" },
-                meta.short_desc.as_deref().unwrap_or("")
-            );
-            let _ = fs::write(&cache_file, payload);
-        }
-    }
+        // 2. Store AppDetails (Description, Developer, Release Year, Workshop flag, DRM & online-only flags)
+        let h_details = s.spawn(move || {
+            let mut developer: Option<String> = None;
+            let mut release_year: Option<u16> = None;
+            let mut has_workshop: Option<bool> = None;
+            let mut short_desc: Option<String> = None;
+            let (mut drm_notice, mut is_online_only) = read_cached_drm_meta(appid);
 
-    // 3. HowLongToBeat Main Story completion hours (cached on disk)
-    meta.hltb_hours = fetch_hltb_hours(appid, title);
+            let cache_file = app_cache_dir().join("meta").join(format!("{appid}.txt"));
+            let drm_cache_exists = app_cache_dir()
+                .join("meta")
+                .join(format!("{appid}.drm"))
+                .is_file();
 
-    // 3b. Valve Steam Deck Compatibility Report (14d cached on disk — refines 0 MB Shim vs Full Steam default)
-    meta.deck_compat = crate::launch_opts::fetch_deck_compat_report(appid);
+            if let Ok(cached) = fs::read_to_string(&cache_file) {
+                let mut lines = cached.lines();
+                developer = lines.next().filter(|s| !s.is_empty()).map(String::from);
+                release_year = lines.next().and_then(|s| s.parse().ok());
+                has_workshop = lines.next().map(|s| s == "1");
+                let desc: String = lines.collect::<Vec<_>>().join(" ");
+                if !desc.is_empty() {
+                    short_desc = Some(desc);
+                }
+            }
 
-    // 4. Global Achievement Rarity Percentages (No API key required)
-    if let Some(json) = curl_get(&format!(
-        "https://api.steampowered.com/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/?gameid={appid}"
-    )) {
-        meta.global_rarities = extract_achievement_rarities(&json);
-    }
+            if appid < 0x8000_0000 && (short_desc.is_none() || !drm_cache_exists) {
+                if let Some(json) = curl_get(&format!(
+                    "https://store.steampowered.com/api/appdetails?appids={appid}&l=english"
+                )) {
+                    let (drm, online_only) = extract_appdetails_drm_and_online(&json);
+                    drm_notice = drm;
+                    is_online_only = online_only;
+                    write_cached_drm_meta(appid, drm_notice.as_deref(), is_online_only);
 
-    // 5. Steam Web API: Achievement Schema + Real Icons + Player Unlocks (when STEAM_API_KEY is set)
-    if let Some(ref key) = steam_api_key {
-        meta.api_achievements = fetch_steam_api_achievements(appid, key, steamid64);
-    }
+                    if short_desc.is_none() {
+                        short_desc = extract_json_str(&json, "\"short_description\":\"")
+                            .map(|s| strip_html_entities(&s));
+                        developer = extract_first_array_str(&json, "\"developers\":[");
+                        has_workshop =
+                            Some(json.contains("\"id\":30,") || json.contains("\"Steam Workshop\""));
+                        if let Some(date_str) = extract_json_str(&json, "\"date\":\"") {
+                            release_year = date_str
+                                .split(|c: char| !c.is_ascii_digit())
+                                .find(|tok| tok.len() == 4)
+                                .and_then(|y| y.parse::<u16>().ok());
+                        }
+                        if short_desc.is_some() || developer.is_some() {
+                            let _ = fs::create_dir_all(cache_file.parent().unwrap());
+                            let payload = format!(
+                                "{}\n{}\n{}\n{}",
+                                developer.as_deref().unwrap_or(""),
+                                release_year.map(|y| y.to_string()).unwrap_or_default(),
+                                if has_workshop.unwrap_or(false) { "1" } else { "0" },
+                                short_desc.as_deref().unwrap_or("")
+                            );
+                            let _ = fs::write(&cache_file, payload);
+                        }
+                    }
+                }
+            }
+            (developer, release_year, has_workshop, short_desc, drm_notice, is_online_only)
+        });
 
-    // 6. Real Steam Workshop Item Titles, Telemetry & Author Persona Names
-    if !workshop_ids.is_empty() {
-        let mut items = fetch_workshop_item_details(appid, workshop_ids);
-        if let Some(ref key) = steam_api_key {
-            hydrate_workshop_authors(&mut items, key);
-        }
-        meta.workshop_items = items;
-    }
+        // 3. HowLongToBeat Main Story completion hours (cached on disk)
+        let h_hltb = s.spawn(move || fetch_hltb_hours(appid, title));
 
-    // 7. Steam Workshop Discover Feed (top popular mods via IPublishedFileService when STEAM_API_KEY is set)
-    if meta.has_workshop.unwrap_or(false) || !workshop_ids.is_empty() {
+        // 3b. Valve Steam Deck Compatibility Report (14d cached on disk)
+        let h_deck = s.spawn(move || {
+            if appid >= 0x8000_0000 {
+                None
+            } else {
+                crate::launch_opts::fetch_deck_compat_report(appid)
+            }
+        });
+
+        // 3c. Upstream umu-protonfixes advisories (cached 14d; powers per-game cutscene/Proton recommendation)
+        let h_pfix = s.spawn(move || crate::launch_opts::fetch_protonfix_advisories_fast(appid));
+
+        // 4. Global Achievement Rarity Percentages (24h cached on disk)
+        let h_rarities = s.spawn(move || {
+            if appid >= 0x8000_0000 {
+                Vec::new()
+            } else {
+                fetch_global_rarities_cached(appid)
+            }
+        });
+
+        // 5. Steam Web API Achievements (when STEAM_API_KEY is set)
+        let key_ach = steam_api_key.as_deref();
+        let h_api_ach = s.spawn(move || {
+            if appid >= 0x8000_0000 {
+                return Vec::new();
+            }
+            if let Some(key) = key_ach {
+                fetch_steam_api_achievements(appid, key, steamid64)
+            } else {
+                Vec::new()
+            }
+        });
+
+        // 6. Real Steam Workshop Item Titles & Authors
+        let key_ws = steam_api_key.as_deref();
+        let h_ws = s.spawn(move || {
+            if workshop_ids.is_empty() {
+                return Vec::new();
+            }
+            let mut items = fetch_workshop_item_details(appid, workshop_ids);
+            if let Some(key) = key_ws {
+                hydrate_workshop_authors(&mut items, key);
+            }
+            items
+        });
+
+        // 8. Preferred Art Pipeline: SteamGridDB -> Official Steam CDN fallback
+        let sgdb_ref = sgdb_api_key.as_deref();
+        let h_art = s.spawn(move || {
+            let mut updated = false;
+            let art_dir = app_cache_dir().join("art").join(appid.to_string());
+            let has_sgdb = art_dir.join("sgdb_hero.png").is_file()
+                || art_dir.join("sgdb_hero.jpg").is_file()
+                || art_dir.join("sgdb_hero.webp").is_file();
+
+            if let Some(sgdb_key) = sgdb_ref {
+                if !has_sgdb && fetch_steamgriddb_art(appid, title, sgdb_key, &art_dir) {
+                    let _ = fs::remove_file(art_dir.join("hero_1280.jpg"));
+                    updated = true;
+                }
+            }
+
+            if appid < 0x8000_0000 && need_art && !updated && !has_sgdb {
+                let _ = fs::create_dir_all(&art_dir);
+                let hero_dest = art_dir.join("library_hero.jpg");
+                if !hero_dest.is_file()
+                    && curl_download(
+                        &format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appid}/library_hero.jpg"),
+                        &hero_dest,
+                    )
+                {
+                    let _ = fs::remove_file(art_dir.join("hero_1280.jpg"));
+                    updated = true;
+                }
+                let logo_dest = art_dir.join("logo.png");
+                if !logo_dest.is_file()
+                    && curl_download(
+                        &format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appid}/logo.png"),
+                        &logo_dest,
+                    )
+                {
+                    updated = true;
+                }
+            }
+            updated
+        });
+
+        (
+            h_players.join().ok().flatten(),
+            h_details.join().unwrap_or_default(),
+            h_hltb.join().ok().flatten(),
+            h_deck.join().ok().flatten(),
+            h_pfix.join().unwrap_or_default(),
+            h_rarities.join().unwrap_or_default(),
+            h_api_ach.join().unwrap_or_default(),
+            h_ws.join().unwrap_or_default(),
+            h_art.join().unwrap_or(false),
+        )
+    });
+
+    let (developer, release_year, has_workshop, short_desc, drm_notice, is_online_only) =
+        appdetails_tuple;
+
+    // 7. Steam Workshop Discover Feed (only when workshop is supported & STEAM_API_KEY is set)
+    let workshop_discover = if has_workshop.unwrap_or(false) || !workshop_ids.is_empty() {
         if let Some(ref key) = steam_api_key {
             let mut disc = fetch_workshop_discover_items(appid, key);
             hydrate_workshop_authors(&mut disc, key);
-            meta.workshop_discover = disc;
+            disc
+        } else {
+            Vec::new()
         }
+    } else {
+        Vec::new()
+    };
+
+    CachedStoreMeta {
+        developer,
+        release_year,
+        short_desc,
+        live_players,
+        hltb_hours,
+        has_workshop,
+        deck_compat,
+        global_rarities,
+        api_achievements,
+        workshop_items,
+        workshop_discover,
+        art_updated,
+        drm_notice,
+        is_online_only,
+        protonfix_advisories,
     }
-
-    // 8. Preferred Art Pipeline: SteamGridDB (if STEAMGRIDDB_API_KEY set) -> Official Steam CDN fallback
-    let art_dir = app_cache_dir().join("art").join(appid.to_string());
-    let has_sgdb = art_dir.join("sgdb_hero.png").is_file()
-        || art_dir.join("sgdb_hero.jpg").is_file()
-        || art_dir.join("sgdb_hero.webp").is_file();
-
-    if let Some(ref sgdb_key) = sgdb_api_key {
-        if !has_sgdb {
-            if fetch_steamgriddb_art(appid, title, sgdb_key, &art_dir) {
-                let _ = fs::remove_file(art_dir.join("hero_1280.jpg"));
-                meta.art_updated = true;
-            }
-        }
-    }
-
-    if appid < 0x8000_0000 && need_art && !meta.art_updated && !has_sgdb {
-        let _ = fs::create_dir_all(&art_dir);
-        let hero_dest = art_dir.join("library_hero.jpg");
-        if !hero_dest.is_file()
-            && curl_download(
-                &format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appid}/library_hero.jpg"),
-                &hero_dest,
-            )
-        {
-            let _ = fs::remove_file(art_dir.join("hero_1280.jpg"));
-            meta.art_updated = true;
-        }
-        let logo_dest = art_dir.join("logo.png");
-        if !logo_dest.is_file()
-            && curl_download(
-                &format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appid}/logo.png"),
-                &logo_dest,
-            )
-        {
-            meta.art_updated = true;
-        }
-    }
-
-    meta
 }
 
 /// Preferred high-res Hero + Transparent Logo fetcher via SteamGridDB v2 API.

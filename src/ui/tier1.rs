@@ -675,9 +675,13 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
                         .radius(2.0)
                         .fill(if has_opts { gp.secondary } else { palette::HAIRLINE }),
                 )
+                .clip_rounded(4.0)
                 .child(
                     text(if has_opts {
-                        format!("$ {}", game.launch_options)
+                        format!(
+                            "$ {}",
+                            crate::launch_opts::format_launch_display_wrapped(&game.launch_options)
+                        )
                     } else {
                         "Standard launch — no custom arguments set".to_string()
                     })

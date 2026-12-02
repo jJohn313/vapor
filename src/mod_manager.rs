@@ -900,6 +900,9 @@ struct StagedMeta {
     root_key: String,
     root_label: String,
     rel_location: String,
+    /// Optional explicit deployment base directory (used when a user installs into a custom folder
+    /// outside `install_path`). Defaults to `install_path` when `None`.
+    deploy_base: Option<PathBuf>,
     files: Vec<String>,
 }
 
@@ -912,6 +915,7 @@ fn load_staged_meta(pkg_dir: &Path) -> Option<StagedMeta> {
     let mut root_key = "staged".to_string();
     let mut root_label = "Staged".to_string();
     let mut rel_location = "Staged".to_string();
+    let mut deploy_base: Option<PathBuf> = None;
     let mut files = Vec::new();
     for line in raw.lines() {
         let Some((k, v)) = line.split_once('\t') else {
@@ -924,6 +928,7 @@ fn load_staged_meta(pkg_dir: &Path) -> Option<StagedMeta> {
             "root_key" => root_key = v.to_string(),
             "root_label" => root_label = v.to_string(),
             "rel_location" => rel_location = v.to_string(),
+            "deploy_base" if !v.is_empty() => deploy_base = Some(PathBuf::from(v)),
             "file" if !v.is_empty() => files.push(v.to_string()),
             _ => {}
         }
@@ -936,6 +941,7 @@ fn load_staged_meta(pkg_dir: &Path) -> Option<StagedMeta> {
         root_key,
         root_label,
         rel_location,
+        deploy_base,
         files,
     })
 }
@@ -949,6 +955,12 @@ fn save_staged_meta(pkg_dir: &Path, meta: &StagedMeta) -> Result<(), String> {
         format!("root_label\t{}", meta.root_label.replace('\t', " ")),
         format!("rel_location\t{}", meta.rel_location.replace('\t', " ")),
     ];
+    if let Some(ref base) = meta.deploy_base {
+        lines.push(format!(
+            "deploy_base\t{}",
+            base.to_string_lossy().replace('\t', " ")
+        ));
+    }
     for f in &meta.files {
         lines.push(format!("file\t{f}"));
     }
@@ -1027,9 +1039,10 @@ pub fn scan_game_local_mods(
             let Some(meta) = load_staged_meta(&pkg_dir) else {
                 continue;
             };
+            let deploy_root = meta.deploy_base.as_deref().unwrap_or(install_path);
             if meta.enabled {
                 for rel in &meta.files {
-                    deployed_owned.insert(normalize_path(&install_path.join(rel)));
+                    deployed_owned.insert(normalize_path(&deploy_root.join(rel)));
                 }
             }
             let files_dir = pkg_dir.join("files");
@@ -1045,7 +1058,7 @@ pub fn scan_game_local_mods(
                 root_key: meta.root_key,
                 root_label: meta.root_label,
                 rel_location: meta.rel_location,
-                root_dir: install_path.to_path_buf(),
+                root_dir: deploy_root.to_path_buf(),
                 staged_id: Some(meta.slug),
             });
         }
@@ -1186,11 +1199,12 @@ pub fn toggle_managed_local_mod(
         let pkg_dir = mod_staging_root(appid).join(slug);
         let mut meta = load_staged_meta(&pkg_dir)
             .ok_or_else(|| format!("Staged metadata missing for {}", entry.name))?;
+        let deploy_root = meta.deploy_base.as_deref().unwrap_or(install_path).to_path_buf();
         if meta.enabled {
-            undeploy_staged_files(install_path, &meta.files);
+            undeploy_staged_files(&deploy_root, &meta.files);
             meta.enabled = false;
         } else {
-            deploy_staged_files(&pkg_dir, install_path, &meta.files)?;
+            deploy_staged_files(&pkg_dir, &deploy_root, &meta.files)?;
             meta.enabled = true;
         }
         save_staged_meta(&pkg_dir, &meta)?;
@@ -1224,7 +1238,8 @@ pub fn delete_managed_local_mod(
     if let Some(slug) = &entry.staged_id {
         let pkg_dir = mod_staging_root(appid).join(slug);
         if let Some(meta) = load_staged_meta(&pkg_dir) {
-            undeploy_staged_files(install_path, &meta.files);
+            let deploy_root = meta.deploy_base.as_deref().unwrap_or(install_path);
+            undeploy_staged_files(deploy_root, &meta.files);
         }
         fs::remove_dir_all(&pkg_dir).map_err(|e| e.to_string())
     } else {
@@ -1543,8 +1558,9 @@ pub fn install_mod_archive(
         .iter()
         .any(|d| is_known_game_root_prefix(d, install_path, layout));
 
-    let mut mapped: Vec<(PathBuf, PathBuf)> = Vec::new(); // (src_abs, target_rel_to_install)
+    let mut mapped: Vec<(PathBuf, PathBuf)> = Vec::new(); // (src_abs, target_rel_to_deploy_base)
     let mut matched_roots: Vec<(&str, &str, &str)> = Vec::new(); // (key, label, rel_path)
+    let mut deploy_base: Option<PathBuf> = None;
 
     if is_game_rooted {
         for rel in &raw_files {
@@ -1566,13 +1582,16 @@ pub fn install_mod_archive(
             }
         }
     } else if let Some(target_root) = infer_target_root(&raw_files, layout, preferred_root_key) {
-        let prefix = target_root
-            .abs_path
-            .strip_prefix(install_path)
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(&target_root.rel_path));
-        for rel in &raw_files {
-            mapped.push((payload_root.join(rel), prefix.join(rel)));
+        if let Ok(rel_prefix) = target_root.abs_path.strip_prefix(install_path) {
+            for rel in &raw_files {
+                mapped.push((payload_root.join(rel), rel_prefix.join(rel)));
+            }
+        } else {
+            // Target custom folder lives outside `install_path` (e.g. Proton AppData or external ModEngine dir)
+            deploy_base = Some(target_root.abs_path.clone());
+            for rel in &raw_files {
+                mapped.push((payload_root.join(rel), rel.clone()));
+            }
         }
         matched_roots.push((
             target_root.key.as_str(),
@@ -1639,8 +1658,9 @@ pub fn install_mod_archive(
         ),
     };
 
-    if let Err(e) = deploy_staged_files(&pkg_dir, install_path, &deployed_rel_strings) {
-        undeploy_staged_files(install_path, &deployed_rel_strings);
+    let effective_deploy_root = deploy_base.as_deref().unwrap_or(install_path);
+    if let Err(e) = deploy_staged_files(&pkg_dir, effective_deploy_root, &deployed_rel_strings) {
+        undeploy_staged_files(effective_deploy_root, &deployed_rel_strings);
         let _ = fs::remove_dir_all(&pkg_dir);
         return Err(e);
     }
@@ -1653,6 +1673,7 @@ pub fn install_mod_archive(
         root_key,
         root_label: root_label.clone(),
         rel_location: rel_location.clone(),
+        deploy_base,
         files: deployed_rel_strings.clone(),
     };
     save_staged_meta(&pkg_dir, &meta)?;
@@ -1665,5 +1686,377 @@ pub fn install_mod_archive(
         } else {
             rel_location
         },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Interactive Mod Archive Installer (Preview, Selective Extraction & Target)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct ArchivePreviewFile {
+    pub rel_path: String,
+    pub top_folder: String,
+    pub size_bytes: u64,
+    pub selected: bool,
+    pub is_clutter: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArchivePreview {
+    pub appid: u32,
+    pub archive_name: String,
+    pub default_mod_name: String,
+    pub tmp_dir: PathBuf,
+    pub payload_root: PathBuf,
+    pub files: Vec<ArchivePreviewFile>,
+    pub top_folders: Vec<String>,
+    pub suggested_target_key: String,
+    pub suggested_is_game_rooted: bool,
+}
+
+/// Detect typical non-mod archive clutter (screenshots, preview images, READMEs, URL shortcuts, macOS metadata).
+/// Files flagged as clutter are auto-unchecked in the Interactive Installer modal but remain toggleable.
+pub fn is_likely_mod_clutter(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    let low = norm.to_ascii_lowercase();
+    let parts: Vec<&str> = low.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| matches!(*p, "__macosx" | "screenshots" | "screenshot" | "previews" | "preview" | "images" | "docs"))
+    {
+        return true;
+    }
+    let fname = parts.last().copied().unwrap_or("");
+    if fname.starts_with('.') || fname == "thumbs.db" || fname == "desktop.ini" {
+        return true;
+    }
+    if fname.ends_with(".url")
+        || fname.ends_with(".lnk")
+        || fname.ends_with(".md")
+        || fname.ends_with(".pdf")
+        || fname.starts_with("readme")
+        || fname.starts_with("changelog")
+        || fname.starts_with("license")
+        || fname.starts_with("credits")
+    {
+        return true;
+    }
+    let is_root_level = parts.len() == 1;
+    if is_root_level
+        && (fname.ends_with(".txt")
+            || fname.ends_with(".png")
+            || fname.ends_with(".jpg")
+            || fname.ends_with(".jpeg")
+            || fname.ends_with(".webp")
+            || fname.ends_with(".gif")
+            || fname.ends_with(".bmp"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Native Linux directory picker (`zenity` or `kdialog`) for choosing a custom mod destination folder.
+pub fn pick_directory_dialog(title: &str, start_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Ok(out) = Command::new("zenity")
+        .args(["--file-selection", "--directory", &format!("--title={title}")])
+        .current_dir(start_dir.unwrap_or_else(|| Path::new(".")))
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+        return None;
+    }
+    let start = start_dir
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ".".into());
+    if let Ok(out) = Command::new("kdialog")
+        .args(["--getexistingdirectory", &start, "--title", title])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    None
+}
+
+/// Extract a mod archive into a temporary staging directory and build an interactive preview
+/// showing all files, auto-unchecked clutter, top-level folders, and Vapor's suggested destination.
+pub fn prepare_mod_archive_preview(
+    appid: u32,
+    install_path: &Path,
+    layout: &GameModLayout,
+    archive_path: &Path,
+    preferred_root_key: Option<&str>,
+) -> Result<ArchivePreview, String> {
+    if !archive_path.is_file() {
+        return Err(format!("Archive not found: {}", archive_path.display()));
+    }
+    let archive_name = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mod.zip")
+        .to_string();
+    let default_mod_name = archive_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("LocalMod")
+        .trim_end_matches(".tar")
+        .to_string();
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "vapor-mod-preview-{}-{}",
+        std::process::id(),
+        now_unix_secs()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    if let Err(e) = extract_archive_to(archive_path, &tmp_dir) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(e);
+    }
+
+    // Unwrap single non-game-root wrapper folder so users see clean contents immediately
+    let mut payload_root = tmp_dir.clone();
+    loop {
+        let Ok(rd) = fs::read_dir(&payload_root) else {
+            break;
+        };
+        let entries: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| !n.starts_with('.') && n != "__MACOSX")
+                    .unwrap_or(false)
+            })
+            .collect();
+        if entries.len() == 1 && entries[0].is_dir() {
+            let name = entries[0]
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if is_known_game_root_prefix(name, install_path, layout) {
+                break;
+            }
+            payload_root = entries[0].clone();
+        } else {
+            break;
+        }
+    }
+
+    let mut raw_files = Vec::new();
+    collect_relative_files(&payload_root, &payload_root, &mut raw_files);
+    if raw_files.is_empty() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err("Archive contained no files".into());
+    }
+
+    let top_dirs: Vec<String> = fs::read_dir(&payload_root)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().to_str().map(String::from))
+        .filter(|n| !n.starts_with('.') && n != "__MACOSX")
+        .collect();
+    let is_game_rooted = top_dirs
+        .iter()
+        .any(|d| is_known_game_root_prefix(d, install_path, layout));
+
+    let suggested_target_key = if is_game_rooted {
+        "__game_root__".to_string()
+    } else if let Some(pref) = preferred_root_key {
+        if layout.roots.iter().any(|r| r.key == pref) {
+            pref.to_string()
+        } else {
+            infer_target_root(&raw_files, layout, preferred_root_key)
+                .map(|r| r.key.clone())
+                .unwrap_or_else(|| "__game_root__".into())
+        }
+    } else {
+        infer_target_root(&raw_files, layout, preferred_root_key)
+            .map(|r| r.key.clone())
+            .unwrap_or_else(|| "__game_root__".into())
+    };
+
+    let mut files: Vec<ArchivePreviewFile> = Vec::with_capacity(raw_files.len());
+    let mut folder_set: HashSet<String> = HashSet::new();
+    for rel in &raw_files {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.starts_with("__MACOSX/") || rel_str.contains("/__MACOSX/") {
+            continue;
+        }
+        let top_folder = match rel_str.split_once('/') {
+            Some((first, _)) => {
+                folder_set.insert(first.to_string());
+                first.to_string()
+            }
+            None => String::new(),
+        };
+        let size_bytes = fs::metadata(payload_root.join(rel))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let clutter = is_likely_mod_clutter(&rel_str);
+        files.push(ArchivePreviewFile {
+            rel_path: rel_str,
+            top_folder,
+            size_bytes,
+            selected: !clutter,
+            is_clutter: clutter,
+        });
+    }
+    // If every single file was classified as clutter (e.g. a pure texture/doc pack), keep all selected
+    if files.iter().all(|f| !f.selected) {
+        for f in &mut files {
+            f.selected = true;
+        }
+    }
+    files.sort_by(|a, b| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()));
+    let mut top_folders: Vec<String> = folder_set.into_iter().collect();
+    top_folders.sort_by_key(|a| a.to_lowercase());
+
+    Ok(ArchivePreview {
+        appid,
+        archive_name,
+        default_mod_name,
+        tmp_dir,
+        payload_root,
+        files,
+        top_folders,
+        suggested_target_key,
+        suggested_is_game_rooted: is_game_rooted,
+    })
+}
+
+/// Commit the user's chosen files and destination folder from `ArchivePreview` into Vapor's
+/// managed staging directory (`mod_staging/<appid>/<slug>/`) and deploy them via hardlink/copy.
+/// Supports destinations BOTH inside `install_path` and outside `install_path` (via `deploy_base`).
+#[allow(clippy::too_many_arguments)]
+pub fn install_mod_archive_selection(
+    appid: u32,
+    install_path: &Path,
+    preview: &ArchivePreview,
+    mod_name: &str,
+    selected_rel_paths: &[String],
+    strip_folder: Option<&str>,
+    target_abs_dir: &Path,
+    target_root_key: &str,
+    target_root_label: &str,
+    target_rel_location: &str,
+) -> Result<ArchiveInstallOutcome, String> {
+    if selected_rel_paths.is_empty() {
+        return Err("Select at least one file to install".into());
+    }
+    let clean_name = if mod_name.trim().is_empty() {
+        preview.default_mod_name.clone()
+    } else {
+        mod_name.trim().to_string()
+    };
+
+    let (deploy_base, in_install_prefix): (Option<PathBuf>, PathBuf) =
+        if let Ok(rel_prefix) = target_abs_dir.strip_prefix(install_path) {
+            (None, rel_prefix.to_path_buf())
+        } else {
+            (Some(target_abs_dir.to_path_buf()), PathBuf::new())
+        };
+
+    let base_slug = sanitize_slug(&clean_name);
+    let staging_parent = mod_staging_root(appid);
+    let mut slug = base_slug.clone();
+    if staging_parent.join(&slug).exists() {
+        slug = format!("{}_{}", base_slug, now_unix_secs() % 100_000);
+    }
+    let pkg_dir = staging_parent.join(&slug);
+    let files_dir = pkg_dir.join("files");
+
+    let mut deployed_rel_strings = Vec::with_capacity(selected_rel_paths.len());
+    for rel_str in selected_rel_paths {
+        let src_rel = Path::new(rel_str);
+        // Security: reject path traversal (`..` or absolute paths inside archive entries)
+        if src_rel.is_absolute()
+            || src_rel
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            continue;
+        }
+        let src_abs = preview.payload_root.join(src_rel);
+        if !src_abs.is_file() {
+            continue;
+        }
+        let stripped = if let Some(prefix) = strip_folder {
+            let p_slash = format!("{}/", prefix.trim_end_matches('/'));
+            if let Some(rest) = rel_str.strip_prefix(&p_slash) {
+                PathBuf::from(rest)
+            } else {
+                src_rel.to_path_buf()
+            }
+        } else {
+            src_rel.to_path_buf()
+        };
+        if stripped.as_os_str().is_empty()
+            || stripped.is_absolute()
+            || stripped
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            continue;
+        }
+        let target_rel = if in_install_prefix.as_os_str().is_empty() {
+            stripped
+        } else {
+            in_install_prefix.join(stripped)
+        };
+        let staged_file = files_dir.join(&target_rel);
+        if let Some(p) = staged_file.parent() {
+            fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        fs::copy(&src_abs, &staged_file).map_err(|e| e.to_string())?;
+        deployed_rel_strings.push(target_rel.to_string_lossy().into_owned());
+    }
+
+    if deployed_rel_strings.is_empty() {
+        let _ = fs::remove_dir_all(&pkg_dir);
+        return Err("No valid files were staged from the selected archive entries".into());
+    }
+
+    let effective_deploy_root = deploy_base.as_deref().unwrap_or(install_path);
+    fs::create_dir_all(effective_deploy_root).map_err(|e| e.to_string())?;
+    if let Err(e) = deploy_staged_files(&pkg_dir, effective_deploy_root, &deployed_rel_strings) {
+        undeploy_staged_files(effective_deploy_root, &deployed_rel_strings);
+        let _ = fs::remove_dir_all(&pkg_dir);
+        return Err(e);
+    }
+
+    let meta = StagedMeta {
+        slug,
+        name: clean_name.clone(),
+        enabled: true,
+        installed_ts: now_unix_secs(),
+        root_key: target_root_key.to_string(),
+        root_label: target_root_label.to_string(),
+        rel_location: target_rel_location.to_string(),
+        deploy_base,
+        files: deployed_rel_strings.clone(),
+    };
+    save_staged_meta(&pkg_dir, &meta)?;
+
+    let _ = fs::remove_dir_all(&preview.tmp_dir);
+
+    Ok(ArchiveInstallOutcome {
+        mod_name: clean_name,
+        file_count: deployed_rel_strings.len(),
+        location_summary: target_rel_location.to_string(),
     })
 }

@@ -334,17 +334,44 @@ pub fn estimate_rig_performance(
         _ => (FitStatus::Unknown, "Disk req unlisted".into()),
     };
 
-    let Some(vstats) = valve_fps else {
+    // Parse Recommended PC GPU from Steam HTML specs (desktop calibration anchor)
+    let rec_gpu_info = parse_recommended_gpu_spec(pc_rec_specs);
+    let rec_gpu_rel = rec_gpu_info.as_ref().map(|(rel, _, _)| *rel);
+    let rec_gpu_label = rec_gpu_info.as_ref().map(|(_, lbl, _)| lbl.as_str());
+    let spec_mentions_upscaler = rec_gpu_info.as_ref().is_some_and(|(_, _, up)| *up);
+
+    // Compute Recommended-GPU desktop anchor (60 FPS @ 1080p High; 48 FPS native if heavy modern AAA / upscaler-assumed spec)
+    let px_vs_1080p = ((rig.res_w as f32 * rig.res_h as f32) / (1920.0 * 1080.0)).max(0.45);
+    let spec_native_mid: Option<f32> = rec_gpu_rel.map(|rec_rel| {
+        let rec_base_1080p = if spec_mentions_upscaler || rec_rel >= 5.5 {
+            48.0
+        } else {
+            60.0
+        };
+        let px_exp = if rec_rel >= 5.5 { 0.82 } else { 0.78 };
+        (rec_base_1080p * (rig.gpu_rel_vs_deck / rec_rel) / px_vs_1080p.powf(px_exp))
+            .clamp(15.0, 360.0)
+    });
+
+    // Apply VRAM penalty if rig is short on recommended VRAM
+    let vram_factor = match vram_status {
+        FitStatus::Short => 0.72,
+        FitStatus::Tight => 0.90,
+        _ => 1.0,
+    };
+
+    let deck_opt = valve_fps.and_then(|v| v.preferred_deck());
+    if deck_opt.is_none() && spec_native_mid.is_none() {
         return RigFpsEstimate {
             rig_summary,
             res_label,
-            deck_anchor_summary: "No Valve Deck FPS telemetry published for this title yet".into(),
+            deck_anchor_summary: "No Valve Deck FPS telemetry or GPU spec anchor published yet".into(),
             native_low: None,
             native_high: None,
             upscaled_label: None,
             fg_label: None,
-            headline: "Awaiting Valve FPS telemetry".into(),
-            note: "Estimate unlocks automatically when Valve publishes Deck/PC framerate stats."
+            headline: "Awaiting FPS telemetry / GPU specs".into(),
+            note: "Estimate unlocks automatically when Valve publishes Deck stats or Recommended GPU specs."
                 .into(),
             deck_saturated: false,
             vram_status,
@@ -354,79 +381,120 @@ pub fn estimate_rig_performance(
             disk_status,
             disk_note,
         };
-    };
+    }
 
-    let Some(deck) = vstats.preferred_deck() else {
-        return RigFpsEstimate {
-            rig_summary,
-            res_label,
-            deck_anchor_summary: "No Deck telemetry".into(),
-            native_low: None,
-            native_high: None,
-            upscaled_label: None,
-            fg_label: None,
-            headline: "No baseline available".into(),
-            note: String::new(),
-            deck_saturated: false,
-            vram_status,
-            vram_note,
-            ram_status,
-            ram_note,
-            disk_status,
-            disk_note,
-        };
+    let deck_anchor_summary = if let (Some(vstats), Some(deck)) = (valve_fps, deck_opt) {
+        format!(
+            "{}: {:.0} FPS avg · {}% @ {} FPS ({} sessions)",
+            deck.label,
+            deck.mean_fps,
+            deck.dominant_pct,
+            deck.dominant_fps,
+            format_compact_count(vstats.total_reports())
+        )
+    } else if let Some(lbl) = rec_gpu_label {
+        format!("Recommended GPU anchor: {lbl} (no Valve Deck telemetry yet)")
+    } else {
+        "No Deck telemetry".into()
     };
-
-    let deck_anchor_summary = format!(
-        "{}: {:.0} FPS avg · {}% @ {} FPS ({} sessions)",
-        deck.label,
-        deck.mean_fps,
-        deck.dominant_pct,
-        deck.dominant_fps,
-        format_compact_count(vstats.total_reports())
-    );
 
     // Check if Deck is already hitting display/engine cap (e.g. Hades 98% @ 90 FPS, or 60 FPS engine cap)
-    let oled_cap90 = vstats
-        .deck_oled
-        .as_ref()
+    let oled_cap90 = valve_fps
+        .and_then(|v| v.deck_oled.as_ref())
         .is_some_and(|c| c.dominant_fps >= 85 && c.dominant_pct >= 75);
-    let lcd_cap60 = vstats
-        .deck_lcd
-        .as_ref()
+    let lcd_cap60 = valve_fps
+        .and_then(|v| v.deck_lcd.as_ref())
         .is_some_and(|c| c.dominant_fps >= 60 && c.dominant_pct >= 80);
-    let both_cap60 = vstats.deck_lcd.as_ref().is_some_and(|c| c.dominant_fps == 60 && c.dominant_pct >= 30)
-        && vstats.deck_oled.as_ref().is_some_and(|c| {
+    let both_cap60 = valve_fps
+        .and_then(|v| v.deck_lcd.as_ref())
+        .is_some_and(|c| c.dominant_fps == 60 && c.dominant_pct >= 30)
+        && valve_fps.and_then(|v| v.deck_oled.as_ref()).is_some_and(|c| {
             let above_60: f32 = c.histogram.iter().skip(13).sum();
             above_60 < 2.0 && c.mean_fps <= 59.0
         });
-    let deck_saturated = oled_cap90 || (vstats.deck_oled.is_none() && lcd_cap60);
+    let deck_saturated =
+        oled_cap90 || (valve_fps.is_some_and(|v| v.deck_oled.is_none()) && lcd_cap60);
 
-    // Pixel scaling vs Deck 1280x800 (1.024M px).
-    // Real GPU workloads scale ~pixel_ratio^0.68 (geometry/draw calls don't scale linearly with pixels).
+    // Pixel scaling vs Deck 1280x800 (1.024M px) + Deck-Low/FSR -> Desktop-High normalization.
+    // Heavy UE5/modern AAA titles run on Steam Deck at 800p Low + FSR (~500p internal); scaling
+    // raw Deck FPS straight to desktop High-Ultra without a quality factor overestimates by 2-3x.
     let px_ratio = ((rig.res_w as f32 * rig.res_h as f32) / (1280.0 * 800.0)).max(0.5);
-    let gpu_scale = rig.gpu_rel_vs_deck / px_ratio.powf(0.68);
-    // Deck 15W CPU rarely saturates below 45 FPS; desktop CPUs lift ceiling with sub-linear scaling.
-    let cpu_ceiling = deck.mean_fps * rig.cpu_rel_vs_deck.powf(0.85) * 1.55;
-    let raw_mid = (deck.mean_fps * gpu_scale).min(cpu_ceiling).clamp(15.0, 480.0);
+    let is_heavy_aaa = rec_gpu_rel.is_some_and(|r| r >= 5.5)
+        || deck_opt.is_some_and(|d| d.mean_fps <= 34.0 && rec_gpu_rel.is_none());
 
-    // Apply VRAM penalty if rig is short on recommended VRAM
-    let vram_factor = match vram_status {
-        FitStatus::Short => 0.72,
-        FitStatus::Tight => 0.90,
-        _ => 1.0,
+    let (raw_mid, cpu_ceiling, anchor_note) = match (deck_opt, spec_native_mid) {
+        (Some(deck), Some(spec_mid)) => {
+            let px_exp = if is_heavy_aaa { 0.80 } else { 0.75 };
+            let deck_quality_norm = if rec_gpu_rel.is_some_and(|r| r >= 5.5) {
+                0.50
+            } else if rec_gpu_rel.is_some_and(|r| r >= 3.5) {
+                0.78
+            } else {
+                0.86
+            };
+            let gpu_scale = rig.gpu_rel_vs_deck / px_ratio.powf(px_exp);
+            let deck_mid = (deck.mean_fps * gpu_scale * deck_quality_norm).clamp(15.0, 480.0);
+            let cpu_ceil = deck.mean_fps * rig.cpu_rel_vs_deck.powf(0.85) * 1.45;
+            // Conservative dual-anchor fusion weighted toward the lower physical bound
+            let lo = deck_mid.min(spec_mid);
+            let hi = deck_mid.max(spec_mid);
+            let fused = (lo * 0.65 + hi * 0.35).min(cpu_ceil).clamp(15.0, 480.0);
+            let note = format!(
+                "Calibrated from Deck ({:.0} FPS) + Rec GPU ({}) → {} ({:.1}× GPU, {:.1}× px).",
+                deck.mean_fps,
+                rec_gpu_label.unwrap_or("Spec"),
+                short_gpu,
+                rig.gpu_rel_vs_deck,
+                px_ratio
+            );
+            (fused, cpu_ceil, note)
+        }
+        (Some(deck), None) => {
+            let px_exp = if deck.mean_fps <= 42.0 { 0.78 } else { 0.70 };
+            let deck_quality_norm = if deck.mean_fps <= 34.0 {
+                0.56
+            } else if deck.mean_fps <= 48.0 {
+                0.72
+            } else {
+                0.88
+            };
+            let gpu_scale = rig.gpu_rel_vs_deck / px_ratio.powf(px_exp);
+            let cpu_ceil = deck.mean_fps * rig.cpu_rel_vs_deck.powf(0.85) * 1.45;
+            let mid = (deck.mean_fps * gpu_scale * deck_quality_norm)
+                .min(cpu_ceil)
+                .clamp(15.0, 480.0);
+            let note = format!(
+                "Scaled from Valve Deck ({:.0} FPS @ 800p, quality-adjusted) → {} ({:.1}× GPU, {:.1}× px).",
+                deck.mean_fps, short_gpu, rig.gpu_rel_vs_deck, px_ratio
+            );
+            (mid, cpu_ceil, note)
+        }
+        (None, Some(spec_mid)) => {
+            let cpu_ceil = (spec_mid * 1.35 * rig.cpu_rel_vs_deck.powf(0.35)).clamp(45.0, 360.0);
+            let note = format!(
+                "Estimated from Recommended GPU ({}) → {} @ {}×{} (awaiting Valve Deck telemetry).",
+                rec_gpu_label.unwrap_or("Spec"),
+                short_gpu,
+                rig.res_w,
+                rig.res_h
+            );
+            (spec_mid.min(cpu_ceil), cpu_ceil, note)
+        }
+        (None, None) => unreachable!(),
     };
+
     let adj_mid = (raw_mid * vram_factor).clamp(15.0, 480.0);
 
     let (native_low, native_high, headline, note) = if deck_saturated && rig.gpu_rel_vs_deck >= 1.5 {
         let cap = rig.refresh_hz.max(120);
+        let dom = deck_opt.map(|d| d.dominant_fps).unwrap_or(90);
         (
             Some(cap),
             Some(cap),
             format!("EST. {cap}+ FPS (Monitor Cap)"),
             format!(
                 "Deck already saturates {} FPS — {} ({:.1}× GPU) will easily max your {} Hz display.",
-                deck.dominant_fps, short_gpu, rig.gpu_rel_vs_deck, rig.refresh_hz
+                dom, short_gpu, rig.gpu_rel_vs_deck, rig.refresh_hz
             ),
         )
     } else if both_cap60 && adj_mid >= 60.0 {
@@ -440,15 +508,15 @@ pub fn estimate_rig_performance(
             ),
         )
     } else {
-        let low = ((adj_mid * 0.85) / 5.0).round() as u32 * 5;
-        let high = ((adj_mid * 1.15) / 5.0).round() as u32 * 5;
+        let low = ((adj_mid * 0.88) / 5.0).round() as u32 * 5;
+        let high = ((adj_mid * 1.12) / 5.0).round() as u32 * 5;
         let low = low.max(15);
         let high = high.max(low + 5);
-        let preset_hint = if high >= 100 {
+        let preset_hint = if low >= 85 && high >= 105 {
             "High–Ultra"
         } else if high >= 60 {
             "High"
-        } else if high >= 40 {
+        } else if high >= 42 {
             "Med–High"
         } else {
             "Low–Med"
@@ -457,25 +525,31 @@ pub fn estimate_rig_performance(
             Some(low),
             Some(high),
             format!("EST. {low}–{high} FPS Native ({preset_hint})"),
-            format!(
-                "Scaled from Valve Deck ({:.0} FPS @ 800p) → {} ({:.1}× GPU, {:.1}× CPU, {:.1}× pixels).",
-                deck.mean_fps, short_gpu, rig.gpu_rel_vs_deck, rig.cpu_rel_vs_deck, px_ratio
-            ),
+            anchor_note,
         )
     };
 
-    // Upscaling & Frame Gen projections (meaningful only when uncapped and below 240 FPS)
+    // Realistic stacked Upscaling & Frame Gen projections:
+    // DLSS/FSR Quality ~1.28x native; FG nets ~1.55x over base (accounting for ~12% FG overhead).
     let (upscaled_label, fg_label) = if !deck_saturated && !both_cap60 && adj_mid < 220.0 {
-        let up_mid = (adj_mid * 1.35).min(cpu_ceiling * 1.05).round() as u32;
+        let up_mid = (adj_mid * 1.28).min(cpu_ceiling * 1.05).round() as u32;
         let up_lbl = if rig.supports_dlss {
             Some(format!("w/ DLSS Q: ~{up_mid} FPS"))
         } else {
             Some(format!("w/ FSR Q: ~{up_mid} FPS"))
         };
-        let fg_lbl = if (rig.supports_dlss_fg || rig.supports_fsr_fg) && adj_mid >= 42.0 {
-            let fg_mid = (adj_mid * 1.72).round() as u32;
+        let fg_base = if adj_mid < 60.0 {
+            // Heavy games normally pair FG with upscaling to keep base >= 40 FPS
+            (adj_mid * 1.28).min(cpu_ceiling * 1.05)
+        } else {
+            adj_mid
+        };
+        let fg_lbl = if (rig.supports_dlss_fg || rig.supports_fsr_fg) && fg_base >= 38.0 {
+            let fg_mid = (fg_base * 1.55).round() as u32;
             let tag = if rig.supports_dlss_fg {
-                "DLSS FG"
+                if adj_mid < 60.0 { "DLSS Q + FG" } else { "DLSS FG" }
+            } else if adj_mid < 60.0 {
+                "FSR Q + FG"
             } else {
                 "FSR FG"
             };
@@ -817,6 +891,43 @@ fn shorten_gpu_name(raw: &str) -> String {
         .replace("Intel(R) ", "")
         .trim()
         .to_string()
+}
+
+/// Extract the Recommended desktop GPU performance relative to Steam Deck from Steam's HTML specs.
+/// Returns `(gpu_rel_vs_deck, short_label, mentions_upscaling)` when a known GPU model is matched.
+pub fn parse_recommended_gpu_spec(specs: &[(String, String)]) -> Option<(f32, String, bool)> {
+    let mentions_upscaling = specs.iter().any(|(_, v)| {
+        let l = v.to_lowercase();
+        l.contains("dlss") || l.contains("fsr") || l.contains("upscal") || l.contains("frame gen")
+    });
+    for (k, v) in specs {
+        let kl = k.to_lowercase();
+        if !kl.contains("graphics") && !kl.contains("video") && !kl.contains("gpu") {
+            continue;
+        }
+        let mut best: Option<(f32, String)> = None;
+        for part in v
+            .split(['/', ',', '|'])
+            .flat_map(|s| s.split(" or "))
+            .flat_map(|s| s.split(" OR "))
+        {
+            let clean = part.trim();
+            if clean.len() < 4 {
+                continue;
+            }
+            let (rel, matched, _, _, _) = lookup_gpu_perf_vs_deck(clean);
+            if matched {
+                let short = shorten_gpu_name(clean);
+                if best.as_ref().is_none_or(|(b, _)| rel > *b) {
+                    best = Some((rel, short));
+                }
+            }
+        }
+        if let Some((rel, label)) = best {
+            return Some((rel, label, mentions_upscaling));
+        }
+    }
+    None
 }
 
 fn parse_required_gb_field(specs: &[(String, String)], key_sub: &str) -> Option<f32> {

@@ -52,6 +52,10 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         root = root.child(launch_wizard_modal(s, gp));
     }
 
+    if s.mod_archive_modal.is_some() {
+        root = root.child(mod_archive_installer_modal(s, gp));
+    }
+
     if s.storage_hygiene_open {
         root = root.child(storage_hygiene_modal(s, gp));
     }
@@ -2192,7 +2196,9 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                 .fill(rgba(0, 0, 0, 72))
                 .clip_rounded(7.0)
                 .child(
-                    text(composed_preview)
+                    text(crate::launch_opts::format_launch_display_wrapped(
+                        &composed_preview,
+                    ))
                         .w_full()
                         .font(typo::MONO_SM)
                         .color(gp.primary)
@@ -2741,6 +2747,641 @@ fn crash_autopsy_modal(s: &AppState, gp: GamePalette) -> El {
         );
 
     el().key("crash-autopsy-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(rgba(4, 6, 10, 185))
+        .center()
+        .child(card)
+}
+
+fn format_file_bytes(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn mod_archive_installer_modal(s: &AppState, gp: GamePalette) -> El {
+    let Some(m) = s.mod_archive_modal.as_ref() else {
+        return el();
+    };
+    let game = s
+        .games
+        .iter()
+        .find(|g| g.appid == m.preview.appid)
+        .unwrap_or_else(|| s.selected_game());
+
+    let total_files = m.preview.files.len();
+    let selected_count = m.preview.files.iter().filter(|f| f.selected).count();
+    let clutter_count = m.preview.files.iter().filter(|f| f.is_clutter).count();
+
+    // 1. Destination folder chips: every pre-detected & user-added ModRoot + Game Root + Custom Folder
+    let mut dest_chips = row().w_full().gap(6.0).flex_wrap().center_y();
+    for r in &game.mod_roots {
+        let on = m.target_key == r.key;
+        let rk = r.key.clone();
+        dest_chips = dest_chips.child(
+            row()
+                .key(format!("mod-inst-dest-{rk}"))
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(if on {
+                    gp.primary.alpha(0.20)
+                } else {
+                    rgba(255, 255, 255, 7)
+                })
+                .border(
+                    1.0,
+                    if on {
+                        gp.accent_border
+                    } else {
+                        palette::HAIRLINE_SOFT
+                    },
+                )
+                .hover(gp.accent_soft)
+                .on_press(move |s: &mut AppState| {
+                    if let Some(ref mut modal) = s.mod_archive_modal {
+                        modal.target_key = rk.clone();
+                    }
+                })
+                .child(
+                    text(r.label.clone())
+                        .font(typo::MONO_SM)
+                        .color(if on {
+                            gp.primary
+                        } else {
+                            palette::TEXT_SECONDARY
+                        }),
+                ),
+        );
+    }
+
+    let is_game_root = m.target_key == "__game_root__";
+    dest_chips = dest_chips.child(
+        row()
+            .key("mod-inst-dest-root")
+            .px(10.0)
+            .py(5.0)
+            .radius(6.0)
+            .fill(if is_game_root {
+                gp.primary.alpha(0.20)
+            } else {
+                rgba(255, 255, 255, 7)
+            })
+            .border(
+                1.0,
+                if is_game_root {
+                    gp.accent_border
+                } else {
+                    palette::HAIRLINE_SOFT
+                },
+            )
+            .hover(gp.accent_soft)
+            .on_press(|s: &mut AppState| {
+                if let Some(ref mut modal) = s.mod_archive_modal {
+                    modal.target_key = "__game_root__".into();
+                }
+            })
+            .child(
+                text("Game Root")
+                    .font(typo::MONO_SM)
+                    .color(if is_game_root {
+                        gp.primary
+                    } else {
+                        palette::TEXT_SECONDARY
+                    }),
+            ),
+    );
+
+    let is_custom = m.target_key == "__custom__";
+    dest_chips = dest_chips.child(
+        row()
+            .key("mod-inst-dest-custom")
+            .px(10.0)
+            .py(5.0)
+            .radius(6.0)
+            .fill(if is_custom {
+                gp.primary.alpha(0.20)
+            } else {
+                rgba(255, 255, 255, 7)
+            })
+            .border(
+                1.0,
+                if is_custom {
+                    gp.accent_border
+                } else {
+                    palette::HAIRLINE_SOFT
+                },
+            )
+            .hover(gp.accent_soft)
+            .on_press(|s: &mut AppState| {
+                if let Some(ref mut modal) = s.mod_archive_modal {
+                    modal.target_key = "__custom__".into();
+                }
+            })
+            .child(
+                text("Custom Path…")
+                    .font(typo::MONO_SM)
+                    .color(if is_custom {
+                        gp.primary
+                    } else {
+                        palette::TEXT_SECONDARY
+                    }),
+            ),
+    );
+
+    let resolved_dest_preview = if is_game_root {
+        game.game_path.clone()
+    } else if is_custom {
+        let c = m.custom_dir.text.trim();
+        if c.is_empty() {
+            "Enter or browse a destination folder below".to_string()
+        } else {
+            c.to_string()
+        }
+    } else if let Some(r) = game.mod_roots.iter().find(|r| r.key == m.target_key) {
+        r.abs_path.to_string_lossy().into_owned()
+    } else {
+        game.game_path.clone()
+    };
+
+    let mut dest_block = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text("DESTINATION FOLDER")
+                .font(typo::LABEL)
+                .color(palette::TEXT_SECONDARY),
+        )
+        .child(dest_chips)
+        .child(
+            text(format!("→ {resolved_dest_preview}"))
+                .font(typo::MONO_SM)
+                .color(palette::TEXT_MUTED)
+                .truncate(),
+        );
+
+    if is_custom {
+        dest_block = dest_block.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    row()
+                        .grow(1.0)
+                        .h(34.0)
+                        .px(10.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(rgba(0, 0, 0, 95))
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .child(
+                            text_input(&m.custom_dir, typo::MONO_SM)
+                                .key("input-mod-archive-custom-dir")
+                                .single_line()
+                                .w_full()
+                                .color(palette::TEXT)
+                                .placeholder(
+                                    "/path/to/destination or relative subfolder…",
+                                    palette::TEXT_MUTED,
+                                )
+                                .on_edit(|s: &mut AppState| {
+                                    &mut s.mod_archive_modal.as_mut().unwrap().custom_dir
+                                }),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("btn-mod-archive-browse-dir")
+                        .h(34.0)
+                        .px(12.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(rgba(255, 255, 255, 10))
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .hover(gp.accent_soft)
+                        .on_press(|s: &mut AppState| s.mod_archive_browse_custom_dir())
+                        .child(svg(&icons::FOLDER, 12.0, gp.primary))
+                        .child(text("Browse…").font(typo::BUTTON).color(palette::TEXT)),
+                ),
+        );
+    }
+
+    // 2. Top-level folders quick toggles + optional "Strip folder" unwrap for variant folders (Option A / B)
+    let folders_block = if !m.preview.top_folders.is_empty() {
+        let mut frow = row().w_full().gap(6.0).flex_wrap().center_y();
+        for folder in &m.preview.top_folders {
+            let total_in = m
+                .preview
+                .files
+                .iter()
+                .filter(|f| &f.top_folder == folder)
+                .count();
+            let sel_in = m
+                .preview
+                .files
+                .iter()
+                .filter(|f| &f.top_folder == folder && f.selected)
+                .count();
+            let all_on = total_in > 0 && sel_in == total_in;
+            let some_on = sel_in > 0;
+            let stripped = m.strip_folder.as_deref() == Some(folder.as_str());
+            let f_toggle = folder.clone();
+            let f_strip = folder.clone();
+
+            let mut fchip = row()
+                .key(format!("mod-inst-folder-wrap-{folder}"))
+                .center_y()
+                .radius(6.0)
+                .fill(if some_on {
+                    gp.accent_soft
+                } else {
+                    rgba(255, 255, 255, 5)
+                })
+                .border(
+                    1.0,
+                    if stripped {
+                        gp.primary
+                    } else if some_on {
+                        gp.accent_border
+                    } else {
+                        palette::HAIRLINE_SOFT
+                    },
+                )
+                .child(
+                    row()
+                        .key(format!("mod-inst-folder-{folder}"))
+                        .px(8.0)
+                        .py(4.0)
+                        .gap(5.0)
+                        .center_y()
+                        .radius(6.0)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(move |s: &mut AppState| s.mod_archive_toggle_folder(&f_toggle))
+                        .child(
+                            text(if all_on {
+                                "☑"
+                            } else if some_on {
+                                "◩"
+                            } else {
+                                "☐"
+                            })
+                            .font(typo::MONO_SM)
+                            .color(if some_on {
+                                gp.primary
+                            } else {
+                                palette::TEXT_MUTED
+                            }),
+                        )
+                        .child(
+                            text(format!("{folder}/ ({sel_in}/{total_in})"))
+                                .font(typo::MONO_SM)
+                                .color(if some_on {
+                                    palette::TEXT
+                                } else {
+                                    palette::TEXT_MUTED
+                                }),
+                        ),
+                );
+            // Allow unwrapping a variant folder (e.g. "Option A/") directly into destination root
+            fchip = fchip.child(
+                row()
+                    .key(format!("mod-inst-strip-{folder}"))
+                    .px(6.0)
+                    .py(4.0)
+                    .radius(6.0)
+                    .hover(gp.accent_soft)
+                    .on_press(move |s: &mut AppState| {
+                        s.mod_archive_toggle_strip_folder(f_strip.clone())
+                    })
+                    .child(
+                        text(if stripped { "Base ✓" } else { "Use as Base" })
+                            .font(typo::BADGE)
+                            .color(if stripped {
+                                gp.primary
+                            } else {
+                                palette::TEXT_MUTED
+                            }),
+                    ),
+            );
+            frow = frow.child(fchip);
+        }
+        Some(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(
+                    text("ARCHIVE FOLDERS (CLICK TO TOGGLE · 'USE AS BASE' STRIPS TOP FOLDER)")
+                        .font(typo::LABEL)
+                        .color(palette::TEXT_SECONDARY),
+                )
+                .child(frow),
+        )
+    } else {
+        None
+    };
+
+    // 3. Scrollable per-file checklist
+    let q = m.file_filter.text.trim().to_lowercase();
+    let mut file_list = col().w_full().gap(4.0);
+    let mut shown = 0usize;
+    for (idx, f) in m.preview.files.iter().enumerate() {
+        if !q.is_empty() && !f.rel_path.to_lowercase().contains(&q) {
+            continue;
+        }
+        if shown >= 250 {
+            file_list = file_list.child(
+                text(format!(
+                    "… {} more files (use filter or folder toggles above)",
+                    total_files.saturating_sub(shown)
+                ))
+                .font(typo::MONO_SM)
+                .color(palette::TEXT_MUTED),
+            );
+            break;
+        }
+        shown += 1;
+        let display_path = if let Some(ref pref) = m.strip_folder {
+            let p_slash = format!("{pref}/");
+            f.rel_path
+                .strip_prefix(&p_slash)
+                .unwrap_or(&f.rel_path)
+                .to_string()
+        } else {
+            f.rel_path.clone()
+        };
+        let mut r = row()
+            .key(format!("mod-inst-file-{idx}"))
+            .w_full()
+            .px(9.0)
+            .py(5.0)
+            .gap(8.0)
+            .center_y()
+            .justify_between()
+            .radius(6.0)
+            .fill(if f.selected {
+                rgba(255, 255, 255, 7)
+            } else {
+                rgba(0, 0, 0, 35)
+            })
+            .hover(gp.accent_soft)
+            .on_press(move |s: &mut AppState| s.mod_archive_toggle_file(idx))
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        text(if f.selected { "☑" } else { "☐" })
+                            .font(typo::MONO_SM)
+                            .color(if f.selected {
+                                gp.primary
+                            } else {
+                                palette::TEXT_MUTED
+                            }),
+                    )
+                    .child(
+                        text(display_path)
+                            .font(typo::MONO_SM)
+                            .color(if f.selected {
+                                palette::TEXT
+                            } else {
+                                palette::TEXT_MUTED
+                            })
+                            .truncate(),
+                    ),
+            );
+        let mut right_meta = row().gap(8.0).center_y();
+        if f.is_clutter {
+            right_meta = right_meta.child(
+                text("clutter")
+                    .font(typo::BADGE)
+                    .color(palette::UPDATE_AMBER),
+            );
+        }
+        right_meta = right_meta.child(
+            text(format_file_bytes(f.size_bytes))
+                .font(typo::MONO_SM)
+                .color(palette::TEXT_MUTED),
+        );
+        r = r.child(right_meta);
+        file_list = file_list.child(r);
+    }
+
+    let mut card = col()
+        .key("mod-archive-modal-card")
+        .w(740.0)
+        .padding(22.0)
+        .gap(12.0)
+        .radius(16.0)
+        .fill(gp.bg_deep.alpha(0.96))
+        .border(1.0, gp.accent_border)
+        .backdrop_blur(28.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    col()
+                        .gap(2.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text(format!("INSTALL MOD ARCHIVE · {}", m.preview.archive_name))
+                                .font(typo::LABEL)
+                                .color(gp.primary)
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!(
+                                "{selected_count} of {total_files} files selected{}",
+                                if clutter_count > 0 {
+                                    format!(" · {clutter_count} likely clutter auto-unchecked")
+                                } else {
+                                    String::new()
+                                }
+                            ))
+                            .font(typo::MONO_SM)
+                            .color(palette::TEXT_SECONDARY),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("btn-close-mod-archive-modal")
+                        .w(30.0)
+                        .h(30.0)
+                        .center()
+                        .radius(7.0)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.cancel_mod_archive_modal())
+                        .child(svg(&icons::CLOSE, 13.0, palette::TEXT_SECONDARY)),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        .child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(text("MOD NAME").font(typo::LABEL).color(palette::TEXT_SECONDARY))
+                .child(
+                    row()
+                        .w_full()
+                        .h(34.0)
+                        .px(10.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(rgba(0, 0, 0, 95))
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .child(
+                            text_input(&m.mod_name, typo::MONO_SM)
+                                .key("input-mod-archive-name")
+                                .single_line()
+                                .w_full()
+                                .color(palette::TEXT)
+                                .placeholder("Mod display name…", palette::TEXT_MUTED)
+                                .on_edit(|s: &mut AppState| {
+                                    &mut s.mod_archive_modal.as_mut().unwrap().mod_name
+                                }),
+                        ),
+                ),
+        )
+        .child(dest_block);
+
+    if let Some(fb) = folders_block {
+        card = card.child(fb);
+    }
+
+    card = card
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            row()
+                                .key("btn-mod-sel-all")
+                                .px(8.0)
+                                .py(4.0)
+                                .radius(5.0)
+                                .fill(rgba(255, 255, 255, 8))
+                                .hover(gp.accent_soft)
+                                .on_press(|s: &mut AppState| s.mod_archive_select_all(true))
+                                .child(text("Select All").font(typo::BADGE).color(palette::TEXT)),
+                        )
+                        .child(
+                            row()
+                                .key("btn-mod-sel-clean")
+                                .px(8.0)
+                                .py(4.0)
+                                .radius(5.0)
+                                .fill(gp.accent_soft)
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(|s: &mut AppState| s.mod_archive_select_mod_files_only())
+                                .child(text("Mod Files Only").font(typo::BADGE).color(gp.primary)),
+                        )
+                        .child(
+                            row()
+                                .key("btn-mod-sel-none")
+                                .px(8.0)
+                                .py(4.0)
+                                .radius(5.0)
+                                .fill(rgba(255, 255, 255, 8))
+                                .hover(gp.accent_soft)
+                                .on_press(|s: &mut AppState| s.mod_archive_select_all(false))
+                                .child(text("None").font(typo::BADGE).color(palette::TEXT_SECONDARY)),
+                        ),
+                )
+                .child(
+                    row()
+                        .w(230.0)
+                        .h(28.0)
+                        .px(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(rgba(0, 0, 0, 90))
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .child(
+                            text_input(&m.file_filter, typo::MONO_SM)
+                                .key("input-mod-archive-filter")
+                                .single_line()
+                                .w_full()
+                                .color(palette::TEXT)
+                                .placeholder("Filter files…", palette::TEXT_MUTED)
+                                .on_edit(|s: &mut AppState| {
+                                    &mut s.mod_archive_modal.as_mut().unwrap().file_filter
+                                }),
+                        ),
+                ),
+        )
+        .child(
+            el().w_full()
+                .max_h(250.0)
+                .padding(8.0)
+                .radius(8.0)
+                .fill(rgba(0, 0, 0, 95))
+                .border(1.0, palette::HAIRLINE_SOFT)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(file_list),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .justify_end()
+                .child(
+                    row()
+                        .key("btn-cancel-mod-archive")
+                        .px(14.0)
+                        .py(8.0)
+                        .radius(8.0)
+                        .fill(rgba(255, 255, 255, 8))
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.cancel_mod_archive_modal())
+                        .child(text("Cancel").font(typo::BUTTON).color(palette::TEXT_SECONDARY)),
+                )
+                .child(
+                    row()
+                        .key("btn-confirm-mod-archive")
+                        .px(16.0)
+                        .py(8.0)
+                        .radius(8.0)
+                        .fill(if selected_count > 0 {
+                            gp.primary
+                        } else {
+                            rgba(255, 255, 255, 10)
+                        })
+                        .hover(gp.primary.alpha(0.86))
+                        .on_press(|s: &mut AppState| s.confirm_mod_archive_install())
+                        .child(
+                            text(format!(
+                                "Install ({selected_count} file{})",
+                                if selected_count == 1 { "" } else { "s" }
+                            ))
+                            .font(typo::BUTTON)
+                            .color(if selected_count > 0 {
+                                rgba(14, 16, 20, 255)
+                            } else {
+                                palette::TEXT_MUTED
+                            }),
+                        ),
+                ),
+        );
+
+    el().key("mod-archive-modal-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(rgba(4, 6, 10, 185))
         .center()

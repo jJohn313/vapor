@@ -775,10 +775,32 @@ pub fn fetch_store_dossier(appid: u32, title: &str, _cc: &str) -> StoreDossierEx
             .and_then(|raw| extract_json_u32(&raw, "\"player_count\":"))
         });
         let h_details = s.spawn(move || {
-            curl_get_text(
+            let cache_path = crate::steam::app_cache_dir()
+                .join("store_dossier_raw")
+                .join(format!("{appid}.json"));
+            let fresh = fs::metadata(&cache_path)
+                .and_then(|m| m.modified())
+                .and_then(|t| t.elapsed().map_err(|_| std::io::Error::other("clock")))
+                .map(|d| d.as_secs() < 6 * 3600)
+                .unwrap_or(false);
+            if fresh {
+                if let Ok(cached) = fs::read_to_string(&cache_path) {
+                    if !cached.is_empty() {
+                        return Some(cached);
+                    }
+                }
+            }
+            let fetched = curl_get_text(
                 &format!("https://store.steampowered.com/api/appdetails?appids={appid}&l=english&cc=US"),
                 "5",
-            )
+            );
+            if let Some(ref raw) = fetched {
+                if let Some(p) = cache_path.parent() {
+                    let _ = fs::create_dir_all(p);
+                }
+                let _ = fs::write(&cache_path, raw);
+            }
+            fetched
         });
         let h_pdb = s.spawn(move || {
             curl_get_text(

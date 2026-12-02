@@ -130,6 +130,8 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.install_prompt = None;
             } else if s.uninstall_prompt.is_some() {
                 s.uninstall_prompt = None;
+            } else if s.mod_archive_modal.is_some() {
+                s.cancel_mod_archive_modal();
             } else if s.add_game_modal_open {
                 s.add_game_modal_open = false;
             } else if s.account_modal_open {
@@ -541,6 +543,7 @@ fn main() {
                     has_anticheat_issue: false,
                     needs_manual_gfx: false,
                     small_text: false,
+                    recommended_runtime: None,
                 }),
                 renodx_hdr: Some("RenoDX HDR".into()),
                 detected_engine: caps.engine,
@@ -550,6 +553,7 @@ fn main() {
                     "RenoDX HDR: community ReShade add-on upgrades HDR tone-mapping (disable AutoHDR/RTX HDR).".into(),
                 ],
                 native_hdr_confirmed: true,
+                recommended_proton: None,
             };
             if let Some(wiz) = &mut s.launch_wizard {
                 // Prevent async Sekiro fetch from clobbering this synthetic Unreal Choice snapshot
@@ -1235,6 +1239,8 @@ mod tests {
             has_obs_vkcapture: false,
             has_prime_run: false,
             has_strangle: false,
+            has_taskset: true,
+            pcore_mask: Some("0-15".into()),
             vulkan_layers: launch_opts::discover_vulkan_layers(),
         };
         let wiki = "|engine = Unreal Engine 5\n|hdr = true\n|direct3d versions = 11, 12\n|vulkan versions = false\n===Launch===\n* {{code|--skip-launcher}} skips launcher.\n* <code>SDL_VIDEODRIVER=wayland %command%</code> uses native Wayland.\n";
@@ -1271,6 +1277,8 @@ mod tests {
             has_obs_vkcapture: false,
             has_prime_run: false,
             has_strangle: false,
+            has_taskset: false,
+            pcore_mask: None,
             vulkan_layers: Vec::new(),
         };
         let wiki = "|engine = Unreal Engine 5\n|hdr = true\n|direct3d versions = 11, 12\n===Launch===\n* {{code|-dx11}} uses DX11.\n* {{code|-dx12}} uses DX12.\n* {{code|-novid}} skips intro.\n";
@@ -1334,7 +1342,7 @@ mod tests {
         // 5. Draft diagnostics catch Wayland HDR dependency & Gamescope+Wayland conflict
         let hdr_only = launch_opts::parse_launch_tokens("DXVK_HDR=1 %command%");
         let diag = launch_opts::analyze_draft_diagnostics(&hdr_only, &sys, false);
-        assert!(diag.iter().any(|d| d.contains("ENABLE_HDR_WSI")));
+        assert!(diag.iter().any(|d| d.contains("PROTON_ENABLE_HDR")));
 
         // 6. Local scan detects BepInEx (winhttp.dll), DLSS, and REDlauncher
         let tmp = std::env::temp_dir().join(format!("steam_rust_local_scan_{}", std::process::id()));
@@ -1632,5 +1640,499 @@ mod tests {
             "expected real Steam update progress/completion, got {:?}",
             after
         );
+    }
+
+    #[test]
+    fn shortcuts_vdf_roundtrip_writer_and_crc32_appid() {
+        let exe = std::path::PathBuf::from("/games/MyIndie/game.exe");
+        let id = steam::compute_steam_shortcut_appid(&exe, "My Indie");
+        assert_ne!(id & 0x8000_0000, 0, "shortcut AppID must have Valve high bit set");
+
+        let entry1 = steam::NonSteamGame {
+            id,
+            title: "My Indie".into(),
+            exe_path: exe.clone(),
+            start_dir: std::path::PathBuf::from("/games/MyIndie"),
+            compat_data_path: std::path::PathBuf::from("/tmp/pfx1"),
+            runtime: "GE-Proton10-4".into(),
+            launch_options: "PROTON_ENABLE_NVAPI=1 %command%".into(),
+            last_played: 1_700_000_000,
+            from_steam_shortcuts: false,
+        };
+        let bytes1 = steam::upsert_steam_shortcuts_vdf_bytes(&[], &entry1);
+        let parsed1 = steam::parse_steam_shortcuts_vdf(&bytes1);
+        assert_eq!(parsed1.len(), 1);
+        assert_eq!(parsed1[0].id, id);
+        assert_eq!(parsed1[0].title, "My Indie");
+        assert_eq!(parsed1[0].launch_options, "PROTON_ENABLE_NVAPI=1 %command%");
+
+        // Upsert a second entry and verify first entry is preserved losslessly
+        let exe2 = std::path::PathBuf::from("/games/Second/run.exe");
+        let id2 = steam::compute_steam_shortcut_appid(&exe2, "Second Game");
+        let entry2 = steam::NonSteamGame {
+            id: id2,
+            title: "Second Game".into(),
+            exe_path: exe2,
+            start_dir: std::path::PathBuf::from("/games/Second"),
+            compat_data_path: std::path::PathBuf::from("/tmp/pfx2"),
+            runtime: "GE-Proton10-4".into(),
+            launch_options: "-dx12".into(),
+            last_played: 0,
+            from_steam_shortcuts: false,
+        };
+        let bytes2 = steam::upsert_steam_shortcuts_vdf_bytes(&bytes1, &entry2);
+        let parsed2 = steam::parse_steam_shortcuts_vdf(&bytes2);
+        assert_eq!(parsed2.len(), 2);
+        assert!(parsed2.iter().any(|g| g.id == id && g.title == "My Indie"));
+        assert!(parsed2.iter().any(|g| g.id == id2 && g.title == "Second Game"));
+    }
+
+    #[test]
+    fn launch_hardener_fixes_wrapper_order_missing_command_and_dlss_caps() {
+        // 1. Canonical wrapper ordering: mangohud + gamescope -> --mangoapp; prime-run/gamemoderun outer; obs-gamecapture inner
+        let messed_up = "mangohud obs-gamecapture gamescope -W 3440 -H 1440 -- gamemoderun prime-run %command% -dx12";
+        let toggles = launch_opts::parse_launch_tokens(messed_up);
+        let composed = launch_opts::compose_launch_string(&toggles);
+        assert!(
+            composed.contains("prime-run gamemoderun gamescope -W 3440 -H 1440 --mangoapp -- obs-gamecapture %command% -dx12"),
+            "unexpected canonical order: {composed}"
+        );
+
+        // 2. Shell cmd handles env vars WITHOUT %command% and unquoted semicolons cleanly
+        let cmd = steam::build_shim_shell_cmd(
+            "PROTON_ENABLE_NVAPI=1 WINEDLLOVERRIDES=d3d11=n,b;dxgi=n,b",
+            r#"sh -c 'printf "%s|%s" "$PROTON_ENABLE_NVAPI" "$WINEDLLOVERRIDES"'"#,
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&cmd)
+            .output()
+            .expect("spawn /bin/sh");
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "1|d3d11=n,b;dxgi=n,b");
+
+        // 3. Proton capability validation drops unsupported DLSS_UPGRADE on old Proton & strips WAYLAND under gamescope
+        let tmp = std::env::temp_dir().join("vapor-test-proton-caps");
+        let _ = std::fs::create_dir_all(&tmp);
+        let old_proton = tmp.join("proton");
+        std::fs::write(&old_proton, "#!/usr/bin/env python3\n# PROTON_ENABLE_NVAPI\n").unwrap();
+        let h_old = launch_opts::harden_launch_options_for_exec(
+            "PROTON_DLSS_UPGRADE=1 PROTON_ENABLE_WAYLAND=1 gamescope -f -- %command%",
+            Some(&old_proton),
+            false,
+            false,
+        );
+        assert!(!h_old.env_vars.iter().any(|(k, _)| k == "PROTON_DLSS_UPGRADE"));
+        assert!(!h_old.env_vars.iter().any(|(k, _)| k == "PROTON_ENABLE_WAYLAND"));
+
+        // Modern GE-Proton supporting DLSS_UPGRADE keeps it and auto-adds PROTON_ENABLE_NVAPI=1
+        std::fs::write(
+            &old_proton,
+            "#!/usr/bin/env python3\n# PROTON_ENABLE_NVAPI PROTON_DLSS_UPGRADE PROTON_ENABLE_WAYLAND\n",
+        )
+        .unwrap();
+        let h_new = launch_opts::harden_launch_options_for_exec(
+            "PROTON_DLSS_UPGRADE=1 %command%",
+            Some(&old_proton),
+            false,
+            false,
+        );
+        assert!(h_new.env_vars.iter().any(|(k, v)| k == "PROTON_DLSS_UPGRADE" && v == "1"));
+        assert!(h_new.env_vars.iter().any(|(k, v)| k == "PROTON_ENABLE_NVAPI" && v == "1"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ge_proton_release_parser_and_cutscene_recommender() {
+        // Multi-arch GitHub release (arm64 listed first, x86_64 second): must pick x86_64 + matching sha512sum
+        let gh_json = r#"{"tag_name":"GE-Proton11-16","assets":[{"browser_download_url":"https://example.com/GE-Proton11-16-arm64.tar.gz"},{"browser_download_url":"https://example.com/GE-Proton11-16-arm64.sha512sum"},{"browser_download_url":"https://example.com/GE-Proton11-16-x86_64.sha512sum"},{"browser_download_url":"https://example.com/GE-Proton11-16-x86_64.tar.gz"}]}"#;
+        let rel = steam::parse_ge_proton_release_json(gh_json).unwrap();
+        assert_eq!(rel.tag, "GE-Proton11-16");
+        assert!(rel.tarball_url.ends_with("GE-Proton11-16-x86_64.tar.gz"));
+        assert!(rel.sha512_url.as_deref().unwrap().ends_with("GE-Proton11-16-x86_64.sha512sum"));
+
+        let runtimes = vec!["GE-Proton11-16-x86_64".into(), "Proton - Experimental".into()];
+        assert!(steam::is_proton_runtime_installed("GE-Proton11-16", &runtimes));
+        assert!(!steam::is_proton_runtime_installed("GE-Proton11-17", &runtimes));
+
+        // Media Foundation / cutscene advisory recommends GE-Proton
+        let rec = launch_opts::recommend_best_proton(
+            false,
+            None,
+            &["Needs mfplat / wmp for intro cutscenes".into()],
+            None,
+            &runtimes,
+        )
+        .unwrap();
+        assert_eq!(rec.preferred_runtime, "GE-Proton11-16-x86_64");
+        assert!(rec.needs_ge_codecs);
+
+        // Valve Deck Compat recommended_runtime parses and maps cleanly
+        let dc_json = r#"{"success":1,"results":{"resolved_category":3,"recommended_runtime":"proton-experimental"}}"#;
+        let dc = launch_opts::parse_deck_compat_json(dc_json).unwrap();
+        assert_eq!(dc.recommended_runtime.as_deref(), Some("proton-experimental"));
+        let rec2 = launch_opts::recommend_best_proton(false, Some(&dc), &[], None, &runtimes).unwrap();
+        assert_eq!(rec2.preferred_runtime, "Proton - Experimental");
+
+        // Windows game without explicit Deck runtime still produces a visible default recommendation
+        let rec3 = launch_opts::recommend_best_proton(false, None, &[], None, &runtimes).unwrap();
+        assert_eq!(rec3.preferred_runtime, "GE-Proton11-16-x86_64");
+    }
+
+    #[test]
+    fn perf_est_dual_anchor_prevents_ue5_overestimate() {
+        let rig = perf_est::LocalRigProfile {
+            gpu_name: "NVIDIA GeForce RTX 4080".into(),
+            gpu_vram_gb: 16.0,
+            gpu_rel_vs_deck: perf_est::lookup_gpu_perf_vs_deck("NVIDIA GeForce RTX 4080").0,
+            gpu_matched: true,
+            supports_dlss: true,
+            supports_dlss_fg: true,
+            supports_fsr_fg: true,
+            cpu_name: "AMD Ryzen 7 7800X3D".into(),
+            cpu_threads: 16,
+            cpu_rel_vs_deck: perf_est::lookup_cpu_perf_vs_deck("AMD Ryzen 7 7800X3D", 16),
+            ram_gb: 32.0,
+            res_w: 3440,
+            res_h: 1440,
+            refresh_hz: 175,
+            max_drive_free_gb: 500.0,
+        };
+        let pbz_deck_json = r#"{"response":{"frame_rates":[{"clusterid":"4","report_days":30,"report_count":"15000","mean_frame_rate":35,"frame_rate_histogram":[0,0,0,0,10,20,50,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}]}}"#;
+        let stats = perf_est::parse_valve_framerate_stats_json(999999, pbz_deck_json).unwrap();
+        let rec = vec![
+            ("Memory".into(), "16 GB RAM".into()),
+            ("Graphics".into(), "NVIDIA GeForce RTX 4070 / AMD Radeon RX 7800 XT".into()),
+        ];
+        let est = perf_est::estimate_rig_performance(&rig, Some(&stats), &[], &rec);
+        let low = est.native_low.unwrap();
+        let high = est.native_high.unwrap();
+        assert!(
+            high <= 65 && low >= 30,
+            "heavy UE5 title at 3440x1440 must not inflate to 120 FPS native; got {low}-{high} ({})",
+            est.headline
+        );
+        assert!(est.fg_label.as_deref().unwrap().contains("DLSS Q + FG"));
+
+        // Spec-only fallback (when Valve Deck telemetry isn't published yet) still produces a grounded estimate
+        let est_no_deck = perf_est::estimate_rig_performance(&rig, None, &[], &rec);
+        assert!(est_no_deck.native_low.is_some());
+        assert!(est_no_deck.native_high.unwrap() <= 55);
+    }
+
+    #[test]
+    fn shim_drm_detectors_catch_pe_past_4kb_denuvo_launchers_and_crash_logs() {
+        let tmp = std::env::temp_dir().join("vapor-test-drm-inspect");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let nested = tmp.join("Game/Binaries/Win64");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        // Build minimal synthetic PE with PE header offset > 4096 bytes and a `.bind` section
+        let pe_off: usize = 5120;
+        let opt_sz: usize = 240;
+        let mut pe = vec![0u8; pe_off + 24 + opt_sz + 40];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        pe[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        pe[pe_off + 6..pe_off + 8].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        pe[pe_off + 20..pe_off + 22].copy_from_slice(&(opt_sz as u16).to_le_bytes());
+        let sec_off = pe_off + 24 + opt_sz;
+        pe[sec_off..sec_off + 5].copy_from_slice(b".bind");
+        let exe_path = nested.join("Game-Win64-Shipping.exe");
+        std::fs::write(&exe_path, &pe).unwrap();
+
+        assert_eq!(steam::inspect_pe_drm(&exe_path), Some("Valve SteamStub DRM"));
+        let insp = steam::inspect_install_binary_and_ac(12345, "Test", &tmp, &std::collections::HashMap::new());
+        assert_eq!(insp.steamstub_drm, Some("Valve SteamStub DRM"));
+
+        // Store metadata DRM / Online-Only checks
+        assert!(steam::store_meta_shim_block_reason(Some("Incorporates 3rd-party DRM: Denuvo Anti-tamper"), false).is_some());
+        assert!(steam::store_meta_shim_block_reason(None, true).is_some());
+        assert!(steam::store_meta_shim_block_reason(None, false).is_none());
+
+        // Crash log failure signature detector
+        assert!(steam::log_indicates_shim_drm_failure("Fatal: SteamAPI_Init() failed! Steam must be running."));
+        assert!(!steam::log_indicates_shim_drm_failure("info: Clean shutdown exit code 0"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remove_custom_mod_root_hides_folder_without_deleting_disk_files() {
+        let tmp = std::env::temp_dir().join("vapor-test-rm-mod-root");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_dir = tmp.join("Game");
+        let custom_dir = game_dir.join("wrong_folder");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let sentinel = custom_dir.join("keep_me.txt");
+        std::fs::write(&sentinel, "do not delete").unwrap();
+
+        let mut s = AppState::new();
+        s.games[0].game_path = game_dir.to_string_lossy().into_owned();
+        let appid = s.games[0].appid;
+        s.custom_mod_roots
+            .insert(appid, vec![("Wrong Folder".into(), "wrong_folder".into())]);
+        let layout = mod_manager::resolve_game_mod_layout(
+            appid,
+            &game_dir,
+            None,
+            s.custom_mod_roots.get(&appid).map(Vec::as_slice).unwrap_or(&[]),
+        );
+        let custom_key = layout
+            .roots
+            .iter()
+            .find(|r| r.source == mod_manager::ModRootSource::UserCustom)
+            .expect("custom root resolved")
+            .key
+            .clone();
+        s.games[0].mod_roots = layout.roots;
+        s.mod_root_filter = Some(custom_key.clone());
+
+        s.remove_custom_mod_root(&custom_key);
+
+        assert!(
+            !s.games[0].mod_roots.iter().any(|r| r.key == custom_key),
+            "custom root must be removed from Vapor"
+        );
+        assert_eq!(s.mod_root_filter, None, "active filter must reset when removed");
+        assert!(sentinel.is_file(), "files on disk MUST remain untouched");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_arch_proton_matcher_and_elf_guard() {
+        let gh_json = r#"{"tag_name":"GE-Proton11-16","assets":[{"browser_download_url":"https://example.com/GE-Proton11-16-aarch64.tar.gz"},{"browser_download_url":"https://example.com/GE-Proton11-16-aarch64.sha512sum"},{"browser_download_url":"https://example.com/GE-Proton11-16-x86_64.tar.gz"},{"browser_download_url":"https://example.com/GE-Proton11-16-x86_64.sha512sum"}]}"#;
+        let x64 = steam::parse_ge_proton_release_json_for_arch(gh_json, "x86_64").unwrap();
+        assert!(x64.tarball_url.contains("x86_64"));
+        assert!(x64.sha512_url.as_deref().unwrap().contains("x86_64"));
+
+        let arm = steam::parse_ge_proton_release_json_for_arch(gh_json, "aarch64").unwrap();
+        assert!(arm.tarball_url.contains("aarch64"));
+        assert!(arm.sha512_url.as_deref().unwrap().contains("aarch64"));
+
+        // Verify ELF e_machine check catches wrong-arch wineserver inside a generically named dir
+        let tmp = std::env::temp_dir().join("vapor-test-elf-arch");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let bin_dir = tmp.join("Custom-Proton/files/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mut fake_elf = [0u8; 20];
+        fake_elf[0..4].copy_from_slice(b"\x7fELF");
+        // Write the OPPOSITE e_machine to current host
+        let wrong_em: u16 = if std::env::consts::ARCH == "x86_64" {
+            0x00B7 // EM_AARCH64
+        } else {
+            0x003E // EM_X86_64
+        };
+        fake_elf[18..20].copy_from_slice(&wrong_em.to_le_bytes());
+        std::fs::write(bin_dir.join("wineserver"), &fake_elf).unwrap();
+        assert!(
+            !steam::proton_dir_matches_host_arch(&tmp.join("Custom-Proton")),
+            "ELF guard must reject wrong-arch wineserver"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hyprland_monitor_parser_picks_focused_and_real_vrr_and_taskset_roundtrips() {
+        let monitors_json = r#"[
+            {"name":"HEADLESS-REC","width":1920,"height":1080,"refreshRate":60.0,"focused":false,"vrr":false},
+            {"name":"DP-2","width":3440,"height":1440,"refreshRate":165.0,"focused":false,"vrr":false},
+            {"name":"DP-3","width":3440,"height":1440,"refreshRate":175.0,"focused":true,"vrr":false,"currentFormat":"XRGB2101010"}
+        ]"#;
+        let (w, h, hz, hdr, vrr) = launch_opts::parse_hyprland_monitors_json(monitors_json).unwrap();
+        assert_eq!((w, h, hz), (3440, 1440, 175));
+        assert!(hdr);
+        assert!(!vrr, "must NOT fake VRR=true just because refresh rate >= 120 Hz");
+
+        let toggles = launch_opts::parse_launch_tokens("gamemoderun taskset -c 0-15 %command% -dx12");
+        assert!(toggles.iter().any(|t| t.id == "wrap:taskset" && t.raw_token == "taskset -c 0-15"));
+        let composed = launch_opts::compose_launch_string(&toggles);
+        assert_eq!(composed, "gamemoderun taskset -c 0-15 %command% -dx12");
+    }
+
+    #[test]
+    fn interactive_mod_archive_preview_clutter_strip_and_external_custom_folder() {
+        let tmp = std::env::temp_dir().join("vapor-test-interactive-mod");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_dir = tmp.join("GameDir");
+        let external_target = tmp.join("ExternalModFolder");
+        let src_tree = tmp.join("zip_src");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::create_dir_all(&external_target).unwrap();
+        std::fs::create_dir_all(src_tree.join("Option A")).unwrap();
+        std::fs::create_dir_all(src_tree.join("Screenshots")).unwrap();
+        std::fs::write(src_tree.join("Option A/cool.pak"), b"MODDATA").unwrap();
+        std::fs::write(src_tree.join("Screenshots/preview.png"), b"PNG").unwrap();
+        std::fs::write(src_tree.join("README.txt"), b"hello").unwrap();
+
+        let archive_path = tmp.join("MyMod.tar.gz");
+        let tar_ok = std::process::Command::new("tar")
+            .args(["-czf"])
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&src_tree)
+            .arg(".")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(tar_ok, "failed to create test archive");
+
+        let layout = mod_manager::resolve_game_mod_layout(
+            999_888,
+            &game_dir,
+            None,
+            &[("External".into(), external_target.to_string_lossy().into_owned())],
+        );
+        let preview = mod_manager::prepare_mod_archive_preview(
+            999_888,
+            &game_dir,
+            &layout,
+            &archive_path,
+            None,
+        )
+        .expect("preview should succeed");
+
+        let pak = preview.files.iter().find(|f| f.rel_path.ends_with("cool.pak")).unwrap();
+        let png = preview.files.iter().find(|f| f.rel_path.ends_with("preview.png")).unwrap();
+        let readme = preview.files.iter().find(|f| f.rel_path.ends_with("README.txt")).unwrap();
+        assert!(pak.selected && !pak.is_clutter);
+        assert!(!png.selected && png.is_clutter);
+        assert!(!readme.selected && readme.is_clutter);
+
+        // Install ONLY cool.pak with strip_folder = Some("Option A") into EXTERNAL folder outside game_dir
+        let outcome = mod_manager::install_mod_archive_selection(
+            999_888,
+            &game_dir,
+            &preview,
+            "Cool Mod",
+            &[pak.rel_path.clone()],
+            Some("Option A"),
+            &external_target,
+            "custom",
+            "External",
+            &external_target.to_string_lossy(),
+        )
+        .expect("external custom folder install must succeed");
+
+        assert_eq!(outcome.file_count, 1);
+        assert!(
+            external_target.join("cool.pak").is_file(),
+            "stripped file must deploy directly into external target"
+        );
+        assert!(!external_target.join("README.txt").exists());
+        assert!(!external_target.join("Screenshots").exists());
+
+        // Toggle off and back on to verify deploy_base lifecycle
+        let mods = mod_manager::scan_game_local_mods(999_888, &game_dir, &layout);
+        let entry = mods.iter().find(|m| m.name == "Cool Mod").expect("staged mod listed");
+        assert!(entry.enabled);
+        let after_off = mod_manager::toggle_managed_local_mod(999_888, &game_dir, entry).unwrap();
+        assert!(!after_off);
+        assert!(!external_target.join("cool.pak").exists());
+        let _ = mod_manager::delete_managed_local_mod(999_888, &game_dir, entry);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn structured_guided_setup_cascades_display_to_hdr_and_wraps_long_tokens() {
+        // 1. Long unspaced DRS token gets soft-break points for UI wrapping
+        let raw = r#"DXVK_NVAPI_DRS_SETTINGS="NGX_DLSS_SR_OVERRIDE=on,NGX_DLSS_RR_OVERRIDE=on,NGX_DLSS_FG_OVERRIDE=on""#;
+        let wrapped = launch_opts::format_launch_display_wrapped(raw);
+        assert!(wrapped.contains(",\u{200B}"), "long comma-separated token must get soft wrap breaks");
+        assert_eq!(wrapped.replace('\u{200B}', ""), raw, "stripping ZWS must recover exact raw string");
+
+        let sys = launch_opts::SystemLaunchProfile {
+            monitor_w: 3440,
+            monitor_h: 1440,
+            refresh_hz: 175,
+            hdr_capable: true,
+            vrr_capable: false,
+            is_wayland: true,
+            is_hybrid_gpu: false,
+            is_battery_device: false,
+            gpu_vendor: "NVIDIA".into(),
+            has_gamescope: true,
+            has_gamemode: true,
+            has_mangohud: true,
+            has_obs_vkcapture: false,
+            has_prime_run: false,
+            has_strangle: false,
+            has_taskset: true,
+            pcore_mask: Some("0-15".into()),
+            vulkan_layers: vec![launch_opts::DiscoveredVulkanLayer {
+                label: "Wayland HDR WSI".into(),
+                env_key: "ENABLE_HDR_WSI".into(),
+                env_val: "1".into(),
+                description: "Legacy layer".into(),
+            }],
+        };
+
+        // 2. Native Wayland choice -> Step 1 is DisplayBackend, Step 2 offers PROTON_ENABLE_HDR (no ENABLE_HDR_WSI)
+        let mut draft = launch_opts::parse_launch_tokens(
+            "PROTON_ENABLE_WAYLAND=1 ENABLE_HDR_WSI=1 DXVK_HDR=1 %command%",
+        );
+        launch_opts::reconcile_dependent_toggles(&mut draft, &sys);
+        assert!(
+            !draft.iter().any(|t| t.enabled && t.id == "env:ENABLE_HDR_WSI"),
+            "Native Wayland must disable legacy ENABLE_HDR_WSI"
+        );
+        assert!(
+            draft.iter().any(|t| t.enabled && t.id == "env:PROTON_ENABLE_HDR"),
+            "Native Wayland must upgrade active DXVK_HDR to PROTON_ENABLE_HDR"
+        );
+
+        let steps_wl = launch_opts::build_structured_wizard_steps(
+            &[],
+            launch_opts::GuideGoal::VisualQuality,
+            &sys,
+            false,
+            &draft,
+        );
+        assert!(matches!(
+            steps_wl.first(),
+            Some(launch_opts::WizardStep::Choice {
+                group: launch_opts::ExclusiveGroup::DisplayBackend,
+                ..
+            })
+        ));
+        assert!(matches!(
+            steps_wl.get(1),
+            Some(launch_opts::WizardStep::Choice {
+                group: launch_opts::ExclusiveGroup::HdrMode,
+                options,
+                ..
+            }) if options.iter().any(|o| o.id == "env:PROTON_ENABLE_HDR")
+        ));
+        let utils_wl = launch_opts::filter_utilities_for_draft(
+            sys.optional_utilities(false, launch_opts::GuideGoal::VisualQuality),
+            &draft,
+            true,
+            true,
+        );
+        assert!(!utils_wl.iter().any(|u| u.id == "wrap:gamescope" || u.id == "env:ENABLE_HDR_WSI"));
+
+        // 3. Switching to Gamescope -> disables PROTON_ENABLE_WAYLAND & PROTON_ENABLE_HDR, adds --hdr-enabled
+        let mut draft_gs = launch_opts::parse_launch_tokens(
+            "PROTON_ENABLE_HDR=1 gamescope -W 3440 -H 1440 -r 175 --fullscreen -- %command%",
+        );
+        launch_opts::reconcile_dependent_toggles(&mut draft_gs, &sys);
+        assert!(!draft_gs.iter().any(|t| t.enabled && t.id == "env:PROTON_ENABLE_HDR"));
+        assert!(draft_gs.iter().any(|t| t.enabled && t.id == "env:DXVK_HDR"));
+        assert!(draft_gs.iter().any(|t| t.enabled && t.id == "wrap:gamescope" && t.raw_token.contains("--hdr-enabled")));
+        let steps_gs = launch_opts::build_structured_wizard_steps(
+            &[],
+            launch_opts::GuideGoal::VisualQuality,
+            &sys,
+            false,
+            &draft_gs,
+        );
+        assert!(matches!(
+            steps_gs.get(1),
+            Some(launch_opts::WizardStep::Choice {
+                group: launch_opts::ExclusiveGroup::HdrMode,
+                options,
+                ..
+            }) if options.iter().any(|o| o.id == "env:DXVK_HDR") && !options.iter().any(|o| o.id == "env:PROTON_ENABLE_HDR")
+        ));
     }
 }

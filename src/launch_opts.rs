@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,6 +28,7 @@ pub enum ExclusiveGroup {
     GraphicsApi,
     WindowMode,
     DisplayBackend,
+    HdrMode,
     SyncPrimitive,
     FrameLimiter,
 }
@@ -38,6 +39,7 @@ impl ExclusiveGroup {
             Self::GraphicsApi => "Graphics API / Renderer",
             Self::WindowMode => "Display & Window Mode",
             Self::DisplayBackend => "Display & Compositor Path",
+            Self::HdrMode => "HDR Output Path",
             Self::SyncPrimitive => "Wine / Proton Synchronization",
             Self::FrameLimiter => "Frame Rate Limiter",
         }
@@ -52,7 +54,10 @@ impl ExclusiveGroup {
                 "Choose a single startup window presentation mode (or leave on the game's in-game setting)."
             }
             Self::DisplayBackend => {
-                "Select how frames reach your desktop compositor. Mixing multiple display backend overrides usually causes input or scaling issues."
+                "Step 1: Choose how frames reach your desktop compositor first — every HDR, overlay, and resolution option below automatically adapts to this choice."
+            }
+            Self::HdrMode => {
+                "Matched to your chosen Display Path so you never mix incompatible HDR layers (e.g. legacy ENABLE_HDR_WSI with native Wayland HDR)."
             }
             Self::SyncPrimitive => {
                 "Only disable Esync/Fsync if you hit deadlocks or crashes; otherwise keep the default kernel sync."
@@ -67,7 +72,8 @@ impl ExclusiveGroup {
         match self {
             Self::GraphicsApi => "RENDERER CHOICE",
             Self::WindowMode => "WINDOW MODE",
-            Self::DisplayBackend => "DISPLAY PATH",
+            Self::DisplayBackend => "STEP 1 · DISPLAY PATH",
+            Self::HdrMode => "STEP 2 · HDR PATH",
             Self::SyncPrimitive => "SYNC MODE",
             Self::FrameLimiter => "FPS LIMITER",
         }
@@ -78,6 +84,7 @@ impl ExclusiveGroup {
             Self::GraphicsApi => "graphics_api",
             Self::WindowMode => "window_mode",
             Self::DisplayBackend => "display_backend",
+            Self::HdrMode => "hdr_mode",
             Self::SyncPrimitive => "sync_primitive",
             Self::FrameLimiter => "frame_limiter",
         }
@@ -88,6 +95,7 @@ impl ExclusiveGroup {
             "graphics_api" => Some(Self::GraphicsApi),
             "window_mode" => Some(Self::WindowMode),
             "display_backend" => Some(Self::DisplayBackend),
+            "hdr_mode" => Some(Self::HdrMode),
             "sync_primitive" => Some(Self::SyncPrimitive),
             "frame_limiter" => Some(Self::FrameLimiter),
             _ => None,
@@ -254,6 +262,8 @@ pub struct DeckCompatReport {
     pub has_anticheat_issue: bool,
     pub needs_manual_gfx: bool,
     pub small_text: bool,
+    /// Valve's recommended Proton/runtime identifier (e.g. `"proton-experimental"`, `"proton-9.0-4"`, `"native"`).
+    pub recommended_runtime: Option<String>,
 }
 
 impl DeckCompatReport {
@@ -279,6 +289,14 @@ impl DeckCompatReport {
     }
 }
 
+/// Per-game best Proton runtime recommendation (to avoid broken cutscenes / codec issues or version regressions).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtonRecommendation {
+    pub preferred_runtime: String,
+    pub reason: String,
+    pub needs_ge_codecs: bool,
+}
+
 /// Result of live per-game launch discovery across local files, `umu-protonfixes`, Lutris,
 /// PCGamingWiki, Valve Steam Deck Compatibility, ProtonDB & RenoDX HDR.
 #[derive(Clone, Debug, Default)]
@@ -292,6 +310,7 @@ pub struct GameLaunchIntel {
     pub detected_mod_loaders: Vec<String>,
     pub advisories: Vec<String>,
     pub native_hdr_confirmed: bool,
+    pub recommended_proton: Option<ProtonRecommendation>,
 }
 
 /// One Vulkan overlay/post-processing layer auto-discovered from system Vulkan layer JSON manifests
@@ -323,6 +342,9 @@ pub struct SystemLaunchProfile {
     pub has_obs_vkcapture: bool,
     pub has_prime_run: bool,
     pub has_strangle: bool,
+    pub has_taskset: bool,
+    /// Intel hybrid CPU Performance-Core mask from `/sys/devices/cpu_core/cpus` (e.g. `"0-15"` on i7-14700K).
+    pub pcore_mask: Option<String>,
     pub vulkan_layers: Vec<DiscoveredVulkanLayer>,
 }
 
@@ -338,6 +360,8 @@ impl SystemLaunchProfile {
         let has_obs_vkcapture = cmd_exists("obs-gamecapture");
         let has_prime_run = cmd_exists("prime-run");
         let has_strangle = cmd_exists("strangle");
+        let has_taskset = cmd_exists("taskset");
+        let pcore_mask = detect_hybrid_pcore_mask();
         let vulkan_layers = discover_vulkan_layers();
 
         Self {
@@ -356,6 +380,8 @@ impl SystemLaunchProfile {
             has_obs_vkcapture,
             has_prime_run,
             has_strangle,
+            has_taskset,
+            pcore_mask,
             vulkan_layers,
         }
     }
@@ -716,6 +742,40 @@ impl SystemLaunchProfile {
             });
         }
 
+        if !is_native_linux && self.gpu_vendor == "NVIDIA" && seen_ids.insert("env:PROTON_DLSS_UPGRADE".into()) {
+            out.push(LaunchSuggestion {
+                id: "env:PROTON_DLSS_UPGRADE".into(),
+                label: "Cutting-Edge DLSS 4 Upgrade (Proton)".into(),
+                kind: TokenKind::EnvVar,
+                default_token: "PROTON_DLSS_UPGRADE=1".into(),
+                description: "Auto-downloads and injects the newest NVIDIA DLSS 4 Transformer DLLs at launch (validated against your selected Proton build before launch).".into(),
+                when_to_use: "Use on RTX GPUs with GE-Proton / Proton-CachyOS for sharper DLSS image quality; Vapor strips it automatically if an older Proton doesn't support it.".into(),
+                tradeoff: Some("Requires GE-Proton / Proton-CachyOS (or newer Proton with DLSS upgrade support); avoid in strict anti-cheat multiplayer.".into()),
+                source: "Detected NVIDIA GPU".into(),
+                category: SuggestionCategory::Tweak,
+                exclusive_group: None,
+                goal_affinities: vec![GuideGoal::VisualQuality, GuideGoal::FpsLatency],
+                customizable: false,
+            });
+        }
+
+        if !is_native_linux && self.gpu_vendor == "NVIDIA" && seen_ids.insert("env:DXVK_NVAPI_DRS_SETTINGS".into()) {
+            out.push(LaunchSuggestion {
+                id: "env:DXVK_NVAPI_DRS_SETTINGS".into(),
+                label: "NVIDIA DLSS Latest Preset (DRS)".into(),
+                kind: TokenKind::EnvVar,
+                default_token: "DXVK_NVAPI_DRS_SETTINGS=\"NGX_DLSS_SR_OVERRIDE=on,NGX_DLSS_RR_OVERRIDE=on,NGX_DLSS_FG_OVERRIDE=on,NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION=render_preset_latest\"".into(),
+                description: "Forces NVIDIA's latest DLSS Super Resolution, Ray Reconstruction & Frame Gen Transformer preset via dxvk-nvapi.".into(),
+                when_to_use: "Pair with PROTON_ENABLE_NVAPI=1 on NVIDIA driver 570+ for cutting-edge DLSS Transformer presets.".into(),
+                tradeoff: Some("Requires NVIDIA 570+ driver and modern dxvk-nvapi; toggle off if a title crashes on startup.".into()),
+                source: "Detected NVIDIA GPU".into(),
+                category: SuggestionCategory::Tweak,
+                exclusive_group: None,
+                goal_affinities: vec![GuideGoal::VisualQuality],
+                customizable: true,
+            });
+        }
+
         if self.gpu_vendor == "AMD" && seen_ids.insert("env:RADV_PERFTEST".into()) {
             out.push(LaunchSuggestion {
                 id: "env:RADV_PERFTEST".into(),
@@ -731,6 +791,48 @@ impl SystemLaunchProfile {
                 goal_affinities: vec![GuideGoal::FpsLatency],
                 customizable: true,
             });
+        }
+
+        if !is_native_linux
+            && self.gpu_vendor == "NVIDIA"
+            && std::env::var("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP").as_deref() != Ok("1")
+            && seen_ids.insert("env:__GL_SHADER_DISK_CACHE_SKIP_CLEANUP".into())
+        {
+            out.push(LaunchSuggestion {
+                id: "env:__GL_SHADER_DISK_CACHE_SKIP_CLEANUP".into(),
+                label: "Keep NVIDIA Shader Cache Unlimited".into(),
+                kind: TokenKind::EnvVar,
+                default_token: "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1".into(),
+                description: "Prevents NVIDIA's default 1 GB shader cache cap from evicting compiled pipelines across UE5/DX12 games.".into(),
+                when_to_use: "Recommended on NVIDIA GPUs when not already configured globally in ~/.config/environment.d/.".into(),
+                tradeoff: Some("Shader cache folder can grow to several GB across many games.".into()),
+                source: "Detected NVIDIA GPU".into(),
+                category: SuggestionCategory::Recommended,
+                exclusive_group: None,
+                goal_affinities: vec![GuideGoal::Balanced, GuideGoal::FpsLatency],
+                customizable: false,
+            });
+        }
+
+        if let Some(ref mask) = self.pcore_mask {
+            if self.has_taskset && seen_ids.insert("wrap:taskset".into()) {
+                out.push(LaunchSuggestion {
+                    id: "wrap:taskset".into(),
+                    label: format!("Pin to Performance Cores (taskset -c {mask})"),
+                    kind: TokenKind::Wrapper,
+                    default_token: format!("taskset -c {mask}"),
+                    description: format!(
+                        "Pins game & VKD3D/Proton threads to high-clock Performance Cores ({mask}) on hybrid Intel CPUs so Linux EEVDF doesn't schedule render threads onto slower E-cores."
+                    ),
+                    when_to_use: "Recommended on 12th/13th/14th-gen hybrid Intel CPUs for UE5 / DX12 titles to cut traversal stutter and improve 1% lows.".into(),
+                    tradeoff: Some("Limits background shader compilation to P-cores only; toggle off if a title scales better across all E-cores.".into()),
+                    source: "Hybrid Intel CPU".into(),
+                    category: SuggestionCategory::Recommended,
+                    exclusive_group: None,
+                    goal_affinities: vec![GuideGoal::FpsLatency, GuideGoal::Balanced],
+                    customizable: true,
+                });
+            }
         }
 
         if self.is_wayland {
@@ -1039,6 +1141,99 @@ fn detect_gpu_profile() -> (String, bool) {
 }
 
 /// General-purpose Linux display discovery across Hyprland, wlroots (`wlr-randr`), KDE (`kscreen-doctor`), and X11 (`xrandr`).
+/// Parse `hyprctl monitors -j` selecting the focused (or highest-refresh real) monitor,
+/// ignoring virtual `HEADLESS-*` outputs, and reading the true `"vrr"` boolean instead of guessing.
+pub fn parse_hyprland_monitors_json(json: &str) -> Option<(u32, u32, u32, bool, bool)> {
+    // Split top-level monitor objects `{ ... }` in `hyprctl monitors -j`
+    let mut best: Option<(bool, u32, u32, u32, bool, bool)> = None; // (focused, hz, w, h, hdr, vrr)
+    let bytes = json.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut obj_start: Option<usize> = None;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => {
+                if depth == 0 {
+                    obj_start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(start) = obj_start.take() {
+                        let obj = &json[start..=i];
+                        // Skip virtual / disabled monitors (e.g. HEADLESS-REC)
+                        let name = extract_json_str_simple(obj, "\"name\":\"")
+                            .or_else(|| extract_json_str_simple(obj, "\"name\": \""))
+                            .unwrap_or_default();
+                        if name.to_uppercase().starts_with("HEADLESS")
+                            || obj.contains("\"disabled\": true")
+                            || obj.contains("\"disabled\":true")
+                        {
+                            continue;
+                        }
+                        let w = extract_json_num(obj, "\"width\":").unwrap_or(0.0) as u32;
+                        let h = extract_json_num(obj, "\"height\":").unwrap_or(0.0) as u32;
+                        if w < 640 || h < 480 {
+                            continue;
+                        }
+                        let hz = extract_json_num(obj, "\"refreshRate\":")
+                            .unwrap_or(60.0)
+                            .round() as u32;
+                        let focused =
+                            obj.contains("\"focused\": true") || obj.contains("\"focused\":true");
+                        let vrr = obj.contains("\"vrr\": true") || obj.contains("\"vrr\":true");
+                        let hdr = obj.contains("hdr")
+                            || obj.contains("HDR")
+                            || obj.contains("2101010")
+                            || obj.contains("10bit");
+                        let replace = match best {
+                            None => true,
+                            Some((b_foc, b_hz, _, _, _, _)) => {
+                                (focused && !b_foc) || (focused == b_foc && hz > b_hz)
+                            }
+                        };
+                        if replace {
+                            best = Some((focused, hz.max(60), w, h, hdr, vrr));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    best.map(|(_, hz, w, h, hdr, vrr)| (w, h, hz, hdr, vrr))
+}
+
+/// Detect Intel hybrid CPU P-core CPU list from Linux sysfs (`/sys/devices/cpu_core/cpus`).
+fn detect_hybrid_pcore_mask() -> Option<String> {
+    if !Path::new("/sys/devices/cpu_atom/cpus").is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string("/sys/devices/cpu_core/cpus").ok()?;
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit() || matches!(c, '-' | ',')) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
 fn detect_primary_monitor() -> (u32, u32, u32, bool, bool) {
     // 1. Hyprland
     if let Ok(out) = Command::new("hyprctl")
@@ -1049,13 +1244,8 @@ fn detect_primary_monitor() -> (u32, u32, u32, bool, bool) {
     {
         if out.status.success() {
             let json = String::from_utf8_lossy(&out.stdout);
-            let w = extract_json_num(&json, "\"width\":").unwrap_or(1920.0) as u32;
-            let h = extract_json_num(&json, "\"height\":").unwrap_or(1080.0) as u32;
-            let hz = extract_json_num(&json, "\"refreshRate\":").unwrap_or(60.0).round() as u32;
-            let hdr = json.contains("hdr") || json.contains("HDR") || json.contains("10bit");
-            let vrr = json.contains("\"vrr\": true") || json.contains("\"vrr\":true") || hz >= 120;
-            if w >= 640 && h >= 480 {
-                return (w, h, hz.max(60), hdr, vrr);
+            if let Some(res) = parse_hyprland_monitors_json(&json) {
+                return res;
             }
         }
     }
@@ -1311,6 +1501,9 @@ pub fn infer_exclusive_group(kind: TokenKind, id: &str, token: &str) -> Option<E
                 "PROTON_NO_FSYNC" | "PROTON_NO_ESYNC" | "PROTON_USE_NTSYNC" => {
                     Some(ExclusiveGroup::SyncPrimitive)
                 }
+                "DXVK_HDR" | "PROTON_ENABLE_HDR" | "PROTON_FORCE_HDR" => {
+                    Some(ExclusiveGroup::HdrMode)
+                }
                 "DXVK_FRAME_RATE" | "VKD3D_FRAME_RATE" => Some(ExclusiveGroup::FrameLimiter),
                 "MANGOHUD_CONFIG" if low_tok.contains("fps_limit") => {
                     Some(ExclusiveGroup::FrameLimiter)
@@ -1356,18 +1549,42 @@ fn lookup_token_doc(kind: TokenKind, token: &str) -> TokenDoc {
             let key = token.split('=').next().unwrap_or(token);
             match key {
                 "ENABLE_HDR_WSI" => known(
-                    "Wayland HDR WSI",
-                    "Enables the Vulkan Wayland HDR WSI layer for HDR10 output.",
-                    "Required on Wayland compositors alongside DXVK_HDR=1 + PROTON_ENABLE_WAYLAND=1 (or Gamescope --hdr-enabled).",
-                    Some("Only applies on Wayland sessions with an HDR-capable display."),
+                    "Legacy Wayland HDR WSI Layer",
+                    "Enables the external vk-hdr-layer Vulkan shim for older compositors/Gamescope.",
+                    "Only needed on legacy XWayland/KWin setups; NOT needed when using native PROTON_ENABLE_WAYLAND=1 + PROTON_ENABLE_HDR=1 on modern Hyprland/GE-Proton.",
+                    Some("Stacking ENABLE_HDR_WSI=1 with native Wayland HDR can wash out or double-tonemap colors."),
+                    SuggestionCategory::Tweak,
+                    &[GuideGoal::VisualQuality],
+                ),
+                "PROTON_ENABLE_HDR" => known(
+                    "Native Wayland HDR (GE-Proton)",
+                    "Enables native Wayland wp_color_management_v1 HDR and automatically sets DXVK_HDR=1 inside GE-Proton 10/11.",
+                    "Recommended HDR flag when using PROTON_ENABLE_WAYLAND=1 on HDR Wayland compositors (Hyprland cm=hdr, KWin 6).",
+                    Some("Requires PROTON_ENABLE_WAYLAND=1 and an HDR-enabled compositor output."),
                     SuggestionCategory::Recommended,
                     &[GuideGoal::VisualQuality, GuideGoal::Balanced],
                 ),
+                "PROTON_FORCE_HDR" => known(
+                    "Force Wayland HDR (GE-Proton)",
+                    "Forces DXVK_HDR=1 + WAYLANDDRV_FORCE_HDR=1 on Wayland compositors that report SDR until HDR attaches (e.g. cm_auto_hdr).",
+                    "Use instead of PROTON_ENABLE_HDR=1 if the in-game HDR toggle stays greyed out on Wayland.",
+                    Some("Only for HDR-capable monitors under PROTON_ENABLE_WAYLAND=1."),
+                    SuggestionCategory::Tweak,
+                    &[GuideGoal::VisualQuality],
+                ),
+                "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP" => known(
+                    "NVIDIA Persistent Shader Cache",
+                    "Stops NVIDIA's driver from pruning compiled Vulkan/OpenGL shader pipelines at the default ~1 GB limit.",
+                    "Reduces repeat shader stutter across UE5/DX12 games (not needed if already exported via environment.d).",
+                    Some("Cache size grows over time across installed games."),
+                    SuggestionCategory::Recommended,
+                    &[GuideGoal::Balanced, GuideGoal::FpsLatency],
+                ),
                 "DXVK_HDR" => known(
-                    "Native HDR (DXVK_HDR)",
+                    "DXVK / VKD3D HDR Metadata",
                     "Exposes HDR10 color space metadata to DirectX games via DXVK and VKD3D-Proton.",
-                    "Enable when both your monitor and the game support native HDR.",
-                    Some("Requires a Wayland HDR path (ENABLE_HDR_WSI=1 + PROTON_ENABLE_WAYLAND=1 or Gamescope --hdr-enabled)."),
+                    "Pair with Gamescope `--hdr-enabled` (or use PROTON_ENABLE_HDR=1 on Native Wayland).",
+                    Some("Requires an HDR-enabled display path (Gamescope --hdr-enabled or Native Wayland HDR)."),
                     SuggestionCategory::Recommended,
                     &[GuideGoal::VisualQuality, GuideGoal::Balanced],
                 ),
@@ -1402,6 +1619,30 @@ fn lookup_token_doc(kind: TokenKind, token: &str) -> TokenDoc {
                     Some("Requires Proton Experimental or GE-Proton."),
                     SuggestionCategory::Tweak,
                     &[GuideGoal::VisualQuality, GuideGoal::FpsLatency],
+                ),
+                "PROTON_DLSS_UPGRADE" => known(
+                    "Cutting-Edge DLSS 4 Upgrade",
+                    "Auto-upgrades game DLSS DLLs to the newest NVIDIA DLSS 4 Transformer binaries inside Proton.",
+                    "Use on RTX GPUs with GE-Proton / Proton-CachyOS; automatically validated before launch.",
+                    Some("Requires GE-Proton / Proton-CachyOS with DLSS upgrade support."),
+                    SuggestionCategory::Tweak,
+                    &[GuideGoal::VisualQuality, GuideGoal::FpsLatency],
+                ),
+                "DXVK_NVAPI_DRS_SETTINGS" => known(
+                    "NVIDIA DLSS Preset Override (DRS)",
+                    "Overrides NVIDIA driver profile settings (e.g. DLSS SR/RR/FG latest Transformer preset) through dxvk-nvapi.",
+                    "Pair with PROTON_ENABLE_NVAPI=1 on NVIDIA 570+ drivers for cutting-edge DLSS presets.",
+                    Some("Requires NVIDIA 570+ and recent dxvk-nvapi; disable if a title fails to initialize DLSS."),
+                    SuggestionCategory::Tweak,
+                    &[GuideGoal::VisualQuality],
+                ),
+                "PROTON_DLSS_INDICATOR" => known(
+                    "NVIDIA DLSS Overlay Indicator",
+                    "Displays NVIDIA's on-screen DLSS version and active preset watermark in-game.",
+                    "Useful for confirming whether DLSS 4 / Transformer preset overrides took effect.",
+                    Some("Shows a debug overlay in the corner until disabled."),
+                    SuggestionCategory::Troubleshoot,
+                    &[GuideGoal::Troubleshoot],
                 ),
                 "PROTON_HIDE_NVIDIA_GPU" => known(
                     "Hide NVIDIA GPU (Proton)",
@@ -1941,14 +2182,20 @@ pub fn analyze_draft_diagnostics(
         .iter()
         .any(|t| t.id == "wrap:gamescope" && t.raw_token.contains("--hdr-enabled"));
 
-    // 1. HDR dependency guidance on Wayland
-    if has_id("env:DXVK_HDR")
+    // 1. HDR dependency & conflict guidance on Wayland
+    if has_id("env:ENABLE_HDR_WSI") && (has_id("env:PROTON_ENABLE_WAYLAND") || has_id("wrap:gamescope")) {
+        notes.push(
+            "HDR conflict: Legacy ENABLE_HDR_WSI=1 is not needed with native PROTON_ENABLE_WAYLAND=1 (or Gamescope --hdr-enabled) and can wash out or double-tonemap colors — disable ENABLE_HDR_WSI=1."
+                .into(),
+        );
+    } else if has_id("env:DXVK_HDR")
         && sys.is_wayland
         && !has_gamescope_hdr
-        && !(has_id("env:ENABLE_HDR_WSI") && has_id("env:PROTON_ENABLE_WAYLAND"))
+        && !has_id("env:PROTON_ENABLE_WAYLAND")
+        && !has_id("env:ENABLE_HDR_WSI")
     {
         notes.push(
-            "HDR tip: On Wayland, DXVK_HDR=1 usually also needs ENABLE_HDR_WSI=1 + PROTON_ENABLE_WAYLAND=1, OR Gamescope with --hdr-enabled."
+            "HDR tip: On Wayland, pair HDR with PROTON_ENABLE_WAYLAND=1 + PROTON_ENABLE_HDR=1, OR Gamescope with --hdr-enabled."
                 .into(),
         );
     }
@@ -1986,6 +2233,36 @@ pub fn analyze_draft_diagnostics(
         }
     }
 
+    // 5. NVIDIA DLSS cutting-edge dependencies & Gamescope WSI + Frame Gen / VRR mismatch warnings
+    if !is_native_linux
+        && (has_id("env:PROTON_DLSS_UPGRADE")
+            || has_id("env:PROTON_ENABLE_NGX_UPDATER")
+            || has_id("env:DXVK_NVAPI_DRS_SETTINGS"))
+        && !has_id("env:PROTON_ENABLE_NVAPI")
+    {
+        notes.push(
+            "DLSS tip: PROTON_ENABLE_NVAPI=1 will be auto-enabled at launch because NGX/DRS/DLSS upgrade overrides require NVAPI."
+                .into(),
+        );
+    }
+
+    if !is_native_linux && sys.gpu_vendor == "NVIDIA" && sys.is_wayland && has_id("wrap:gamescope") {
+        notes.push(
+            "NVIDIA Frame Gen tip: Gamescope's WSI layer does not wrap VK_NV_low_latency2 — if this title uses DLSS Frame Gen, prefer native PROTON_ENABLE_WAYLAND=1 + ENABLE_HDR_WSI=1 + DXVK_HDR=1 without Gamescope."
+                .into(),
+        );
+    }
+
+    let has_gs_adaptive = active
+        .iter()
+        .any(|t| t.id == "wrap:gamescope" && t.raw_token.contains("--adaptive-sync"));
+    if has_gs_adaptive && !sys.vrr_capable {
+        notes.push(
+            "VRR mismatch: Gamescope has `--adaptive-sync` enabled, but VRR is OFF on your primary monitor — remove `--adaptive-sync` or enable VRR in your compositor."
+                .into(),
+        );
+    }
+
     notes
 }
 
@@ -2009,6 +2286,426 @@ pub fn prune_redundant_wizard_steps(steps: &mut Vec<WizardStep>, draft: &[Launch
         WizardStep::Single(s) => !is_custom_res(&s.id) || already_enabled(&s.id),
         WizardStep::Choice { .. } => true,
     });
+}
+
+/// Insert display-only zero-width break points (`\u{200B}`) after `,` and `;` inside long
+/// unspaced launch tokens (e.g. `DXVK_NVAPI_DRS_SETTINGS="..."` or `WINEDLLOVERRIDES="..."`)
+/// so word-boundary text wrapping never overflows across adjacent UI columns.
+pub fn format_launch_display_wrapped(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for (idx, word) in raw.split(' ').enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if word.len() <= 32 {
+            out.push_str(word);
+        } else {
+            for ch in word.chars() {
+                out.push(ch);
+                if matches!(ch, ',' | ';') {
+                    out.push('\u{200B}');
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Filter optional system utilities against decisions already made in earlier Guided Setup steps
+/// (Display Path & HDR Path) so conflicting or duplicate toggles never appear in the Utilities grid.
+pub fn filter_utilities_for_draft(
+    utilities: Vec<LaunchSuggestion>,
+    draft: &[LaunchToggle],
+    has_display_step: bool,
+    has_hdr_step: bool,
+) -> Vec<LaunchSuggestion> {
+    let has_wayland = draft
+        .iter()
+        .any(|t| t.enabled && (t.id == "env:PROTON_ENABLE_WAYLAND" || t.id == "env:SDL_VIDEODRIVER"));
+    let has_gamescope = draft.iter().any(|t| t.enabled && t.id == "wrap:gamescope");
+    let has_any_hdr = draft.iter().any(|t| {
+        t.enabled
+            && matches!(
+                t.id.as_str(),
+                "env:PROTON_ENABLE_HDR" | "env:PROTON_FORCE_HDR" | "env:DXVK_HDR"
+            )
+    });
+
+    utilities
+        .into_iter()
+        .filter_map(|mut u| {
+            // Display Path is already decided cleanly in Step 1
+            if has_display_step
+                && matches!(
+                    u.id.as_str(),
+                    "wrap:gamescope" | "env:PROTON_ENABLE_WAYLAND" | "env:SDL_VIDEODRIVER"
+                )
+            {
+                return None;
+            }
+            // Never show legacy ENABLE_HDR_WSI when Native Wayland or Gamescope is active
+            if u.id == "env:ENABLE_HDR_WSI" && (has_wayland || has_gamescope || has_hdr_step) {
+                return None;
+            }
+            // HDR Path is already decided in Step 2
+            if has_hdr_step
+                && matches!(
+                    u.id.as_str(),
+                    "env:DXVK_HDR" | "env:PROTON_ENABLE_HDR" | "env:PROTON_FORCE_HDR"
+                )
+            {
+                return None;
+            }
+            // Under Gamescope, avoid standalone MANGOHUD=1 env and clarify that MangoHud folds into `--mangoapp`
+            if has_gamescope {
+                if u.id == "env:MANGOHUD" {
+                    return None;
+                }
+                if u.id == "wrap:mangohud" {
+                    u.label = "MangoHud (via Gamescope --mangoapp)".into();
+                    u.description =
+                        "Automatically adds `--mangoapp` to your Gamescope command instead of wrapping Gamescope.".into();
+                }
+            }
+            // Hide DXVK_HDR if PROTON_ENABLE_HDR / PROTON_FORCE_HDR is already active
+            if u.id == "env:DXVK_HDR" && has_any_hdr {
+                return None;
+            }
+            Some(u)
+        })
+        .collect()
+}
+
+/// Automatically reconcile downstream toggles whenever the user changes Display Path or HDR Path
+/// in Guided Setup so conflicting flags never coexist in `draft`.
+pub fn reconcile_dependent_toggles(draft: &mut Vec<LaunchToggle>, _sys: &SystemLaunchProfile) {
+    let wayland_on = draft
+        .iter()
+        .any(|t| t.enabled && t.id == "env:PROTON_ENABLE_WAYLAND");
+    let gamescope_on = draft.iter().any(|t| t.enabled && t.id == "wrap:gamescope");
+
+    if wayland_on {
+        // Native Wayland path: disable Gamescope & legacy ENABLE_HDR_WSI
+        for t in draft.iter_mut() {
+            if matches!(t.id.as_str(), "wrap:gamescope" | "env:ENABLE_HDR_WSI") {
+                t.enabled = false;
+            }
+        }
+        // Upgrade plain DXVK_HDR -> PROTON_ENABLE_HDR cleanly if no Wayland HDR toggle is active yet
+        let had_dxvk_hdr = draft.iter().any(|t| t.enabled && t.id == "env:DXVK_HDR");
+        let has_proton_hdr = draft.iter().any(|t| {
+            t.enabled && matches!(t.id.as_str(), "env:PROTON_ENABLE_HDR" | "env:PROTON_FORCE_HDR")
+        });
+        if had_dxvk_hdr && !has_proton_hdr {
+            for t in draft.iter_mut() {
+                if t.id == "env:DXVK_HDR" {
+                    t.enabled = false;
+                }
+            }
+            let d = lookup_token_doc(TokenKind::EnvVar, "PROTON_ENABLE_HDR=1");
+            if let Some(ex) = draft.iter_mut().find(|t| t.id == "env:PROTON_ENABLE_HDR") {
+                ex.enabled = true;
+            } else {
+                draft.push(LaunchToggle {
+                    id: "env:PROTON_ENABLE_HDR".into(),
+                    label: d.label,
+                    kind: TokenKind::EnvVar,
+                    raw_token: "PROTON_ENABLE_HDR=1".into(),
+                    description: d.summary,
+                    when_to_use: d.when_to_use,
+                    tradeoff: d.tradeoff,
+                    exclusive_group: Some(ExclusiveGroup::HdrMode),
+                    enabled: true,
+                });
+            }
+        }
+    } else if gamescope_on {
+        // Gamescope path: disable Wine Wayland & Wayland HDR & legacy ENABLE_HDR_WSI
+        let had_proton_hdr = draft.iter().any(|t| {
+            t.enabled && matches!(t.id.as_str(), "env:PROTON_ENABLE_HDR" | "env:PROTON_FORCE_HDR")
+        });
+        for t in draft.iter_mut() {
+            if matches!(
+                t.id.as_str(),
+                "env:PROTON_ENABLE_WAYLAND"
+                    | "env:PROTON_ENABLE_HDR"
+                    | "env:PROTON_FORCE_HDR"
+                    | "env:ENABLE_HDR_WSI"
+            ) {
+                t.enabled = false;
+            }
+        }
+        // If user had Wayland HDR on and switched to Gamescope, preserve HDR intent via DXVK_HDR + --hdr-enabled
+        if had_proton_hdr {
+            let d = lookup_token_doc(TokenKind::EnvVar, "DXVK_HDR=1");
+            if let Some(ex) = draft.iter_mut().find(|t| t.id == "env:DXVK_HDR") {
+                ex.enabled = true;
+            } else {
+                draft.push(LaunchToggle {
+                    id: "env:DXVK_HDR".into(),
+                    label: d.label,
+                    kind: TokenKind::EnvVar,
+                    raw_token: "DXVK_HDR=1".into(),
+                    description: d.summary,
+                    when_to_use: d.when_to_use,
+                    tradeoff: d.tradeoff,
+                    exclusive_group: Some(ExclusiveGroup::HdrMode),
+                    enabled: true,
+                });
+            }
+        }
+        let dxvk_hdr_on = draft.iter().any(|t| t.enabled && t.id == "env:DXVK_HDR");
+        if let Some(gs) = draft.iter_mut().find(|t| t.enabled && t.id == "wrap:gamescope") {
+            if dxvk_hdr_on && !gs.raw_token.contains("--hdr-enabled") {
+                gs.raw_token = format!("{} --hdr-enabled", gs.raw_token.trim());
+            } else if !dxvk_hdr_on && gs.raw_token.contains("--hdr-enabled") {
+                gs.raw_token = gs
+                    .raw_token
+                    .split_whitespace()
+                    .filter(|tok| *tok != "--hdr-enabled")
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
+        }
+    } else {
+        // Default XWayland path: disable Wayland-only HDR flags
+        for t in draft.iter_mut() {
+            if matches!(t.id.as_str(), "env:PROTON_ENABLE_HDR" | "env:PROTON_FORCE_HDR") {
+                t.enabled = false;
+            }
+        }
+    }
+}
+
+/// Structured, top-to-bottom Guided Setup decision tree:
+/// 1. Step 1: Display & Compositor Path (Native Wayland vs Gamescope vs Default)
+/// 2. Step 2: HDR Output Path (dynamically shaped by Step 1 — e.g. `PROTON_ENABLE_HDR=1` on Native Wayland
+///    vs `DXVK_HDR=1` + `--hdr-enabled` on Gamescope, never mixing `ENABLE_HDR_WSI=1`!)
+/// 3. Step 3+: Game-specific API choices, upstream protonfixes & engine tweaks, automatically pruned
+///    against Steps 1–2 so duplicate/conflicting steps never appear.
+pub fn build_structured_wizard_steps(
+    base_suggestions: &[LaunchSuggestion],
+    goal: GuideGoal,
+    sys: &SystemLaunchProfile,
+    is_native_linux: bool,
+    draft: &[LaunchToggle],
+) -> Vec<WizardStep> {
+    let mut ordered: Vec<WizardStep> = Vec::new();
+
+    // --- STEP 1: Display & Compositor Path (always first when Wayland or Gamescope exists) ---
+    let mut display_opts: Vec<LaunchSuggestion> = Vec::new();
+    if sys.is_wayland {
+        if !is_native_linux {
+            let d = lookup_token_doc(TokenKind::EnvVar, "PROTON_ENABLE_WAYLAND=1");
+            display_opts.push(LaunchSuggestion {
+                id: "env:PROTON_ENABLE_WAYLAND".into(),
+                label: "Native Wayland Driver (PROTON_ENABLE_WAYLAND=1)".into(),
+                kind: TokenKind::EnvVar,
+                default_token: "PROTON_ENABLE_WAYLAND=1".into(),
+                description: d.summary,
+                when_to_use: "Lowest latency, native Wayland HDR (`PROTON_ENABLE_HDR=1`), and cleanest NVIDIA DLSS Frame Gen pacing on GE-Proton 10/11.".into(),
+                tradeoff: d.tradeoff,
+                source: "Step 1 · Display Path".into(),
+                category: SuggestionCategory::Recommended,
+                exclusive_group: Some(ExclusiveGroup::DisplayBackend),
+                goal_affinities: vec![GuideGoal::FpsLatency, GuideGoal::VisualQuality, GuideGoal::Balanced],
+                customizable: false,
+            });
+        } else {
+            let d = lookup_token_doc(TokenKind::EnvVar, "SDL_VIDEODRIVER=wayland");
+            display_opts.push(LaunchSuggestion {
+                id: "env:SDL_VIDEODRIVER".into(),
+                label: "Native SDL Wayland (SDL_VIDEODRIVER=wayland)".into(),
+                kind: TokenKind::EnvVar,
+                default_token: "SDL_VIDEODRIVER=wayland".into(),
+                description: d.summary,
+                when_to_use: d.when_to_use,
+                tradeoff: d.tradeoff,
+                source: "Step 1 · Display Path".into(),
+                category: SuggestionCategory::Recommended,
+                exclusive_group: Some(ExclusiveGroup::DisplayBackend),
+                goal_affinities: vec![GuideGoal::FpsLatency, GuideGoal::VisualQuality, GuideGoal::Balanced],
+                customizable: false,
+            });
+        }
+    }
+    if sys.has_gamescope {
+        let target_hz = if goal == GuideGoal::LowPower && sys.refresh_hz > 60 {
+            60
+        } else {
+            sys.refresh_hz
+        };
+        let mut gs_flags = format!(
+            "gamescope -W {} -H {} -r {} --fullscreen",
+            sys.monitor_w, sys.monitor_h, target_hz
+        );
+        if sys.vrr_capable {
+            gs_flags.push_str(" --adaptive-sync");
+        }
+        let gs_tradeoff = if !is_native_linux && sys.gpu_vendor == "NVIDIA" && sys.is_wayland {
+            "On NVIDIA Wayland, Gamescope's WSI layer does not wrap VK_NV_low_latency2 — prefer Native Wayland for DLSS Frame Gen titles."
+        } else {
+            "Runs a nested micro-compositor; automatically disables PROTON_ENABLE_WAYLAND and routes MangoHud via --mangoapp."
+        };
+        display_opts.push(LaunchSuggestion {
+            id: "wrap:gamescope".into(),
+            label: format!("Gamescope Compositor ({}×{} @ {}Hz)", sys.monitor_w, sys.monitor_h, target_hz),
+            kind: TokenKind::Wrapper,
+            default_token: gs_flags,
+            description: "Isolated Valve micro-compositor for crisp scaling, strict refresh pacing, and fixing broken fullscreen/cursor lock in older games.".into(),
+            when_to_use: "Best for older titles with resolution/Alt-Tab bugs, handheld FPS caps, or non-DLSS-FG games.".into(),
+            tradeoff: Some(gs_tradeoff.into()),
+            source: "Step 1 · Display Path".into(),
+            category: SuggestionCategory::Tweak,
+            exclusive_group: Some(ExclusiveGroup::DisplayBackend),
+            goal_affinities: vec![GuideGoal::LowPower, GuideGoal::Troubleshoot],
+            customizable: true,
+        });
+    }
+    if !display_opts.is_empty() {
+        let rec_idx = if !is_native_linux && sys.is_wayland && sys.gpu_vendor == "NVIDIA" {
+            display_opts.iter().position(|o| o.id == "env:PROTON_ENABLE_WAYLAND")
+        } else if goal == GuideGoal::LowPower && sys.has_gamescope {
+            display_opts.iter().position(|o| o.id == "wrap:gamescope")
+        } else if sys.is_wayland {
+            Some(0)
+        } else {
+            None
+        };
+        let reason = if !is_native_linux && sys.is_wayland && sys.gpu_vendor == "NVIDIA" {
+            "Recommended on NVIDIA Wayland: Native Wayland avoids Gamescope WSI + DLSS Frame Gen pacing issues and enables clean PROTON_ENABLE_HDR=1."
+        } else if sys.is_wayland {
+            "Pick Native Wayland for lowest latency & native HDR, Gamescope for strict scaling/legacy games, or Keep Default (XWayland)."
+        } else {
+            "Choose Gamescope for nested scaling/refresh pacing, or Keep Default."
+        };
+        ordered.push(WizardStep::Choice {
+            group: ExclusiveGroup::DisplayBackend,
+            title: ExclusiveGroup::DisplayBackend.title().into(),
+            subtitle: ExclusiveGroup::DisplayBackend.subtitle().into(),
+            options: display_opts,
+            recommended_idx: rec_idx,
+            goal_reason: reason.into(),
+        });
+    }
+
+    // --- STEP 2: HDR Output Path (dynamically adapted to Step 1's active choice!) ---
+    let wayland_on = draft
+        .iter()
+        .any(|t| t.enabled && t.id == "env:PROTON_ENABLE_WAYLAND");
+    let gamescope_on = draft.iter().any(|t| t.enabled && t.id == "wrap:gamescope");
+    if sys.hdr_capable && !is_native_linux {
+        let mut hdr_opts: Vec<LaunchSuggestion> = Vec::new();
+        let (rec_idx, hdr_reason) = if wayland_on {
+            let d1 = lookup_token_doc(TokenKind::EnvVar, "PROTON_ENABLE_HDR=1");
+            hdr_opts.push(LaunchSuggestion {
+                id: "env:PROTON_ENABLE_HDR".into(),
+                label: "Native Wayland HDR (PROTON_ENABLE_HDR=1)".into(),
+                kind: TokenKind::EnvVar,
+                default_token: "PROTON_ENABLE_HDR=1".into(),
+                description: d1.summary,
+                when_to_use: d1.when_to_use,
+                tradeoff: d1.tradeoff,
+                source: "Step 2 · Wayland HDR".into(),
+                category: SuggestionCategory::Recommended,
+                exclusive_group: Some(ExclusiveGroup::HdrMode),
+                goal_affinities: vec![GuideGoal::VisualQuality, GuideGoal::Balanced],
+                customizable: false,
+            });
+            let d2 = lookup_token_doc(TokenKind::EnvVar, "PROTON_FORCE_HDR=1");
+            hdr_opts.push(LaunchSuggestion {
+                id: "env:PROTON_FORCE_HDR".into(),
+                label: "Force Wayland HDR (PROTON_FORCE_HDR=1)".into(),
+                kind: TokenKind::EnvVar,
+                default_token: "PROTON_FORCE_HDR=1".into(),
+                description: d2.summary,
+                when_to_use: d2.when_to_use,
+                tradeoff: d2.tradeoff,
+                source: "Step 2 · Wayland HDR".into(),
+                category: SuggestionCategory::Tweak,
+                exclusive_group: Some(ExclusiveGroup::HdrMode),
+                goal_affinities: vec![GuideGoal::VisualQuality],
+                customizable: false,
+            });
+            let rec = matches!(goal, GuideGoal::VisualQuality | GuideGoal::Balanced).then_some(0);
+            (
+                rec,
+                "Adapted for Native Wayland: PROTON_ENABLE_HDR=1 sets DXVK_HDR=1 cleanly without legacy ENABLE_HDR_WSI=1.",
+            )
+        } else if gamescope_on {
+            let d = lookup_token_doc(TokenKind::EnvVar, "DXVK_HDR=1");
+            hdr_opts.push(LaunchSuggestion {
+                id: "env:DXVK_HDR".into(),
+                label: "Gamescope HDR (DXVK_HDR=1 + --hdr-enabled)".into(),
+                kind: TokenKind::EnvVar,
+                default_token: "DXVK_HDR=1".into(),
+                description: "Enables DXVK/VKD3D HDR10 and automatically appends `--hdr-enabled` to your Gamescope command.".into(),
+                when_to_use: d.when_to_use,
+                tradeoff: Some("Automatically keeps ENABLE_HDR_WSI=1 and PROTON_ENABLE_WAYLAND=1 off.".into()),
+                source: "Step 2 · Gamescope HDR".into(),
+                category: SuggestionCategory::Recommended,
+                exclusive_group: Some(ExclusiveGroup::HdrMode),
+                goal_affinities: vec![GuideGoal::VisualQuality, GuideGoal::Balanced],
+                customizable: false,
+            });
+            let rec = matches!(goal, GuideGoal::VisualQuality | GuideGoal::Balanced).then_some(0);
+            (
+                rec,
+                "Adapted for Gamescope: pairs DXVK_HDR=1 with `--hdr-enabled` automatically.",
+            )
+        } else {
+            let d = lookup_token_doc(TokenKind::EnvVar, "DXVK_HDR=1");
+            hdr_opts.push(LaunchSuggestion {
+                id: "env:DXVK_HDR".into(),
+                label: "Expose HDR Metadata (DXVK_HDR=1)".into(),
+                kind: TokenKind::EnvVar,
+                default_token: "DXVK_HDR=1".into(),
+                description: d.summary,
+                when_to_use: "For best HDR on Wayland, choose Native Wayland or Gamescope in Step 1.".into(),
+                tradeoff: d.tradeoff,
+                source: "Step 2 · HDR".into(),
+                category: SuggestionCategory::Tweak,
+                exclusive_group: Some(ExclusiveGroup::HdrMode),
+                goal_affinities: vec![GuideGoal::VisualQuality],
+                customizable: false,
+            });
+            (
+                None,
+                "Default XWayland selected in Step 1 — select Native Wayland or Gamescope in Step 1 for full HDR output.",
+            )
+        };
+        ordered.push(WizardStep::Choice {
+            group: ExclusiveGroup::HdrMode,
+            title: ExclusiveGroup::HdrMode.title().into(),
+            subtitle: ExclusiveGroup::HdrMode.subtitle().into(),
+            options: hdr_opts,
+            recommended_idx: rec_idx,
+            goal_reason: hdr_reason.into(),
+        });
+    }
+
+    // --- STEP 3+: Game-specific fixes, Graphics API & Engine tweaks (deduped against Steps 1–2) ---
+    let filtered_base: Vec<LaunchSuggestion> = base_suggestions
+        .iter()
+        .filter(|s| {
+            !matches!(
+                s.id.as_str(),
+                "env:PROTON_ENABLE_WAYLAND"
+                    | "env:SDL_VIDEODRIVER"
+                    | "wrap:gamescope"
+                    | "env:DXVK_HDR"
+                    | "env:PROTON_ENABLE_HDR"
+                    | "env:PROTON_FORCE_HDR"
+                    | "env:ENABLE_HDR_WSI"
+            )
+        })
+        .cloned()
+        .collect();
+
+    let mut tail = build_wizard_steps(&filtered_base, goal, sys, is_native_linux);
+    prune_redundant_wizard_steps(&mut tail, draft);
+    ordered.extend(tail);
+    ordered
 }
 
 /// Group flat discovered suggestions into conflict-free `WizardStep`s pivoted around `goal`.
@@ -2124,11 +2821,12 @@ pub fn build_wizard_steps(
                 2
             };
             let secondary_rank = match group {
-                ExclusiveGroup::GraphicsApi => 0,
-                ExclusiveGroup::DisplayBackend => 1,
-                ExclusiveGroup::FrameLimiter => 2,
-                ExclusiveGroup::WindowMode => 3,
-                ExclusiveGroup::SyncPrimitive => 4,
+                ExclusiveGroup::DisplayBackend => 0,
+                ExclusiveGroup::HdrMode => 1,
+                ExclusiveGroup::GraphicsApi => 2,
+                ExclusiveGroup::FrameLimiter => 3,
+                ExclusiveGroup::WindowMode => 4,
+                ExclusiveGroup::SyncPrimitive => 5,
             };
             steps.push((
                 primary_rank,
@@ -2268,6 +2966,10 @@ fn pick_group_recommendation(
             options.iter().position(|o| o.goal_affinities.contains(&goal)),
             "Choose at most one display path so compositors don't conflict.".into(),
         ),
+        ExclusiveGroup::HdrMode => (
+            options.iter().position(|o| o.goal_affinities.contains(&goal)),
+            "Pick one HDR path matched to your chosen compositor.".into(),
+        ),
     }
 }
 
@@ -2299,6 +3001,9 @@ pub fn parse_launch_tokens(raw: &str) -> Vec<LaunchToggle> {
                     split_at = i;
                 } else if w == "strangle" && i + 1 < words.len() {
                     i += 2;
+                    split_at = i;
+                } else if w == "taskset" && i + 2 < words.len() && words[i + 1] == "-c" {
+                    i += 3;
                     split_at = i;
                 } else if w == "gamescope" {
                     i += 1;
@@ -2377,6 +3082,20 @@ pub fn parse_launch_tokens(raw: &str) -> Vec<LaunchToggle> {
                 enabled: true,
             });
             i += 2;
+        } else if w == "taskset" && i + 2 < pre.len() && pre[i + 1] == "-c" {
+            let raw_ts = format!("taskset -c {}", pre[i + 2]);
+            out.push(LaunchToggle {
+                id: "wrap:taskset".into(),
+                label: format!("P-Core Pin ({})", pre[i + 2]),
+                kind: TokenKind::Wrapper,
+                raw_token: raw_ts,
+                description: "Pins game & VKD3D/Proton threads to specific CPU cores (e.g. Performance Cores on hybrid Intel CPUs).".into(),
+                when_to_use: "Use on hybrid Intel CPUs (12th/13th/14th gen) to prevent Linux EEVDF scheduling render threads onto slower E-cores.".into(),
+                tradeoff: Some("Restricts game & background shader threads to the specified core mask.".into()),
+                exclusive_group: None,
+                enabled: true,
+            });
+            i += 3;
         } else {
             let doc = lookup_token_doc(TokenKind::Wrapper, w);
             out.push(LaunchToggle {
@@ -2444,53 +3163,361 @@ pub fn merge_toggles_preserving_disabled(raw: &str, previous: &[LaunchToggle]) -
     parsed
 }
 
-/// Compose a valid, properly ordered Steam launch options string from enabled toggle chips.
+/// Quote a shell env token (`KEY=VAL`) if `VAL` contains spaces, semicolons, or commas with spaces
+/// and is not already wrapped in matching quotes.
+fn quote_env_token_if_needed(raw: &str) -> String {
+    let Some((k, v)) = raw.split_once('=') else {
+        return raw.to_string();
+    };
+    let trimmed_v = v.trim();
+    let already_quoted = (trimmed_v.starts_with('"') && trimmed_v.ends_with('"') && trimmed_v.len() >= 2)
+        || (trimmed_v.starts_with('\'') && trimmed_v.ends_with('\'') && trimmed_v.len() >= 2);
+    if !already_quoted && trimmed_v.chars().any(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '$' | '(' | ')')) {
+        format!("{k}=\"{}\"", trimmed_v.replace('"', "\\\""))
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Canonical wrapper tier for deterministic, crash-free Linux/Steam wrapper pipelines:
+/// `0` = outer wrappers that must wrap `gamescope` (`prime-run`, `gamemoderun`),
+/// `1` = `gamescope` nested compositor itself,
+/// `2` = inner wrappers that must sit AFTER `gamescope --` (`mangohud`, `obs-gamecapture`, `strangle`, etc.).
+fn wrapper_pipeline_tier(raw_wrapper: &str) -> u8 {
+    let bin = raw_wrapper.split_whitespace().next().unwrap_or("");
+    match bin {
+        "prime-run" | "nvidia-offload" | "gamemoderun" => 0,
+        "gamescope" => 1,
+        _ => 2,
+    }
+}
+
+/// Compose a valid, canonically ordered Steam launch options string from enabled toggle chips:
+/// `[EnvVars] [Outer Wrappers: prime-run, gamemoderun] [gamescope ... (--mangoapp) --] [Inner Wrappers: mangohud, obs-gamecapture, strangle] %command% [GameArgs]`.
 pub fn compose_launch_string(toggles: &[LaunchToggle]) -> String {
-    let envs: Vec<&str> = toggles
+    let mut env_keys: Vec<String> = Vec::new();
+    let mut env_map: HashMap<String, String> = HashMap::new();
+    let mut wraps: Vec<&str> = Vec::new();
+    let mut args: Vec<&str> = Vec::new();
+
+    for t in toggles.iter().filter(|t| t.enabled) {
+        match t.kind {
+            TokenKind::EnvVar => {
+                let key = t
+                    .raw_token
+                    .split('=')
+                    .next()
+                    .unwrap_or(&t.raw_token)
+                    .to_string();
+                if !env_map.contains_key(&key) {
+                    env_keys.push(key.clone());
+                }
+                env_map.insert(key, quote_env_token_if_needed(&t.raw_token));
+            }
+            TokenKind::Wrapper => wraps.push(t.raw_token.as_str()),
+            TokenKind::GameArg => args.push(t.raw_token.as_str()),
+        }
+    }
+
+    let has_gamescope = wraps.iter().any(|w| wrapper_pipeline_tier(w) == 1);
+    let wants_mangohud_wrap = wraps
         .iter()
-        .filter(|t| t.enabled && t.kind == TokenKind::EnvVar)
-        .map(|t| t.raw_token.as_str())
-        .collect();
-    let wraps: Vec<&str> = toggles
-        .iter()
-        .filter(|t| t.enabled && t.kind == TokenKind::Wrapper)
-        .map(|t| t.raw_token.as_str())
-        .collect();
-    let args: Vec<&str> = toggles
-        .iter()
-        .filter(|t| t.enabled && t.kind == TokenKind::GameArg)
-        .map(|t| t.raw_token.as_str())
+        .any(|w| w.split_whitespace().next() == Some("mangohud"));
+    let wants_mangohud_env = env_map
+        .get("MANGOHUD")
+        .is_some_and(|v| v.ends_with("=1") || v.ends_with("=\"1\""));
+    let fold_mangoapp = has_gamescope && (wants_mangohud_wrap || wants_mangohud_env);
+
+    if fold_mangoapp {
+        env_keys.retain(|k| k != "MANGOHUD");
+        env_map.remove("MANGOHUD");
+    }
+
+    let envs: Vec<String> = env_keys
+        .into_iter()
+        .filter_map(|k| env_map.remove(&k))
         .collect();
 
-    if envs.is_empty() && wraps.is_empty() && args.is_empty() {
+    let mut outer_wraps: Vec<&str> = Vec::new();
+    let mut gs_wrap: Option<String> = None;
+    let mut inner_wraps: Vec<&str> = Vec::new();
+
+    for w in wraps {
+        let bin = w.split_whitespace().next().unwrap_or("");
+        if fold_mangoapp && bin == "mangohud" {
+            continue;
+        }
+        match wrapper_pipeline_tier(w) {
+            0 => outer_wraps.push(w),
+            1 => {
+                let mut trimmed = w.trim_end_matches(" --").trim().to_string();
+                if fold_mangoapp && !trimmed.contains("--mangoapp") {
+                    trimmed.push_str(" --mangoapp");
+                }
+                gs_wrap = Some(trimmed);
+            }
+            _ => inner_wraps.push(w),
+        }
+    }
+
+    // Keep prime-run before gamemoderun deterministically
+    outer_wraps.sort_by_key(|w| match w.split_whitespace().next().unwrap_or("") {
+        "prime-run" | "nvidia-offload" => 0,
+        "gamemoderun" => 1,
+        _ => 2,
+    });
+
+    if envs.is_empty() && outer_wraps.is_empty() && gs_wrap.is_none() && inner_wraps.is_empty() && args.is_empty() {
         return String::new();
     }
-    if envs.is_empty() && wraps.is_empty() {
+    if envs.is_empty() && outer_wraps.is_empty() && gs_wrap.is_none() && inner_wraps.is_empty() {
         return args.join(" ");
     }
 
     let mut parts: Vec<String> = Vec::new();
-    for e in envs {
-        parts.push(e.to_string());
-    }
-    let mut gs_wrap: Option<&str> = None;
-    for w in wraps {
-        if w.starts_with("gamescope") {
-            gs_wrap = Some(w);
-        } else {
-            parts.push(w.to_string());
-        }
+    parts.extend(envs);
+    for w in outer_wraps {
+        parts.push(w.to_string());
     }
     if let Some(gs) = gs_wrap {
-        let trimmed = gs.trim_end_matches(" --").trim();
-        parts.push(trimmed.to_string());
+        parts.push(gs);
         parts.push("--".to_string());
+    }
+    for w in inner_wraps {
+        parts.push(w.to_string());
     }
     parts.push("%command%".to_string());
     for a in args {
         parts.push(a.to_string());
     }
     parts.join(" ")
+}
+
+/// Capabilities inspected directly from an installed Proton runner's `proton` script on disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProtonCapabilities {
+    pub supports_wayland: bool,
+    pub supports_ngx_updater: bool,
+    pub supports_dlss_upgrade: bool,
+    pub supports_nvapi: bool,
+    pub supports_ntsync: bool,
+    pub is_ge_or_custom: bool,
+}
+
+/// Probe a Proton installation directory (or its `proton` binary path) to see which cutting-edge
+/// environment flags that specific Proton build actually implements — zero guesswork.
+pub fn inspect_proton_capabilities(proton_path: &Path) -> ProtonCapabilities {
+    let dir = if proton_path.is_file() {
+        proton_path.parent().unwrap_or(proton_path)
+    } else {
+        proton_path
+    };
+    let script = if proton_path.is_file() {
+        proton_path.to_path_buf()
+    } else {
+        dir.join("proton")
+    };
+    let dir_low = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let is_ge_or_custom = dir_low.contains("ge-proton")
+        || dir_low.contains("cachyos")
+        || dir_low.contains("proton-em")
+        || dir.join("protonfixes").is_dir();
+
+    let src = fs::read_to_string(&script).unwrap_or_default();
+    if src.is_empty() {
+        return ProtonCapabilities {
+            supports_nvapi: true,
+            is_ge_or_custom,
+            ..Default::default()
+        };
+    }
+
+    ProtonCapabilities {
+        supports_wayland: src.contains("PROTON_ENABLE_WAYLAND"),
+        supports_ngx_updater: src.contains("PROTON_ENABLE_NGX_UPDATER"),
+        supports_dlss_upgrade: src.contains("PROTON_DLSS_UPGRADE"),
+        supports_nvapi: src.contains("PROTON_ENABLE_NVAPI") || src.contains("dxvk_nvapi") || src.contains("nvapi"),
+        supports_ntsync: src.contains("NTSYNC") || src.contains("ntsync"),
+        is_ge_or_custom,
+    }
+}
+
+/// Result of pre-launch hardening & validation of raw Steam/Vapor launch options.
+#[derive(Clone, Debug, Default)]
+pub struct HardenedLaunch {
+    pub env_vars: Vec<(String, String)>,
+    pub wrapper_cmd_prefix: String,
+    pub game_args: String,
+    pub warnings: Vec<String>,
+}
+
+/// Harden, validate, and canonically order launch options before execution:
+/// - Extracts `KEY=VAL` env vars directly (no `/bin/sh` semicolon splitting or missing-`%command%` crashes)
+/// - Verifies wrapper binaries exist on `$PATH` (drops missing wrappers instead of aborting launch)
+/// - Validates cutting-edge Proton/DLSS flags against the actual selected Proton script
+/// - Resolves known crash pairs (`gamescope` + `PROTON_ENABLE_WAYLAND`, `gamescope` + `mangohud` -> `--mangoapp`)
+/// - Ensures `PROTON_ENABLE_NVAPI=1` is present when DLSS DRS / NGX / DLSS_UPGRADE flags are active
+pub fn harden_launch_options_for_exec(
+    raw: &str,
+    proton_bin: Option<&Path>,
+    is_native_linux: bool,
+    check_path: bool,
+) -> HardenedLaunch {
+    let mut out = HardenedLaunch::default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+
+    let toggles = parse_launch_tokens(trimmed);
+    let caps = proton_bin.map(inspect_proton_capabilities);
+
+    let mut env_order: Vec<String> = Vec::new();
+    let mut env_map: HashMap<String, String> = HashMap::new();
+    let mut outer_wraps: Vec<String> = Vec::new();
+    let mut gs_wrap: Option<String> = None;
+    let mut inner_wraps: Vec<String> = Vec::new();
+    let mut args: Vec<String> = Vec::new();
+
+    for t in toggles {
+        if !t.enabled {
+            continue;
+        }
+        match t.kind {
+            TokenKind::EnvVar => {
+                let Some((k_raw, v_raw)) = t.raw_token.split_once('=') else {
+                    continue;
+                };
+                let k = k_raw.trim().to_string();
+                let v = v_raw
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string();
+                if is_native_linux
+                    && (k.starts_with("PROTON_")
+                        || k.starts_with("DXVK_")
+                        || k.starts_with("VKD3D_")
+                        || k == "WINEDLLOVERRIDES")
+                {
+                    out.warnings
+                        .push(format!("Skipped Proton-only env `{k}` on Native Linux binary"));
+                    continue;
+                }
+                if let Some(ref c) = caps {
+                    if k == "PROTON_ENABLE_WAYLAND" && v != "0" && !c.supports_wayland {
+                        out.warnings.push(
+                            "Dropped PROTON_ENABLE_WAYLAND=1 (selected Proton build does not support native Wayland)"
+                                .into(),
+                        );
+                        continue;
+                    }
+                    if k == "PROTON_DLSS_UPGRADE" && v != "0" && !c.supports_dlss_upgrade {
+                        out.warnings.push(
+                            "Dropped PROTON_DLSS_UPGRADE=1 (selected Proton build lacks DLSS upgrade hook; use GE-Proton/CachyOS)"
+                                .into(),
+                        );
+                        continue;
+                    }
+                    if k == "PROTON_ENABLE_NGX_UPDATER" && v != "0" && !c.supports_ngx_updater {
+                        out.warnings.push(
+                            "Dropped PROTON_ENABLE_NGX_UPDATER=1 (selected Proton build does not implement NGX updater)"
+                                .into(),
+                        );
+                        continue;
+                    }
+                }
+                if !env_map.contains_key(&k) {
+                    env_order.push(k.clone());
+                }
+                env_map.insert(k, v);
+            }
+            TokenKind::Wrapper => {
+                let bin = t.raw_token.split_whitespace().next().unwrap_or("");
+                if check_path && !bin.is_empty() && !cmd_exists(bin) {
+                    out.warnings.push(format!(
+                        "Dropped missing wrapper `{bin}` (not installed on PATH)"
+                    ));
+                    continue;
+                }
+                match wrapper_pipeline_tier(&t.raw_token) {
+                    0 => outer_wraps.push(t.raw_token),
+                    1 => gs_wrap = Some(t.raw_token.trim_end_matches(" --").trim().to_string()),
+                    _ => inner_wraps.push(t.raw_token),
+                }
+            }
+            TokenKind::GameArg => args.push(t.raw_token),
+        }
+    }
+
+    // Conflict hardening: Gamescope + PROTON_ENABLE_WAYLAND=1 crashes/black-screens on nested compositor
+    if gs_wrap.is_some() && env_map.get("PROTON_ENABLE_WAYLAND").is_some_and(|v| v != "0") {
+        env_map.remove("PROTON_ENABLE_WAYLAND");
+        env_order.retain(|k| k != "PROTON_ENABLE_WAYLAND");
+        out.warnings.push(
+            "Disabled PROTON_ENABLE_WAYLAND=1 while Gamescope is active (prevents nested compositor crash)"
+                .into(),
+        );
+    }
+
+    // Conflict hardening: Gamescope + MangoHud -> use `--mangoapp` instead of wrapping gamescope
+    if let Some(ref mut gs) = gs_wrap {
+        let had_mh_wrap = inner_wraps
+            .iter()
+            .any(|w| w.split_whitespace().next() == Some("mangohud"));
+        let had_mh_env = env_map.get("MANGOHUD").is_some_and(|v| v == "1");
+        if had_mh_wrap || had_mh_env {
+            inner_wraps.retain(|w| w.split_whitespace().next() != Some("mangohud"));
+            env_map.remove("MANGOHUD");
+            env_order.retain(|k| k != "MANGOHUD");
+            if !gs.contains("--mangoapp") {
+                gs.push_str(" --mangoapp");
+            }
+            out.warnings
+                .push("Converted MangoHud + Gamescope into `gamescope --mangoapp`".into());
+        }
+    }
+
+    // Dependency hardening: DLSS cutting-edge overrides need PROTON_ENABLE_NVAPI=1
+    if !is_native_linux {
+        let wants_dlss_override = env_map.contains_key("PROTON_ENABLE_NGX_UPDATER")
+            || env_map.contains_key("PROTON_DLSS_UPGRADE")
+            || env_map.contains_key("DXVK_NVAPI_DRS_SETTINGS");
+        if wants_dlss_override && !env_map.contains_key("PROTON_ENABLE_NVAPI") {
+            env_order.push("PROTON_ENABLE_NVAPI".into());
+            env_map.insert("PROTON_ENABLE_NVAPI".into(), "1".into());
+            out.warnings.push(
+                "Auto-added PROTON_ENABLE_NVAPI=1 (required by DLSS NGX/DRS/Upgrade overrides)"
+                    .into(),
+            );
+        }
+    }
+
+    outer_wraps.sort_by_key(|w| match w.split_whitespace().next().unwrap_or("") {
+        "prime-run" | "nvidia-offload" => 0,
+        "gamemoderun" => 1,
+        _ => 2,
+    });
+
+    let mut prefix_parts: Vec<String> = Vec::new();
+    prefix_parts.extend(outer_wraps);
+    if let Some(gs) = gs_wrap {
+        prefix_parts.push(gs);
+        prefix_parts.push("--".to_string());
+    }
+    prefix_parts.extend(inner_wraps);
+
+    out.env_vars = env_order
+        .into_iter()
+        .filter_map(|k| env_map.remove(&k).map(|v| (k, v)))
+        .collect();
+    out.wrapper_cmd_prefix = prefix_parts.join(" ");
+    out.game_args = args.join(" ");
+    out
 }
 
 /// Result of shallow local install directory inspection (mod loaders, proxy DLLs, engines, launchers, upscaler DLLs).
@@ -2744,6 +3771,20 @@ pub fn fetch_dynamic_launch_intel(
     }
 
     intel.detected_engine = detected_engine;
+    let installed_runtimes = crate::steam::discover_proton_runtimes();
+    intel.recommended_proton = recommend_best_proton(
+        is_native_linux,
+        intel.deck_compat.as_ref(),
+        &intel.advisories,
+        install_path,
+        &installed_runtimes,
+    );
+    if let Some(ref rec) = intel.recommended_proton {
+        intel.advisories.push(format!(
+            "Recommended Proton: {} — {}",
+            rec.preferred_runtime, rec.reason
+        ));
+    }
     intel
 }
 
@@ -4053,6 +5094,11 @@ pub fn fetch_deck_compat_report(appid: u32) -> Option<DeckCompatReport> {
                             has_anticheat_issue: p[3] == "1",
                             needs_manual_gfx: p[4] == "1",
                             small_text: p[5] == "1",
+                            recommended_runtime: p
+                                .get(6)
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(String::from),
                         });
                     }
                 }
@@ -4068,13 +5114,14 @@ pub fn fetch_deck_compat_report(appid: u32) -> Option<DeckCompatReport> {
         let _ = fs::create_dir_all(parent);
     }
     let payload = format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\n",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         report.category,
         if report.requires_launcher { "1" } else { "0" },
         if report.requires_online { "1" } else { "0" },
         if report.has_anticheat_issue { "1" } else { "0" },
         if report.needs_manual_gfx { "1" } else { "0" },
         if report.small_text { "1" } else { "0" },
+        report.recommended_runtime.as_deref().unwrap_or(""),
     );
     let _ = fs::write(&cache, payload);
     Some(report)
@@ -4102,8 +5149,16 @@ pub fn parse_deck_compat_json(raw: &str) -> Option<DeckCompatReport> {
         || low.contains("defaultconfigurationisnotperformant")
         || low.contains("performanceissues");
     let small_text = low.contains("smallinterfacetext") || low.contains("interfacetextisnotlegible");
+    let recommended_runtime = extract_json_str_simple(raw, "\"recommended_runtime\":\"")
+        .or_else(|| extract_json_str_simple(raw, "\"recommended_runtime\": \""))
+        .filter(|s| !s.is_empty() && s != "none");
 
-    if cat == 0 && !requires_launcher && !requires_online && !has_anticheat_issue {
+    if cat == 0
+        && !requires_launcher
+        && !requires_online
+        && !has_anticheat_issue
+        && recommended_runtime.is_none()
+    {
         return None;
     }
     Some(DeckCompatReport {
@@ -4113,7 +5168,183 @@ pub fn parse_deck_compat_json(raw: &str) -> Option<DeckCompatReport> {
         has_anticheat_issue,
         needs_manual_gfx,
         small_text,
+        recommended_runtime,
     })
+}
+
+fn extract_json_str_simple(raw: &str, needle: &str) -> Option<String> {
+    let idx = raw.find(needle)?;
+    let rest = &raw[idx + needle.len()..];
+    let end = rest.find('"')?;
+    Some(rest[..end].trim().to_string())
+}
+
+/// Fast cached-or-live lookup of `umu-protonfixes` advisories for `appid` (used for Proton recommendations).
+pub fn fetch_protonfix_advisories_fast(appid: u32) -> Vec<String> {
+    if appid >= 0x8000_0000 {
+        return Vec::new();
+    }
+    if let Some((_, _, adv)) = read_cached_suggestions(appid) {
+        return adv;
+    }
+    if let Some(py_src) = fetch_umu_protonfix_following_symlinks(appid) {
+        let (_, adv) = parse_umu_protonfixes_full(&py_src);
+        return adv;
+    }
+    Vec::new()
+}
+
+/// Recommend the best Proton runtime for a game based on:
+/// 1. Media Foundation / cutscene codec indicators in `umu-protonfixes` or local video files (`.wmv`/`.bik`/`.usm`) -> GE-Proton
+/// 2. Valve Deck Compatibility `recommended_runtime` -> matching installed Proton or Valve's target
+/// 3. Deck Verified / Playable or modern Windows baseline -> latest installed GE-Proton / Proton Experimental
+pub fn recommend_best_proton(
+    is_native_linux: bool,
+    deck_compat: Option<&DeckCompatReport>,
+    advisories: &[String],
+    install_path: Option<&Path>,
+    available_runtimes: &[String],
+) -> Option<ProtonRecommendation> {
+    if is_native_linux {
+        return None;
+    }
+
+    let latest_ge = available_runtimes
+        .iter()
+        .find(|r| r.to_lowercase().contains("ge-proton"))
+        .cloned();
+    let latest_exp = available_runtimes
+        .iter()
+        .find(|r| r.to_lowercase().contains("experimental"))
+        .cloned();
+
+    // 1. Check advisories (umu-protonfixes) for Media Foundation / codec / video cutscene workarounds
+    let adv_codec_hit = advisories.iter().any(|a| {
+        let l = a.to_lowercase();
+        l.contains("mfplat")
+            || l.contains("mediafoundation")
+            || l.contains("wmp")
+            || l.contains("quartz")
+            || l.contains("lavfilters")
+            || l.contains("wmv")
+            || l.contains("cutscene")
+            || l.contains("ge-proton applies this")
+            || l.contains("amstream")
+            || l.contains("xact")
+    });
+
+    // 2. Shallow scan of install_path for proprietary Windows cutscene containers (.wmv / .usm / .bik)
+    let local_codec_hit = install_path
+        .map(dir_has_windows_cutscene_media)
+        .unwrap_or(false);
+
+    if adv_codec_hit || local_codec_hit {
+        let target = latest_ge.unwrap_or_else(|| "GE-Proton (Latest)".into());
+        let reason = if adv_codec_hit {
+            "umu-protonfixes requires Windows Media/codec or launcher workarounds — GE-Proton avoids broken cutscenes & crashes".into()
+        } else {
+            "Proprietary Windows cutscene videos (.wmv/.bik/.usm) detected — GE-Proton includes patched media codecs".into()
+        };
+        return Some(ProtonRecommendation {
+            preferred_runtime: target,
+            reason,
+            needs_ge_codecs: true,
+        });
+    }
+
+    // 3. Valve Deck Compatibility verified runtime
+    if let Some(ref rt) = deck_compat.and_then(|d| d.recommended_runtime.as_ref()) {
+        let rt_low = rt.to_lowercase();
+        if rt_low == "native" {
+            return None;
+        }
+        let mapped = if rt_low.contains("experimental") {
+            latest_exp
+                .or(latest_ge)
+                .unwrap_or_else(|| "Proton - Experimental".into())
+        } else if rt_low.contains("hotfix") {
+            available_runtimes
+                .iter()
+                .find(|r| r.to_lowercase().contains("hotfix"))
+                .cloned()
+                .or(latest_exp)
+                .unwrap_or_else(|| "Proton Hotfix".into())
+        } else {
+            // e.g. "proton-9.0-4" -> match "Proton 9.0"
+            let ver_token = rt_low
+                .trim_start_matches("proton-")
+                .trim_start_matches("proton_")
+                .split('-')
+                .next()
+                .unwrap_or("");
+            available_runtimes
+                .iter()
+                .find(|r| !ver_token.is_empty() && r.to_lowercase().contains(ver_token))
+                .cloned()
+                .or(latest_ge)
+                .unwrap_or_else(|| rt.to_string())
+        };
+        return Some(ProtonRecommendation {
+            preferred_runtime: mapped,
+            reason: format!("Valve Steam Deck verified runtime ({rt})"),
+            needs_ge_codecs: false,
+        });
+    }
+
+    // 4. General Windows game recommendation when Deck report exists or runtimes are installed
+    let fallback_rt = latest_ge
+        .or(latest_exp)
+        .unwrap_or_else(|| "GE-Proton (Latest)".into());
+    let reason = match deck_compat.and_then(|d| d.badge()) {
+        Some(badge) => format!("{badge} · no broken cutscene codecs detected — GE-Proton / Experimental recommended"),
+        None => "Best general compatibility & bundled video codecs for Windows titles".into(),
+    };
+    Some(ProtonRecommendation {
+        preferred_runtime: fallback_rt,
+        reason,
+        needs_ge_codecs: false,
+    })
+}
+
+/// Fast bounded check (depth <= 3, max 400 entries) for Windows-only cutscene video formats
+/// that commonly render as test-pattern color bars or black screens on stock Valve Proton.
+fn dir_has_windows_cutscene_media(root: &Path) -> bool {
+    if !root.is_dir() {
+        return false;
+    }
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut scanned = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 3 || scanned > 400 {
+            break;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            scanned += 1;
+            if scanned > 400 {
+                break;
+            }
+            let p = entry.path();
+            let low = entry.file_name().to_str().unwrap_or("").to_lowercase();
+            if p.is_dir() {
+                if depth < 3
+                    && !low.starts_with('.')
+                    && (low.contains("movie")
+                        || low.contains("video")
+                        || low.contains("cutscene")
+                        || low.contains("media")
+                        || low.contains("bik")
+                        || low == "content"
+                        || low == "data")
+                {
+                    stack.push((p, depth + 1));
+                }
+            } else if low.ends_with(".wmv") || low.ends_with(".usm") || low.ends_with(".bik") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn slugify_title(title: &str) -> String {

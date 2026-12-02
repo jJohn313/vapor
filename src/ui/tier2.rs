@@ -358,6 +358,44 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
         };
 
         ribbon = ribbon.child(shim_btn).child(official_btn);
+
+        if game.is_non_steam {
+            ribbon = ribbon.child(
+                row()
+                    .key("btn-winetricks-prefix")
+                    .h(46.0)
+                    .px(14.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(10.0)
+                    .fill(gp.glass_strong)
+                    .border(1.0, palette::HAIRLINE)
+                    .backdrop_blur(14.0)
+                    .hover(gp.accent_soft)
+                    .press(palette::PRESS_WHITE)
+                    .on_press(|s: &mut AppState| s.run_winetricks_in_selected_prefix())
+                    .child(svg(&icons::SETTINGS, 12.0, gp.secondary))
+                    .child(text("Winetricks").font(typo::CTA_LARGE).color(palette::TEXT)),
+            );
+            if !game.from_steam_shortcuts {
+                ribbon = ribbon.child(
+                    row()
+                        .key("btn-sync-shortcuts-vdf")
+                        .h(46.0)
+                        .px(14.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(10.0)
+                        .fill(gp.accent_soft)
+                        .border(1.0, gp.accent_border)
+                        .backdrop_blur(14.0)
+                        .hover(palette::HOVER_WHITE)
+                        .press(palette::PRESS_WHITE)
+                        .on_press(|s: &mut AppState| s.sync_selected_non_steam_to_steam())
+                        .child(text("Sync to Steam").font(typo::CTA_LARGE).color(gp.primary)),
+                );
+            }
+        }
     }
 
     if !matches!(game.install_state, InstallState::Playable) {
@@ -805,6 +843,85 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
         );
     }
 
+    if let Some(ref rec) = game.recommended_proton {
+        if !game.blocks_proton_for_anticheat() {
+            let already_using = game.runtime.eq_ignore_ascii_case(&rec.preferred_runtime)
+                || (rec.needs_ge_codecs && game.runtime.to_lowercase().contains("ge-proton"))
+                || (rec.preferred_runtime.to_lowercase().contains("ge-proton")
+                    && game.runtime.to_lowercase().contains("ge-proton"));
+            if already_using {
+                left = left.child(
+                    row()
+                        .key("proton-recommendation-ok")
+                        .w_full()
+                        .px(10.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(gp.glass)
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .child(
+                            text(format!(
+                                "✓ Recommended Proton: {} — {}",
+                                rec.preferred_runtime, rec.reason
+                            ))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .font(typo::MONO_SM)
+                            .color(palette::TEXT_SECONDARY)
+                            .wrap(),
+                        ),
+                );
+            } else {
+                let cta_label = if rec.preferred_runtime.starts_with("GE-Proton (Latest)") {
+                    "Install GE-Proton".to_string()
+                } else {
+                    format!("Use {}", rec.preferred_runtime)
+                };
+                left = left.child(
+                    row()
+                        .key("proton-recommendation-banner")
+                        .w_full()
+                        .px(12.0)
+                        .py(8.0)
+                        .gap(12.0)
+                        .center_y()
+                        .justify_between()
+                        .radius(8.0)
+                        .fill(gp.accent_soft)
+                        .border(1.0, gp.accent_border)
+                        .child(
+                            text(format!(
+                                "Recommended Proton: {} — {}",
+                                rec.preferred_runtime, rec.reason
+                            ))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .font(typo::MONO_SM)
+                            .color(palette::TEXT)
+                            .wrap(),
+                        )
+                        .child(
+                            row()
+                                .key("btn-apply-rec-proton")
+                                .px(10.0)
+                                .py(5.0)
+                                .radius(6.0)
+                                .fill(gp.primary)
+                                .hover(gp.primary.alpha(0.85))
+                                .on_press(|s: &mut AppState| s.apply_recommended_proton())
+                                .child(
+                                    text(cta_label)
+                                        .font(typo::BADGE)
+                                        .color(rgba(14, 16, 20, 255)),
+                                ),
+                        ),
+                );
+            }
+        }
+    }
+
     if s.proton_picker_open {
         let mut picker = row().key("proton-list").w_full().py(4.0).gap(6.0).flex_wrap();
         let mut choices: Vec<String> = Vec::new();
@@ -823,35 +940,139 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
         for ver in &choices {
             let active = &game.runtime == ver;
             let ver_owned = ver.clone();
-            picker = picker.child(
-                row()
-                    .key(format!("proton-{ver}"))
-                    .px(10.0)
-                    .py(5.0)
-                    .radius(6.0)
-                    .fill(if active { gp.accent_soft } else { gp.glass })
-                    .border(
-                        1.0,
-                        if active {
-                            gp.accent_border
-                        } else {
-                            palette::HAIRLINE_SOFT
-                        },
-                    )
-                    .hover(palette::HOVER_WHITE)
-                    .on_press(move |s: &mut AppState| s.set_proton_version(ver_owned.clone()))
-                    .child(
-                        text(ver.clone())
-                            .font(typo::MONO_SM)
-                            .color(if active {
-                                gp.primary
-                            } else {
-                                palette::TEXT_SECONDARY
-                            }),
-                    ),
-            );
+            let removable = crate::steam::is_user_removable_proton(ver);
+            let mut chip = row()
+                .key(format!("proton-{ver}"))
+                .center_y()
+                .radius(6.0)
+                .fill(if active { gp.accent_soft } else { gp.glass })
+                .border(
+                    1.0,
+                    if active {
+                        gp.accent_border
+                    } else {
+                        palette::HAIRLINE_SOFT
+                    },
+                )
+                .child(
+                    row()
+                        .key(format!("proton-sel-{ver}"))
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(6.0)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(move |s: &mut AppState| s.set_proton_version(ver_owned.clone()))
+                        .child(
+                            text(ver.clone())
+                                .font(typo::MONO_SM)
+                                .color(if active {
+                                    gp.primary
+                                } else {
+                                    palette::TEXT_SECONDARY
+                                }),
+                        ),
+                );
+            if removable {
+                let ver_del = ver.clone();
+                chip = chip.child(
+                    row()
+                        .key(format!("proton-rm-{ver}"))
+                        .px(6.0)
+                        .py(5.0)
+                        .radius(6.0)
+                        .hover(palette::UPDATE_AMBER_BG)
+                        .on_press(move |s: &mut AppState| s.uninstall_proton_version(ver_del.clone()))
+                        .child(text("×").font(typo::MONO_SM).color(palette::TEXT_MUTED)),
+                );
+            }
+            picker = picker.child(chip);
+        }
+        if !game.blocks_proton_for_anticheat() {
+            let current_user_ge = crate::steam::user_installed_ge_proton_dirs();
+            let update_label = if s.proton_update_busy {
+                Some("Updating GE-Proton…".to_string())
+            } else if let Some(ref rel) = s.latest_ge_proton {
+                if !crate::steam::is_proton_runtime_installed(&rel.tag, &s.available_runtimes) {
+                    if let Some(prev) = current_user_ge.first() {
+                        Some(format!("Update {prev} → {} (replaces old)", rel.tag))
+                    } else {
+                        Some(format!("Install {}", rel.tag))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                Some("Check Latest GE-Proton".to_string())
+            };
+            if let Some(lbl) = update_label {
+                picker = picker.child(
+                    row()
+                        .key("btn-update-ge-proton")
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(6.0)
+                        .fill(gp.accent_soft)
+                        .border(1.0, gp.accent_border)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.trigger_ge_proton_update())
+                        .child(text(lbl).font(typo::MONO_SM).color(gp.primary)),
+                );
+            }
         }
         left = left.child(picker);
+    }
+
+    if let Some((ref status_text, is_err)) = s.proton_status_msg {
+        let mut status_row = row()
+            .key("proton-update-status")
+            .w_full()
+            .px(11.0)
+            .py(7.0)
+            .gap(10.0)
+            .center_y()
+            .justify_between()
+            .radius(7.0)
+            .fill(if is_err {
+                palette::UPDATE_AMBER_BG
+            } else {
+                gp.accent_soft
+            })
+            .border(
+                1.0,
+                if is_err {
+                    palette::UPDATE_AMBER.alpha(0.5)
+                } else {
+                    gp.accent_border
+                },
+            )
+            .child(
+                text(status_text.clone())
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .font(typo::MONO_SM)
+                    .color(if is_err {
+                        palette::UPDATE_AMBER
+                    } else {
+                        palette::TEXT
+                    })
+                    .wrap(),
+            );
+        if !s.proton_update_busy {
+            status_row = status_row.child(
+                row()
+                    .key("btn-dismiss-proton-status")
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .hover(palette::HOVER_WHITE)
+                    .on_press(|s: &mut AppState| s.proton_status_msg = None)
+                    .child(text("×").font(typo::MONO_SM).color(palette::TEXT_MUTED)),
+            );
+        }
+        left = left.child(status_row);
+    }
+
+    if s.proton_picker_open {
         if game.blocks_proton_for_anticheat() {
             left = left.child(
                 text("Proton runtimes are locked out on Native Linux VAC / Anti-Cheat titles so Steam keeps signed native Linux binaries.")
@@ -1539,6 +1760,99 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
             format!("{mods_folder}  (Hardlink staging + .disabled/ toggle)")
         };
 
+        let mut local_actions = row()
+            .gap(8.0)
+            .center_y()
+            .child(
+                row()
+                    .key("btn-install-archive")
+                    .px(11.0)
+                    .py(5.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(gp.primary)
+                    .hover(gp.primary.alpha(0.88))
+                    .on_press(|s: &mut AppState| s.pick_and_install_mod_archive())
+                    .child(svg(&icons::PLUS, 10.0, gp.accent_ink))
+                    .child(
+                        text(if s.mod_install_busy {
+                            "Installing…"
+                        } else {
+                            "Install Archive"
+                        })
+                        .font(typo::BADGE)
+                        .color(gp.accent_ink),
+                    ),
+            )
+            .child(
+                row()
+                    .key("btn-set-mods-dir")
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(gp.glass_strong)
+                    .border(1.0, palette::HAIRLINE)
+                    .hover(gp.accent_soft)
+                    .on_press(|s: &mut AppState| {
+                        s.mods_dir_input = rune::TextEdit::new("");
+                        s.mods_dir_input.focused = true;
+                        s.editing_mods_dir = true;
+                    })
+                    .child(text("+ Folder").font(typo::BADGE).color(palette::TEXT)),
+            );
+        if let Some(ar) = active_root {
+            if ar.source == crate::mod_manager::ModRootSource::UserCustom {
+                let rm_key = ar.key.clone();
+                local_actions = local_actions.child(
+                    row()
+                        .key("btn-remove-active-mod-dir")
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(6.0)
+                        .fill(palette::UPDATE_AMBER_BG)
+                        .border(1.0, palette::UPDATE_AMBER.alpha(0.4))
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(move |s: &mut AppState| s.remove_custom_mod_root(&rm_key))
+                        .child(
+                            text("Remove Folder")
+                                .font(typo::BADGE)
+                                .color(palette::UPDATE_AMBER),
+                        ),
+                );
+            }
+        }
+        local_actions = local_actions
+            .child(
+                row()
+                    .key("btn-rescan-mods")
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(gp.glass_strong)
+                    .border(1.0, palette::HAIRLINE)
+                    .hover(gp.accent_soft)
+                    .on_press(|s: &mut AppState| s.rescan_local_mods())
+                    .child(text("Rescan").font(typo::BADGE).color(gp.secondary)),
+            )
+            .child(
+                row()
+                    .key("btn-open-local-mods")
+                    .px(10.0)
+                    .py(5.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(gp.glass_strong)
+                    .border(1.0, palette::HAIRLINE)
+                    .hover(palette::HOVER_WHITE)
+                    .on_press(move |s: &mut AppState| {
+                        s.open_folder(&mf_open, "mods folder")
+                    })
+                    .child(svg(&icons::EXTERNAL, 11.0, gp.primary))
+                    .child(text("Open Folder").font(typo::BADGE).color(palette::TEXT)),
+            );
+
         row()
             .key("local-mods-bar")
             .w_full()
@@ -1571,89 +1885,27 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                             ),
                     ),
             )
-            .child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        row()
-                            .key("btn-install-archive")
-                            .px(11.0)
-                            .py(5.0)
-                            .gap(6.0)
-                            .center_y()
-                            .radius(6.0)
-                            .fill(gp.primary)
-                            .hover(gp.primary.alpha(0.88))
-                            .on_press(|s: &mut AppState| s.pick_and_install_mod_archive())
-                            .child(svg(&icons::PLUS, 10.0, gp.accent_ink))
-                            .child(
-                                text(if s.mod_install_busy {
-                                    "Installing…"
-                                } else {
-                                    "Install Archive"
-                                })
-                                .font(typo::BADGE)
-                                .color(gp.accent_ink),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .key("btn-set-mods-dir")
-                            .px(10.0)
-                            .py(5.0)
-                            .radius(6.0)
-                            .fill(gp.glass_strong)
-                            .border(1.0, palette::HAIRLINE)
-                            .hover(gp.accent_soft)
-                            .on_press(|s: &mut AppState| {
-                                s.mods_dir_input = rune::TextEdit::new("");
-                                s.mods_dir_input.focused = true;
-                                s.editing_mods_dir = true;
-                            })
-                            .child(text("+ Folder").font(typo::BADGE).color(palette::TEXT)),
-                    )
-                    .child(
-                        row()
-                            .key("btn-rescan-mods")
-                            .px(10.0)
-                            .py(5.0)
-                            .radius(6.0)
-                            .fill(gp.glass_strong)
-                            .border(1.0, palette::HAIRLINE)
-                            .hover(gp.accent_soft)
-                            .on_press(|s: &mut AppState| s.rescan_local_mods())
-                            .child(text("Rescan").font(typo::BADGE).color(gp.secondary)),
-                    )
-                    .child(
-                        row()
-                            .key("btn-open-local-mods")
-                            .px(10.0)
-                            .py(5.0)
-                            .gap(6.0)
-                            .center_y()
-                            .radius(6.0)
-                            .fill(gp.glass_strong)
-                            .border(1.0, palette::HAIRLINE)
-                            .hover(palette::HOVER_WHITE)
-                            .on_press(move |s: &mut AppState| {
-                                s.open_folder(&mf_open, "mods folder")
-                            })
-                            .child(svg(&icons::EXTERNAL, 11.0, gp.primary))
-                            .child(text("Open Folder").font(typo::BADGE).color(palette::TEXT)),
-                    ),
-            )
+            .child(local_actions)
     };
 
-    // Borderless per-location filter strip (ONLY rendered when in local view with >= 2 mod roots)
-    let multi_root_local = showing_local && game.mod_roots.len() >= 2;
+    // Borderless per-location filter strip (rendered when >= 2 mod roots OR any user-added custom folder exists)
+    let has_custom_root = game
+        .mod_roots
+        .iter()
+        .any(|r| r.source == crate::mod_manager::ModRootSource::UserCustom);
+    let multi_root_local = showing_local && (game.mod_roots.len() >= 2 || has_custom_root);
     let location_strip = if multi_root_local {
         let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for lm in &game.local_mods {
             *counts.entry(lm.root_key.as_str()).or_insert(0) += 1;
         }
         let has_any_mods = !game.local_mods.is_empty();
-        let mut tabs = row().key("mod-location-strip").w_full().gap(12.0).center_y();
+        let mut tabs = row()
+            .key("mod-location-strip")
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .flex_wrap();
 
         let all_on = s.mod_root_filter.is_none();
         tabs = tabs.child(
@@ -1696,7 +1948,8 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
             } else {
                 r.label.to_uppercase()
             };
-            tabs = tabs.child(
+            let mut tab_row = row().key(format!("mod-loc-wrap-{rk}")).gap(2.0).center_y();
+            tab_row = tab_row.child(
                 col()
                     .key(format!("mod-loc-{rk}"))
                     .px(4.0)
@@ -1720,6 +1973,20 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                         Color::TRANSPARENT
                     })),
             );
+            if is_custom {
+                let rk_rm = r.key.clone();
+                tab_row = tab_row.child(
+                    row()
+                        .key(format!("mod-loc-rm-{rk_rm}"))
+                        .px(4.0)
+                        .py(1.0)
+                        .radius(4.0)
+                        .hover(palette::UPDATE_AMBER_BG)
+                        .on_press(move |s: &mut AppState| s.remove_custom_mod_root(&rk_rm))
+                        .child(text("×").font(typo::BADGE).color(palette::TEXT_MUTED)),
+                );
+            }
+            tabs = tabs.child(tab_row);
         }
         Some(tabs)
     } else {

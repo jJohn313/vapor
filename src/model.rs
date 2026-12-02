@@ -18,42 +18,50 @@ use crate::store::{
 };
 use crate::launch_opts::{
     DeckCompatReport, ExclusiveGroup, GameLaunchIntel, GuideGoal, LaunchSuggestion, LaunchToggle,
-    SystemLaunchProfile, TokenKind, WizardStep, apply_exclusive_group_to_toggles,
-    build_wizard_steps, compose_launch_string, fetch_dynamic_launch_intel, infer_exclusive_group,
-    merge_toggles_preserving_disabled, parse_launch_tokens, prune_redundant_wizard_steps,
+    ProtonRecommendation, SystemLaunchProfile, TokenKind, WizardStep,
+    apply_exclusive_group_to_toggles, build_structured_wizard_steps, compose_launch_string,
+    fetch_dynamic_launch_intel, filter_utilities_for_draft, infer_exclusive_group,
+    merge_toggles_preserving_disabled, parse_launch_tokens, reconcile_dependent_toggles,
+    recommend_best_proton,
 };
 use crate::mod_manager::{
-    ArchiveInstallOutcome, GameModLayout, ModRoot, default_label_for_path,
-    delete_managed_local_mod, ensure_thunderstore_cache_async, install_mod_archive,
-    load_custom_mod_roots, pick_mod_archive_dialog, resolve_game_mod_layout,
-    save_custom_mod_roots, scan_game_local_mods, toggle_managed_local_mod,
+    ArchiveInstallOutcome, ArchivePreview, GameModLayout, ModRoot, default_label_for_path,
+    delete_managed_local_mod, ensure_thunderstore_cache_async, install_mod_archive_selection,
+    load_custom_mod_roots, pick_directory_dialog, pick_mod_archive_dialog,
+    prepare_mod_archive_preview, resolve_game_mod_layout, save_custom_mod_roots,
+    scan_game_local_mods, toggle_managed_local_mod,
 };
 use crate::steam::{
     CachedStoreMeta, CloudStateRaw, CloudSyncReport, DOWNLOAD_REGIONS, GameDlcEntry,
     InstallDriveOption, LaunchContext, LiveDownloadTelemetry, LocalModEntry, NonSteamGame,
-    OrphanBloatEntry, OwnedGameStub, SteamAccount, SystemReadiness, UserGameOverride,
-    WorkshopSyncEvent, app_data_dir, apply_download_region_live_cdp, delete_orphan_dir, detect_system_readiness,
+    OrphanBloatEntry, OwnedGameStub, ProtonInstallOutcome, ProtonReleaseInfo, ShortcutSyncOutcome,
+    SteamAccount, SystemReadiness, UserGameOverride, WorkshopSyncEvent, app_data_dir,
+    apply_download_region_live_cdp, delete_orphan_dir, detect_system_readiness,
     discover_install_drives, discover_proton_runtimes, dispatch_real_download,
     dispatch_real_game_launch, dispatch_real_uninstall, dispatch_toggle_dlc, download_region_name,
-    ensure_steam_library_skeleton, fetch_live_steam_telemetry, format_relative_timestamp,
-    generate_non_steam_id, hide_non_steam_shortcut_id, home_dir, inspect_install_binary_and_ac,
-    inspect_steam_cloud_and_saves, install_workshop_mod_real, is_game_or_launcher_alive,
-    launch_non_steam_game, launch_official_steam_add_account, launch_official_steam_login,
-    list_game_executables, load_appinfo_dlc_catalog, load_awacy_anticheat_map,
-    load_cached_workshop_details, load_custom_non_steam_games, load_download_region_cell_id,
-    load_goldberg_unlocked_achievements, load_local_achievements, load_local_app_configs,
-    load_owned_games_catalog_ext, load_owned_games_for_account, load_owned_package_appids,
-    load_primary_steamid64, load_steam_accounts, load_steam_shortcuts_vdf, load_user_overrides,
-    measure_game_linux_disk_bloat, open_path_or_url, pause_or_stop_download_on_steam,
-    pick_executable_dialog, poll_live_download_telemetry, query_gpu_vram_mb, read_config_key,
-    read_disabled_dlcs_for_app, read_game_crash_log_tail, save_config_keys,
-    save_custom_non_steam_games, save_download_region_cell_id, save_primary_steamid64,
-    save_user_overrides, scan_installed_manifests, scan_orphaned_linux_bloat,
-    shutdown_steam_reclaim_vram,
-    snapshot_active_steam_account_catalog, snapshot_save_directory,
-    stop_active_session_and_reclaim, switch_steam_autologin_on_disk, sync_awacy_if_stale,
-    sync_workshop_subscriptions_headless, toggle_workshop_mod_on_disk, trigger_steam_cloud_push,
-    uninstall_workshop_mod_on_disk, write_steam_compat_tool, write_steam_launch_options,
+    ensure_steam_library_skeleton, fetch_latest_ge_proton_release, fetch_live_steam_telemetry,
+    format_relative_timestamp, generate_non_steam_id, hide_non_steam_shortcut_id, home_dir,
+    inspect_install_binary_and_ac, inspect_steam_cloud_and_saves,
+    install_ge_proton_release_with_progress, install_workshop_mod_real, is_game_or_launcher_alive,
+    is_proton_runtime_installed, launch_non_steam_game, launch_official_steam_add_account,
+    launch_official_steam_login, launch_winetricks_in_prefix, list_game_executables,
+    load_appinfo_dlc_catalog, load_awacy_anticheat_map, load_cached_workshop_details,
+    load_custom_non_steam_games, load_download_region_cell_id, load_goldberg_unlocked_achievements,
+    load_local_achievements, load_local_app_configs, load_owned_games_catalog_ext,
+    load_owned_games_for_account, load_owned_package_appids, load_primary_steamid64,
+    load_steam_accounts, load_steam_shortcuts_vdf, load_user_overrides,
+    log_indicates_shim_drm_failure, measure_game_linux_disk_bloat, open_path_or_url,
+    pause_or_stop_download_on_steam, pick_executable_dialog, poll_live_download_telemetry,
+    query_gpu_vram_mb, read_cached_drm_meta, read_config_key, read_disabled_dlcs_for_app,
+    read_game_crash_log_tail, save_config_keys, save_custom_non_steam_games,
+    save_download_region_cell_id, save_primary_steamid64, save_user_overrides,
+    scan_installed_manifests, scan_orphaned_linux_bloat, shutdown_steam_reclaim_vram,
+    snapshot_active_steam_account_catalog, snapshot_save_directory, steam_root,
+    stop_active_session_and_reclaim, store_meta_shim_block_reason, switch_steam_autologin_on_disk,
+    sync_awacy_if_stale, sync_non_steam_to_shortcuts_vdf, sync_workshop_subscriptions_headless,
+    toggle_workshop_mod_on_disk, trigger_steam_cloud_push, uninstall_custom_proton_runtime,
+    uninstall_workshop_mod_on_disk, user_installed_ge_proton_dirs, write_steam_compat_tool,
+    write_steam_launch_options,
 };
 use crate::theme::GamePalette;
 use crate::video::{EmbeddedVideoPlayer, VIDEO_H, VIDEO_W, VideoStatus};
@@ -254,6 +262,7 @@ pub struct GameEntry {
     pub is_non_steam: bool,
     pub non_steam_exe: Option<String>,
     pub from_steam_shortcuts: bool,
+    pub recommended_proton: Option<ProtonRecommendation>,
     pub palette: GamePalette,
 }
 
@@ -374,6 +383,25 @@ pub const MAX_THUMB_SLOTS: usize = 64;
 enum ExeBrowseResult {
     AddGameExe(PathBuf),
     RunInPrefix { appid: u32, exe: PathBuf },
+    ModArchiveCustomDir(PathBuf),
+}
+
+/// Interactive Mod Archive Installer modal state (selective file/folder extraction + destination picker).
+pub struct ModArchiveModalState {
+    pub preview: ArchivePreview,
+    pub mod_name: TextEdit,
+    /// Target `ModRoot.key`, `"__game_root__"`, or `"__custom__"`.
+    pub target_key: String,
+    pub custom_dir: TextEdit,
+    /// Optional top-level archive folder to strip when extracting (e.g. `"Option A"`).
+    pub strip_folder: Option<String>,
+    pub file_filter: TextEdit,
+}
+
+enum ProtonUpdateMsg {
+    LatestChecked(Option<ProtonReleaseInfo>),
+    Progress(String),
+    Installed(Result<ProtonInstallOutcome, String>),
 }
 
 enum NetIoJob {
@@ -852,6 +880,7 @@ pub struct AppState {
     pub uninstall_prompt: Option<UninstallPrompt>,
     pub install_prompt: Option<InstallPrompt>,
     pub launch_wizard: Option<LaunchWizardState>,
+    pub mod_archive_modal: Option<ModArchiveModalState>,
     pub sys_launch_profile: SystemLaunchProfile,
     pub games: Vec<GameEntry>,
     /// All AppIDs (base games + owned DLCs) parsed offline from Steam's `appcache/packageinfo.vdf`
@@ -899,6 +928,10 @@ pub struct AppState {
     pub editing_launch_opts: bool,
     pub launch_opts_input: TextEdit,
     pub proton_picker_open: bool,
+    pub latest_ge_proton: Option<ProtonReleaseInfo>,
+    pub proton_update_busy: bool,
+    /// Persistent inline feedback inside Compatibility Runtime: `(message, is_error)`.
+    pub proton_status_msg: Option<(String, bool)>,
     pub exe_picker_open: bool,
     pub exe_candidates: Vec<String>,
     pub active_prefix_mb: f32,
@@ -929,10 +962,14 @@ pub struct AppState {
     pub quirks_rx: Receiver<(u32, GameLaunchIntel)>,
     mod_install_tx: Sender<(u32, Result<ArchiveInstallOutcome, String>)>,
     mod_install_rx: Receiver<(u32, Result<ArchiveInstallOutcome, String>)>,
+    mod_preview_tx: Sender<Result<ArchivePreview, String>>,
+    mod_preview_rx: Receiver<Result<ArchivePreview, String>>,
     workshop_sync_tx: Sender<WorkshopSyncEvent>,
     workshop_sync_rx: Receiver<WorkshopSyncEvent>,
     exe_browse_tx: Sender<ExeBrowseResult>,
     exe_browse_rx: Receiver<ExeBrowseResult>,
+    proton_update_tx: Sender<ProtonUpdateMsg>,
+    proton_update_rx: Receiver<ProtonUpdateMsg>,
     net_io_tx: Sender<NetIoJob>,
     probe_io_tx: Sender<ProbeIoJob>,
     driver_pages_trimmed: bool,
@@ -946,7 +983,33 @@ impl AppState {
     pub fn new() -> Self {
         sync_awacy_if_stale();
         ensure_thunderstore_cache_async();
-        let accounts = load_steam_accounts();
+        // Run independent startup probes concurrently instead of blocking frame 1 serially
+        let (
+            accounts,
+            available_runtimes,
+            owned_package_appids,
+            sys_launch_profile,
+            system_readiness,
+            overrides,
+            custom_mod_roots,
+        ) = std::thread::scope(|s| {
+            let h_acc = s.spawn(load_steam_accounts);
+            let h_rt = s.spawn(discover_proton_runtimes);
+            let h_pkg = s.spawn(load_owned_package_appids);
+            let h_sys = s.spawn(SystemLaunchProfile::detect);
+            let h_ready = s.spawn(detect_system_readiness);
+            let overrides = load_user_overrides();
+            let custom_mod_roots = load_custom_mod_roots();
+            (
+                h_acc.join().unwrap_or_default(),
+                h_rt.join().unwrap_or_default(),
+                h_pkg.join().unwrap_or_default(),
+                h_sys.join().unwrap_or_else(|_| SystemLaunchProfile::detect()),
+                h_ready.join().unwrap_or_default(),
+                overrides,
+                custom_mod_roots,
+            )
+        });
         let saved_primary = load_primary_steamid64();
         let primary_idx = saved_primary
             .and_then(|sid| accounts.iter().position(|a| a.steamid64 == sid))
@@ -960,12 +1023,8 @@ impl AppState {
             .get(primary_idx)
             .map(|a| a.wants_offline)
             .unwrap_or(false);
-        let overrides = load_user_overrides();
-        let custom_mod_roots = load_custom_mod_roots();
-        let available_runtimes = discover_proton_runtimes();
         let has_steam_api_key = read_config_key("STEAM_API_KEY").is_some();
         let has_sgdb_api_key = read_config_key("STEAMGRIDDB_API_KEY").is_some();
-        let owned_package_appids = load_owned_package_appids();
 
         let real_games = build_real_library(
             &accounts,
@@ -1035,9 +1094,10 @@ impl AppState {
         let (login_done_tx, login_done_rx) = channel();
         let (quirks_tx, quirks_rx) = channel();
         let (mod_install_tx, mod_install_rx) = channel();
+        let (mod_preview_tx, mod_preview_rx) = channel();
         let (workshop_sync_tx, workshop_sync_rx) = channel();
         let (exe_browse_tx, exe_browse_rx) = channel();
-        let sys_launch_profile = SystemLaunchProfile::detect();
+        let (proton_update_tx, proton_update_rx) = channel();
 
         // Single persistent background worker for hero art, neighbor prefetch, fast JPEG warming,
         // and achievement emblems -> eliminates multi-thread glibc malloc arena bloat!
@@ -1117,6 +1177,7 @@ impl AppState {
             uninstall_prompt: None,
             install_prompt: None,
             launch_wizard: None,
+            mod_archive_modal: None,
             sys_launch_profile,
             games,
             owned_package_appids,
@@ -1155,13 +1216,16 @@ impl AppState {
             search: TextEdit::new(""),
             offline_mode: offline_default,
             download_region_cell_id: load_download_region_cell_id(),
-            system_readiness: detect_system_readiness(),
+            system_readiness,
             downloads_paused: false,
             download_queue: VecDeque::new(),
             active_session: None,
             editing_launch_opts: false,
             launch_opts_input: TextEdit::new(&initial_opts),
             proton_picker_open: false,
+            latest_ge_proton: None,
+            proton_update_busy: false,
+            proton_status_msg: None,
             exe_picker_open: false,
             exe_candidates: Vec::new(),
             active_prefix_mb: 0.0,
@@ -1190,10 +1254,14 @@ impl AppState {
             quirks_rx,
             mod_install_tx,
             mod_install_rx,
+            mod_preview_tx,
+            mod_preview_rx,
             workshop_sync_tx,
             workshop_sync_rx,
             exe_browse_tx,
             exe_browse_rx,
+            proton_update_tx,
+            proton_update_rx,
             net_io_tx,
             probe_io_tx,
             driver_pages_trimmed: false,
@@ -1202,6 +1270,19 @@ impl AppState {
             lib_sync_in_flight: false,
             fetched_appids: HashSet::new(),
         };
+        if !cfg!(test) {
+            let ptx = s.proton_update_tx.clone();
+            let pwaker = Arc::clone(&s.worker_waker);
+            std::thread::spawn(move || {
+                let latest = fetch_latest_ge_proton_release(false);
+                let _ = ptx.send(ProtonUpdateMsg::LatestChecked(latest));
+                if let Ok(guard) = pwaker.lock() {
+                    if let Some(ref w) = *guard {
+                        w();
+                    }
+                }
+            });
+        }
         s.enqueue_neighbor_prefetch(0);
         s.request_live_telemetry_for_selected();
         s
@@ -2732,8 +2813,22 @@ impl AppState {
         self.exe_candidates.clear();
         self.active_prefix_mb = 0.0;
         self.active_shader_mb = 0.0;
-        if let Some(g) = self.games.get(idx) {
+        if let Some(g) = self.games.get_mut(idx) {
             let appid = g.appid;
+            if !g.is_native_linux && g.recommended_proton.is_none() {
+                let install_p = if !g.game_path.is_empty() {
+                    Some(std::path::Path::new(g.game_path.as_str()))
+                } else {
+                    None
+                };
+                g.recommended_proton = recommend_best_proton(
+                    g.is_native_linux,
+                    None,
+                    &[],
+                    install_p,
+                    &self.available_runtimes,
+                );
+            }
             if g.is_installed() && !cfg!(test) {
                 let _ = self.probe_io_tx.send(ProbeIoJob::DiskBloat { appid });
             }
@@ -3539,7 +3634,9 @@ impl AppState {
     }
 
     /// Open native archive picker in background, sniff archive tree against the game's layout,
-    /// stage cleanly into `~/.local/share/steam-rust/mod_staging/<appid>/`, and hardlink-deploy.
+    /// Pick a mod archive (`.zip`/`.7z`/`.rar`/`.tar.*`), extract it into a temporary preview,
+    /// and open Vapor's Interactive Mod Archive Installer modal so the user can pick exact files
+    /// and choose any pre-detected, user-added, game-root, or custom destination folder.
     pub fn pick_and_install_mod_archive(&mut self) {
         if self.mod_install_busy {
             return;
@@ -3554,11 +3651,11 @@ impl AppState {
         }
         self.mod_install_busy = true;
         let preferred_root = self.mod_root_filter.clone();
-        let tx = self.mod_install_tx.clone();
+        let tx = self.mod_preview_tx.clone();
         let waker = Arc::clone(&self.worker_waker);
         std::thread::spawn(move || {
             let outcome = match pick_mod_archive_dialog() {
-                Some(archive_path) => install_mod_archive(
+                Some(archive_path) => prepare_mod_archive_preview(
                     appid,
                     &install_path,
                     &layout,
@@ -3567,7 +3664,186 @@ impl AppState {
                 ),
                 None => Err(String::new()), // User cancelled dialog silently
             };
-            let _ = tx.send((appid, outcome));
+            let _ = tx.send(outcome);
+            if let Ok(guard) = waker.lock() {
+                if let Some(w) = guard.as_ref() {
+                    w();
+                }
+            }
+        });
+    }
+
+    pub fn mod_archive_toggle_file(&mut self, file_idx: usize) {
+        if let Some(ref mut m) = self.mod_archive_modal {
+            if let Some(f) = m.preview.files.get_mut(file_idx) {
+                f.selected = !f.selected;
+            }
+        }
+    }
+
+    pub fn mod_archive_toggle_folder(&mut self, folder: &str) {
+        if let Some(ref mut m) = self.mod_archive_modal {
+            let any_unchecked = m
+                .preview
+                .files
+                .iter()
+                .any(|f| f.top_folder == folder && !f.selected);
+            for f in &mut m.preview.files {
+                if f.top_folder == folder {
+                    f.selected = any_unchecked;
+                }
+            }
+        }
+    }
+
+    pub fn mod_archive_select_all(&mut self, selected: bool) {
+        if let Some(ref mut m) = self.mod_archive_modal {
+            for f in &mut m.preview.files {
+                f.selected = selected;
+            }
+        }
+    }
+
+    pub fn mod_archive_select_mod_files_only(&mut self) {
+        if let Some(ref mut m) = self.mod_archive_modal {
+            for f in &mut m.preview.files {
+                f.selected = !f.is_clutter;
+            }
+        }
+    }
+
+    pub fn mod_archive_toggle_strip_folder(&mut self, folder: String) {
+        if let Some(ref mut m) = self.mod_archive_modal {
+            if m.strip_folder.as_deref() == Some(folder.as_str()) {
+                m.strip_folder = None;
+            } else {
+                // When stripping a specific top-level variant folder (e.g. "Option A"),
+                // focus selection on that folder's non-clutter files automatically.
+                for f in &mut m.preview.files {
+                    f.selected = f.top_folder == folder && !f.is_clutter;
+                }
+                if m.preview.files.iter().all(|f| !f.selected) {
+                    for f in &mut m.preview.files {
+                        f.selected = f.top_folder == folder;
+                    }
+                }
+                m.strip_folder = Some(folder);
+            }
+        }
+    }
+
+    pub fn mod_archive_browse_custom_dir(&mut self) {
+        let start = expand_tilde(&self.selected_game().game_path);
+        let tx = self.exe_browse_tx.clone();
+        let waker = Arc::clone(&self.worker_waker);
+        std::thread::spawn(move || {
+            let start_opt = start.is_dir().then_some(start.as_path());
+            if let Some(dir) = pick_directory_dialog("Choose Mod Destination Folder", start_opt) {
+                let _ = tx.send(ExeBrowseResult::ModArchiveCustomDir(dir));
+                if let Ok(guard) = waker.lock() {
+                    if let Some(w) = guard.as_ref() {
+                        w();
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn cancel_mod_archive_modal(&mut self) {
+        if let Some(modal) = self.mod_archive_modal.take() {
+            let _ = fs::remove_dir_all(&modal.preview.tmp_dir);
+        }
+    }
+
+    pub fn confirm_mod_archive_install(&mut self) {
+        let Some(modal) = self.mod_archive_modal.take() else {
+            return;
+        };
+        let appid = modal.preview.appid;
+        let Some(g_idx) = self.games.iter().position(|g| g.appid == appid) else {
+            let _ = fs::remove_dir_all(&modal.preview.tmp_dir);
+            return;
+        };
+        let install_path = expand_tilde(&self.games[g_idx].game_path);
+        let selected_paths: Vec<String> = modal
+            .preview
+            .files
+            .iter()
+            .filter(|f| f.selected)
+            .map(|f| f.rel_path.clone())
+            .collect();
+        if selected_paths.is_empty() {
+            self.mod_archive_modal = Some(modal);
+            self.toast("Check at least one file before installing".into());
+            return;
+        }
+
+        let (target_abs, root_key, root_label, rel_location) = if modal.target_key == "__game_root__" {
+            (
+                install_path.clone(),
+                "staged".to_string(),
+                "Game Root".to_string(),
+                "Game Root".to_string(),
+            )
+        } else if modal.target_key == "__custom__" {
+            let raw_dir = modal.custom_dir.text.trim();
+            if raw_dir.is_empty() {
+                self.mod_archive_modal = Some(modal);
+                self.toast("Enter or browse a custom destination folder first".into());
+                return;
+            }
+            let abs = if raw_dir.starts_with('/') || raw_dir.starts_with("~/") {
+                expand_tilde(raw_dir)
+            } else {
+                install_path.join(raw_dir)
+            };
+            let lbl = default_label_for_path(&abs);
+            let rel = abs
+                .strip_prefix(&install_path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| abs.to_string_lossy().into_owned());
+            (abs, "custom".to_string(), lbl, rel)
+        } else if let Some(r) = self.games[g_idx]
+            .mod_roots
+            .iter()
+            .find(|r| r.key == modal.target_key)
+        {
+            (
+                r.abs_path.clone(),
+                r.key.clone(),
+                r.label.clone(),
+                r.rel_path.clone(),
+            )
+        } else {
+            (
+                install_path.clone(),
+                "staged".to_string(),
+                "Game Root".to_string(),
+                "Game Root".to_string(),
+            )
+        };
+
+        let mod_name = modal.mod_name.text.trim().to_string();
+        let strip_folder = modal.strip_folder.clone();
+        let preview = modal.preview;
+
+        self.mod_install_busy = true;
+        let tx = self.mod_install_tx.clone();
+        let waker = Arc::clone(&self.worker_waker);
+        std::thread::spawn(move || {
+            let res = install_mod_archive_selection(
+                appid,
+                &install_path,
+                &preview,
+                &mod_name,
+                &selected_paths,
+                strip_folder.as_deref(),
+                &target_abs,
+                &root_key,
+                &root_label,
+                &rel_location,
+            );
+            let _ = tx.send((appid, res));
             if let Ok(guard) = waker.lock() {
                 if let Some(w) = guard.as_ref() {
                     w();
@@ -3926,6 +4202,82 @@ impl AppState {
         self.toast(format!("Added mod folder '{label}' ({new_dir})"));
     }
 
+    /// Remove a user-added custom mod folder from Vapor's config (`mod_roots.tsv` / legacy `mods_dir`)
+    /// WITHOUT deleting or modifying any files on disk.
+    pub fn remove_custom_mod_root(&mut self, root_key: &str) {
+        let idx = self.selected_idx;
+        let Some((appid, install_path, target_root)) = self.games.get(idx).and_then(|g| {
+            let r = g
+                .mod_roots
+                .iter()
+                .find(|r| r.key == root_key && r.source == crate::mod_manager::ModRootSource::UserCustom)?
+                .clone();
+            Some((g.appid, expand_tilde(&g.game_path), r))
+        }) else {
+            return;
+        };
+
+        let mut removed_any = false;
+        if let Some(list) = self.custom_mod_roots.get_mut(&appid) {
+            let before = list.len();
+            list.retain(|(_, p)| {
+                let abs = if p.starts_with('/') || p.starts_with("~/") {
+                    expand_tilde(p)
+                } else {
+                    install_path.join(p)
+                };
+                abs != target_root.abs_path && p != &target_root.rel_path
+            });
+            if list.len() != before {
+                removed_any = true;
+            }
+            if list.is_empty() {
+                self.custom_mod_roots.remove(&appid);
+            }
+        }
+        if removed_any {
+            save_custom_mod_roots(&self.custom_mod_roots);
+        }
+
+        // Also clear legacy `overrides.mods_dir` if it matches this custom folder
+        if let Some(ov) = self.overrides.get_mut(&appid) {
+            if let Some(ref legacy) = ov.mods_dir {
+                let legacy_abs = if legacy.starts_with('/') || legacy.starts_with("~/") {
+                    expand_tilde(legacy)
+                } else {
+                    install_path.join(legacy)
+                };
+                if legacy_abs == target_root.abs_path {
+                    ov.mods_dir = None;
+                    save_user_overrides(&self.overrides);
+                    removed_any = true;
+                }
+            }
+        }
+
+        if let Some((_, ip, layout)) = self.current_game_mod_layout(idx) {
+            if let Some(game) = self.games.get_mut(idx) {
+                game.mod_engine_hint = layout.engine_hint.clone();
+                game.mod_roots = layout.roots.clone();
+                game.mods_dir = layout
+                    .roots
+                    .first()
+                    .map(|r| r.abs_path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("{}/mods", game.game_path));
+                game.local_mods = scan_game_local_mods(appid, &ip, &layout);
+            }
+        }
+        if self.mod_root_filter.as_deref() == Some(root_key) {
+            self.mod_root_filter = None;
+        }
+        if removed_any {
+            self.toast(format!(
+                "Removed '{}' from Vapor (folder on disk untouched)",
+                target_root.label
+            ));
+        }
+    }
+
     pub fn save_api_keys(&mut self) {
         let sk = self.steam_api_key_input.text.trim().to_string();
         let gk = self.sgdb_api_key_input.text.trim().to_string();
@@ -4126,7 +4478,10 @@ impl AppState {
     pub fn hydrate_launch_wizard_sync(&mut self, intel: GameLaunchIntel) {
         let sys = self.sys_launch_profile.clone();
         let mut deck_update: Option<(usize, DeckCompatReport)> = None;
+        let rec_proton = intel.recommended_proton.clone();
+        let mut rec_idx: Option<usize> = None;
         if let Some(wiz) = &mut self.launch_wizard {
+            rec_idx = Some(wiz.idx);
             if let Some(ref dc) = intel.deck_compat {
                 if wiz.appid != 0 {
                     deck_update = Some((wiz.idx, dc.clone()));
@@ -4140,9 +4495,7 @@ impl AppState {
             wiz.detected_mod_loaders = intel.detected_mod_loaders;
             wiz.advisories = intel.advisories;
             wiz.raw_suggestions = intel.suggestions;
-            wiz.steps = build_wizard_steps(&wiz.raw_suggestions, wiz.goal, &sys, wiz.is_native_linux);
-            prune_redundant_wizard_steps(&mut wiz.steps, &wiz.draft_toggles);
-            wiz.utilities = sys.optional_utilities(wiz.is_native_linux, wiz.goal);
+            Self::rebuild_wizard_dependent_flow(wiz, &sys);
             wiz.step_idx = 0;
             if !wiz.steps.is_empty() {
                 Self::sync_wizard_step_input(wiz);
@@ -4154,6 +4507,181 @@ impl AppState {
         if let Some((idx, dc)) = deck_update {
             if let Some(g) = self.games.get_mut(idx) {
                 Self::apply_deck_compat_to_game(g, &dc);
+            }
+        }
+        if let (Some(idx), Some(rec)) = (rec_idx, rec_proton) {
+            if let Some(g) = self.games.get_mut(idx) {
+                g.recommended_proton = Some(rec);
+            }
+        }
+    }
+
+    /// Download, verify, and in-place upgrade the latest GE-Proton release inside `compatibilitytools.d/`.
+    /// Replaces older user-installed `GE-Proton*` versions cleanly and migrates game runtimes automatically.
+    pub fn trigger_ge_proton_update(&mut self) {
+        if self.proton_update_busy {
+            self.toast("GE-Proton update already in progress…".into());
+            return;
+        }
+        let Some(rel) = self.latest_ge_proton.clone() else {
+            self.proton_status_msg = Some(("Checking GitHub for latest GE-Proton release…".into(), false));
+            self.toast("Checking GitHub for latest GE-Proton release…".into());
+            let tx = self.proton_update_tx.clone();
+            let waker = Arc::clone(&self.worker_waker);
+            std::thread::spawn(move || {
+                let latest = fetch_latest_ge_proton_release(true);
+                let _ = tx.send(ProtonUpdateMsg::LatestChecked(latest));
+                if let Ok(guard) = waker.lock() {
+                    if let Some(ref w) = *guard {
+                        w();
+                    }
+                }
+            });
+            return;
+        };
+        if is_proton_runtime_installed(&rel.tag, &self.available_runtimes) {
+            let msg = format!("✓ {} is already installed and up to date", rel.tag);
+            self.proton_status_msg = Some((msg.clone(), false));
+            self.toast(msg);
+            return;
+        }
+        self.proton_update_busy = true;
+        let older_ge = user_installed_ge_proton_dirs();
+        let start_msg = if let Some(prev) = older_ge.first() {
+            format!("Updating {prev} → {}: Starting download…", rel.tag)
+        } else {
+            format!("Installing {}: Starting download…", rel.tag)
+        };
+        self.proton_status_msg = Some((start_msg.clone(), false));
+        self.toast(start_msg);
+        let tx = self.proton_update_tx.clone();
+        let waker = Arc::clone(&self.worker_waker);
+        std::thread::spawn(move || {
+            let wake = || {
+                if let Ok(guard) = waker.lock() {
+                    if let Some(ref w) = *guard {
+                        w();
+                    }
+                }
+            };
+            let tx_prog = tx.clone();
+            let res = install_ge_proton_release_with_progress(&rel, true, move |step| {
+                let _ = tx_prog.send(ProtonUpdateMsg::Progress(step));
+                wake();
+            });
+            let _ = tx.send(ProtonUpdateMsg::Installed(res));
+            wake();
+        });
+    }
+
+    /// Uninstall a user-installed custom Proton version from `~/.local/share/Steam/compatibilitytools.d/`
+    /// and migrate any games pointing to it onto the newest remaining runtime (or Steam Default).
+    pub fn uninstall_proton_version(&mut self, name: String) {
+        if self.proton_update_busy {
+            self.toast("Wait for the active GE-Proton update to finish first".into());
+            return;
+        }
+        match uninstall_custom_proton_runtime(&name) {
+            Ok(()) => {
+                self.available_runtimes = discover_proton_runtimes();
+                let fallback = self
+                    .available_runtimes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "Steam Default".into());
+                let mut migrated = 0usize;
+                let mut overrides_changed = false;
+                for g in &mut self.games {
+                    if g.runtime == name {
+                        g.runtime = if g.is_native_linux {
+                            "Native Linux".into()
+                        } else {
+                            fallback.clone()
+                        };
+                        migrated += 1;
+                    }
+                }
+                for (appid, ov) in &mut self.overrides {
+                    if ov.runtime.as_deref() == Some(name.as_str()) {
+                        ov.runtime = Some(fallback.clone());
+                        overrides_changed = true;
+                        let _ = write_steam_compat_tool(*appid, &fallback);
+                    }
+                }
+                if overrides_changed {
+                    save_user_overrides(&self.overrides);
+                }
+                let msg = if migrated > 0 {
+                    format!("✓ Uninstalled {name} (migrated {migrated} game(s) → {fallback})")
+                } else {
+                    format!("✓ Uninstalled {name} from compatibilitytools.d/")
+                };
+                self.proton_status_msg = Some((msg.clone(), false));
+                self.toast(msg);
+            }
+            Err(e) => {
+                let msg = format!("✗ {e}");
+                self.proton_status_msg = Some((msg.clone(), true));
+                self.toast(msg);
+            }
+        }
+    }
+
+    /// Apply the recommended Proton runtime for the currently selected game (or trigger GE-Proton install if missing).
+    pub fn apply_recommended_proton(&mut self) {
+        let Some(rec) = self.selected_game().recommended_proton.clone() else {
+            return;
+        };
+        if rec.preferred_runtime.starts_with("GE-Proton (Latest)") {
+            self.trigger_ge_proton_update();
+            return;
+        }
+        self.set_proton_version(rec.preferred_runtime);
+    }
+
+    /// Reconcile mutually dependent toggles (Display Path -> HDR Path -> Gamescope/MangoHud/Wayland)
+    /// and rebuild the structured top-to-bottom wizard steps & filtered utilities live.
+    fn rebuild_wizard_dependent_flow(wiz: &mut LaunchWizardState, sys: &SystemLaunchProfile) {
+        reconcile_dependent_toggles(&mut wiz.draft_toggles, sys);
+        wiz.steps = build_structured_wizard_steps(
+            &wiz.raw_suggestions,
+            wiz.goal,
+            sys,
+            wiz.is_native_linux,
+            &wiz.draft_toggles,
+        );
+        let has_display_step = wiz.steps.iter().any(|st| {
+            matches!(
+                st,
+                WizardStep::Choice {
+                    group: ExclusiveGroup::DisplayBackend,
+                    ..
+                }
+            )
+        });
+        let has_hdr_step = wiz.steps.iter().any(|st| {
+            matches!(
+                st,
+                WizardStep::Choice {
+                    group: ExclusiveGroup::HdrMode,
+                    ..
+                }
+            )
+        });
+        wiz.utilities = filter_utilities_for_draft(
+            sys.optional_utilities(wiz.is_native_linux, wiz.goal),
+            &wiz.draft_toggles,
+            has_display_step,
+            has_hdr_step,
+        );
+        // Keep Gamescope text input synced if Gamescope was modified by HDR reconciliation
+        if let Some(gs) = wiz
+            .draft_toggles
+            .iter()
+            .find(|t| t.id == "wrap:gamescope" && t.enabled)
+        {
+            if wiz.gamescope_input.text.trim() != gs.raw_token.trim() {
+                wiz.gamescope_input = TextEdit::new(&gs.raw_token);
             }
         }
     }
@@ -4169,21 +4697,8 @@ impl AppState {
             return;
         }
         wiz.goal = goal;
-        wiz.utilities = sys.optional_utilities(wiz.is_native_linux, goal);
-        // Update default gamescope suggestion only if gamescope isn't already enabled by the user
-        let gs_active = wiz
-            .draft_toggles
-            .iter()
-            .any(|t| t.id == "wrap:gamescope" && t.enabled);
-        if !gs_active {
-            if let Some(u) = wiz.utilities.iter().find(|u| u.id == "wrap:gamescope") {
-                wiz.gamescope_input = TextEdit::new(&u.default_token);
-            }
-        }
         if wiz.phase != WizardPhase::Loading {
-            wiz.steps =
-                build_wizard_steps(&wiz.raw_suggestions, goal, &sys, wiz.is_native_linux);
-            prune_redundant_wizard_steps(&mut wiz.steps, &wiz.draft_toggles);
+            Self::rebuild_wizard_dependent_flow(wiz, &sys);
             if wiz.steps.is_empty() {
                 wiz.phase = WizardPhase::Utilities;
                 wiz.step_idx = 0;
@@ -4193,6 +4708,8 @@ impl AppState {
                 }
                 Self::sync_wizard_step_input(wiz);
             }
+        } else {
+            wiz.utilities = sys.optional_utilities(wiz.is_native_linux, goal);
         }
     }
 
@@ -4276,8 +4793,10 @@ impl AppState {
         }
     }
 
-    /// Select an option (or `None` for Keep Default) on a `WizardStep::Choice` card, immediately updating the live preview.
+    /// Select an option (or `None` for Keep Default) on a `WizardStep::Choice` card, immediately updating
+    /// dependent downstream steps (e.g. Display Path -> HDR Path & Utilities) and the live preview.
     pub fn wizard_select_choice(&mut self, opt_idx: Option<usize>) {
+        let sys = self.sys_launch_profile.clone();
         let Some(wiz) = &mut self.launch_wizard else {
             return;
         };
@@ -4310,9 +4829,15 @@ impl AppState {
                 }
             }
         }
+        Self::rebuild_wizard_dependent_flow(wiz, &sys);
+        if wiz.step_idx >= wiz.steps.len() && !wiz.steps.is_empty() {
+            wiz.step_idx = wiz.steps.len() - 1;
+        }
+        Self::sync_wizard_step_input(wiz);
     }
 
     pub fn wizard_enable_current_and_next(&mut self) {
+        let sys = self.sys_launch_profile.clone();
         let Some(wiz) = &mut self.launch_wizard else {
             return;
         };
@@ -4356,6 +4881,7 @@ impl AppState {
                 }
             }
         }
+        Self::rebuild_wizard_dependent_flow(wiz, &sys);
         if wiz.step_idx + 1 < wiz.steps.len() {
             wiz.step_idx += 1;
             Self::sync_wizard_step_input(wiz);
@@ -4432,6 +4958,8 @@ impl AppState {
                 apply_exclusive_group_to_toggles(&mut wiz.draft_toggles, &u.id, g);
             }
         }
+        let sys = self.sys_launch_profile.clone();
+        Self::rebuild_wizard_dependent_flow(wiz, &sys);
     }
 
     pub fn wizard_sync_gamescope_input(&mut self) {
@@ -4668,6 +5196,79 @@ impl AppState {
         });
     }
 
+    /// Launch `winetricks --gui` inside the selected game's Proton prefix (zero Steam/protontricks dependency).
+    pub fn run_winetricks_in_selected_prefix(&mut self) {
+        let g = self.selected_game().clone();
+        let compat_dir = if g.saves_path.ends_with("/pfx") {
+            PathBuf::from(g.saves_path.trim_end_matches("/pfx"))
+        } else if g.is_non_steam {
+            steam_root()
+                .join("steamapps/compatdata")
+                .join(g.appid.to_string())
+        } else {
+            PathBuf::from(&g.saves_path)
+        };
+        match launch_winetricks_in_prefix(&compat_dir, &g.runtime) {
+            Ok(()) => self.toast(format!("Opened Winetricks for {}", g.title)),
+            Err(e) => self.toast(e),
+        }
+    }
+
+    /// Sync the currently selected Vapor Non-Steam game into Steam's binary `shortcuts.vdf`
+    /// (so Valve's Steam client and `protontricks` both discover it).
+    pub fn sync_selected_non_steam_to_steam(&mut self) {
+        let idx = self.selected_idx;
+        let Some(g) = self.games.get(idx).cloned() else {
+            return;
+        };
+        if !g.is_non_steam {
+            return;
+        }
+        let Some(uid) = self.active_account().map(|a| a.account_id32) else {
+            self.toast("No Steam account linked — cannot write shortcuts.vdf".into());
+            return;
+        };
+        let exe_path = g
+            .non_steam_exe
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(&g.game_path));
+        let start_dir = PathBuf::from(&g.game_path);
+        let compat_data_path = if g.saves_path.ends_with("/pfx") {
+            PathBuf::from(g.saves_path.trim_end_matches("/pfx"))
+        } else {
+            app_data_dir().join("prefixes").join(g.appid.to_string())
+        };
+        let entry = NonSteamGame {
+            id: g.appid,
+            title: g.title.clone(),
+            exe_path,
+            start_dir,
+            compat_data_path,
+            runtime: g.runtime.clone(),
+            launch_options: g.launch_options.clone(),
+            last_played: 0,
+            from_steam_shortcuts: false,
+        };
+        match sync_non_steam_to_shortcuts_vdf(uid, &entry) {
+            Ok(ShortcutSyncOutcome::Written) => {
+                if let Some(slot) = self.games.get_mut(idx) {
+                    slot.from_steam_shortcuts = true;
+                }
+                self.toast(format!(
+                    "Synced '{}' to Steam shortcuts.vdf & compatdata/{}",
+                    g.title, g.appid
+                ));
+            }
+            Ok(ShortcutSyncOutcome::DeferredSteamRunning) => {
+                self.toast(
+                    "Steam is currently running (would overwrite shortcuts.vdf on exit) — close Steam and click Sync to Steam again".into(),
+                );
+            }
+            Err(e) => self.toast(format!("shortcuts.vdf sync failed: {e}")),
+        }
+    }
+
     pub fn confirm_add_non_steam_game(&mut self, launch_now: bool) {
         let exe_str = self.add_game_exe.text.trim().to_string();
         if exe_str.is_empty() {
@@ -4698,9 +5299,15 @@ impl AppState {
             .parent()
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        let compat_data_path = app_data_dir().join("prefixes").join(id.to_string());
+        let active_uid = self.active_account().map(|a| a.account_id32);
+        // Share Steam's compatdata/<id> namespace when a Steam install exists so protontricks works out of the box
+        let compat_data_path = if active_uid.is_some() && steam_root().is_dir() {
+            steam_root().join("steamapps/compatdata").join(id.to_string())
+        } else {
+            app_data_dir().join("prefixes").join(id.to_string())
+        };
 
-        let entry = NonSteamGame {
+        let mut entry = NonSteamGame {
             id,
             title: title.clone(),
             exe_path: exe_path.clone(),
@@ -4717,6 +5324,21 @@ impl AppState {
         stored.push(entry.clone());
         save_custom_non_steam_games(&stored);
 
+        let sync_note = if let Some(uid) = active_uid {
+            match sync_non_steam_to_shortcuts_vdf(uid, &entry) {
+                Ok(ShortcutSyncOutcome::Written) => {
+                    entry.from_steam_shortcuts = true;
+                    " · synced to Steam shortcuts.vdf"
+                }
+                Ok(ShortcutSyncOutcome::DeferredSteamRunning) => {
+                    " · close Steam & click Sync to Steam to write shortcuts.vdf"
+                }
+                Err(_) => "",
+            }
+        } else {
+            ""
+        };
+
         let seed = (self.games.len() + 1) as u32;
         let built = build_non_steam_game_entry(
             entry,
@@ -4729,7 +5351,7 @@ impl AppState {
         self.games.insert(0, built);
         self.add_game_modal_open = false;
         self.select_game(0);
-        self.toast(format!("Added Non-Steam game: {title} ({runtime})"));
+        self.toast(format!("Added Non-Steam game: {title} ({runtime}){sync_note}"));
         if launch_now {
             self.launch_game(0, false);
         }
@@ -4874,6 +5496,28 @@ impl AppState {
                 }
                 if let Some(ref dc) = upd.meta.deck_compat {
                     Self::apply_deck_compat_to_game(g, dc);
+                }
+                if matches!(g.engine_mode, EngineMode::ShimZeroMb) {
+                    if let Some(reason) = store_meta_shim_block_reason(
+                        upd.meta.drm_notice.as_deref(),
+                        upd.meta.is_online_only,
+                    ) {
+                        g.engine_mode = EngineMode::SteamStubRequired { reason };
+                    }
+                }
+                if !g.is_native_linux {
+                    let install_p = if !g.game_path.is_empty() {
+                        Some(std::path::Path::new(g.game_path.as_str()))
+                    } else {
+                        None
+                    };
+                    g.recommended_proton = recommend_best_proton(
+                        g.is_native_linux,
+                        upd.meta.deck_compat.as_ref(),
+                        &upd.meta.protonfix_advisories,
+                        install_p,
+                        &self.available_runtimes,
+                    );
                 }
                 if !upd.meta.workshop_items.is_empty() {
                     for wm in &upd.meta.workshop_items {
@@ -5024,6 +5668,103 @@ impl AppState {
             if self.launch_wizard.as_ref().is_some_and(|w| w.appid == appid) {
                 self.hydrate_launch_wizard_sync(quirks);
                 changed = true;
+            }
+        }
+
+        // 1b2b. Drain GE-Proton release check, live progress & in-place upgrade completions
+        while let Ok(msg) = self.proton_update_rx.try_recv() {
+            match msg {
+                ProtonUpdateMsg::LatestChecked(rel) => {
+                    if rel.is_none() && self.proton_status_msg.as_ref().is_some_and(|(m, _)| m.contains("Checking GitHub")) {
+                        self.proton_status_msg = Some((
+                            "✗ Could not reach GitHub Releases API for GE-Proton".into(),
+                            true,
+                        ));
+                    } else if let Some(ref r) = rel {
+                        if self.proton_status_msg.as_ref().is_some_and(|(m, _)| m.contains("Checking GitHub")) {
+                            if is_proton_runtime_installed(&r.tag, &self.available_runtimes) {
+                                self.proton_status_msg = Some((
+                                    format!("✓ {} is already the latest GE-Proton release", r.tag),
+                                    false,
+                                ));
+                            } else {
+                                self.proton_status_msg = Some((
+                                    format!("Latest GE-Proton available: {} — click Update to install", r.tag),
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                    self.latest_ge_proton = rel;
+                    changed = true;
+                }
+                ProtonUpdateMsg::Progress(step) => {
+                    self.proton_status_msg = Some((step, false));
+                    changed = true;
+                }
+                ProtonUpdateMsg::Installed(res) => {
+                    self.proton_update_busy = false;
+                    match res {
+                        Ok(outcome) => {
+                            self.available_runtimes = discover_proton_runtimes();
+                            // Migrate games & saved overrides from replaced GE-Proton builds onto the new version
+                            let mut migrated_games = 0usize;
+                            let mut overrides_changed = false;
+                            if !outcome.replaced.is_empty() {
+                                for g in &mut self.games {
+                                    if outcome.replaced.iter().any(|old| g.runtime == *old) {
+                                        g.runtime = outcome.installed_name.clone();
+                                        migrated_games += 1;
+                                    }
+                                    if let Some(ref mut rec) = g.recommended_proton {
+                                        if outcome.replaced.iter().any(|old| rec.preferred_runtime == *old) {
+                                            rec.preferred_runtime = outcome.installed_name.clone();
+                                        }
+                                    }
+                                }
+                                for (appid, ov) in &mut self.overrides {
+                                    if let Some(ref rt) = ov.runtime {
+                                        if outcome.replaced.iter().any(|old| old == rt) {
+                                            ov.runtime = Some(outcome.installed_name.clone());
+                                            overrides_changed = true;
+                                            let _ = write_steam_compat_tool(*appid, &outcome.installed_name);
+                                        }
+                                    }
+                                }
+                                if overrides_changed {
+                                    save_user_overrides(&self.overrides);
+                                }
+                            }
+                            let msg = if !outcome.replaced.is_empty() {
+                                let from = outcome.replaced.join(", ");
+                                if migrated_games > 0 {
+                                    format!(
+                                        "✓ Updated {from} → {} (old build removed, {migrated_games} game(s) migrated)",
+                                        outcome.installed_name
+                                    )
+                                } else {
+                                    format!(
+                                        "✓ Updated {from} → {} (old build removed)",
+                                        outcome.installed_name
+                                    )
+                                }
+                            } else {
+                                format!(
+                                    "✓ Installed {} into compatibilitytools.d/",
+                                    outcome.installed_name
+                                )
+                            };
+                            self.proton_status_msg = Some((msg.clone(), false));
+                            self.status_toast = Some((msg, t + 6.0));
+                        }
+                        Err(e) => {
+                            let msg = format!("✗ GE-Proton update failed: {e}");
+                            self.proton_status_msg = Some((msg.clone(), true));
+                            self.status_toast = Some((msg, t + 6.5));
+                        }
+                    }
+                    changed = true;
+                }
             }
         }
 
@@ -5308,7 +6049,15 @@ impl AppState {
                 }
 
                 // 0 MB Shim lifecycle closure: track local playtime, merge Goldberg achievements,
+                // learn empirically whether 0 MB Shim succeeds or fails DRM/SteamAPI checks,
                 // offer 1-click Cloud push, and auto-trigger 10-second crash autopsy if it died early!
+                let mut shim_auto_blocked = false;
+                let crash_tail = if elapsed_secs < 20.0 && !cfg!(test) {
+                    read_game_crash_log_tail(appid, 25)
+                } else {
+                    None
+                };
+
                 if let Some(gidx) = self.games.iter().position(|g| g.appid == appid) {
                     if elapsed_secs >= 30.0 {
                         self.games[gidx].hours_played += (elapsed_secs / 3600.0) as f32;
@@ -5316,6 +6065,28 @@ impl AppState {
                     }
                     if ran_with_shim {
                         self.merge_goldberg_achievements_for_game(gidx);
+                        if elapsed_secs >= 60.0 && !self.games[gidx].is_non_steam {
+                            let entry = self.overrides.entry(appid).or_default();
+                            if entry.shim_compat.as_deref() != Some("verified") {
+                                entry.shim_compat = Some("verified".into());
+                                save_user_overrides(&self.overrides);
+                            }
+                        } else if !self.games[gidx].is_non_steam
+                            && matches!(self.games[gidx].engine_mode, EngineMode::ShimZeroMb)
+                            && (elapsed_secs < 6.0
+                                || (elapsed_secs < 15.0
+                                    && crash_tail
+                                        .as_deref()
+                                        .is_some_and(log_indicates_shim_drm_failure)))
+                        {
+                            self.games[gidx].engine_mode = EngineMode::SteamStubRequired {
+                                reason: "0 MB Shim failed at launch — auto-switched to Official Steam",
+                            };
+                            let entry = self.overrides.entry(appid).or_default();
+                            entry.shim_compat = Some("blocked".into());
+                            save_user_overrides(&self.overrides);
+                            shim_auto_blocked = true;
+                        }
                         if elapsed_secs >= 15.0
                             && matches!(self.games[gidx].cloud_status, CloudStatus::Synced)
                         {
@@ -5324,16 +6095,16 @@ impl AppState {
                     }
                 }
 
-                if elapsed_secs < 20.0 && !cfg!(test) {
-                    if let Some(tail) = read_game_crash_log_tail(appid, 25) {
-                        self.crash_autopsy = Some((appid, title.clone(), tail));
-                    }
+                if let Some(tail) = crash_tail {
+                    self.crash_autopsy = Some((appid, title.clone(), tail));
                 }
 
-                self.status_toast = Some((
-                    format!("{title} exited — Steam closed & VRAM reclaimed"),
-                    t + 3.8,
-                ));
+                let toast_msg = if shim_auto_blocked {
+                    format!("{title} failed under 0 MB Shim — default switched to Play (Steam)")
+                } else {
+                    format!("{title} exited — Steam closed & VRAM reclaimed")
+                };
+                self.status_toast = Some((toast_msg, t + 4.5));
                 changed = true;
             }
         }
@@ -5426,6 +6197,33 @@ impl AppState {
                 self.active_shader_mb = smb;
                 changed = true;
             }
+        }
+
+        // 1f0. Drain async mod archive extraction preview (opens Interactive Mod Archive Installer modal)
+        while let Ok(res) = self.mod_preview_rx.try_recv() {
+            self.mod_install_busy = false;
+            match res {
+                Ok(preview) => {
+                    if let Some(old) = self.mod_archive_modal.take() {
+                        let _ = fs::remove_dir_all(&old.preview.tmp_dir);
+                    }
+                    let mod_name = TextEdit::new(&preview.default_mod_name);
+                    let target_key = preview.suggested_target_key.clone();
+                    self.mod_archive_modal = Some(ModArchiveModalState {
+                        preview,
+                        mod_name,
+                        target_key,
+                        custom_dir: TextEdit::new(""),
+                        strip_folder: None,
+                        file_filter: TextEdit::new(""),
+                    });
+                }
+                Err(e) if !e.is_empty() => {
+                    self.status_toast = Some((format!("Could not read archive: {e}"), t + 4.5));
+                }
+                Err(_) => {}
+            }
+            changed = true;
         }
 
         // 1f. Drain async staged mod archive install results
@@ -5552,6 +6350,13 @@ impl AppState {
         // 1h. Drain async native executable picker (Add Non-Steam Game OR Run EXE in Prefix)
         while let Ok(res) = self.exe_browse_rx.try_recv() {
             match res {
+                ExeBrowseResult::ModArchiveCustomDir(dir) => {
+                    if let Some(ref mut m) = self.mod_archive_modal {
+                        m.custom_dir = TextEdit::new(dir.to_string_lossy().into_owned());
+                        m.target_key = "__custom__".into();
+                    }
+                    changed = true;
+                }
                 ExeBrowseResult::AddGameExe(path) => {
                     let s = path.to_string_lossy().into_owned();
                     self.add_game_exe = TextEdit::new(&s);
@@ -5784,7 +6589,17 @@ fn build_real_library(
     if cfg!(test) {
         return Vec::new();
     }
-    let manifests = scan_installed_manifests();
+    // Run heavy disk scans concurrently (manifests + AWACY JSON + multi-MB binary appinfo.vdf)
+    let (manifests, awacy_map, dlc_catalog) = std::thread::scope(|s| {
+        let h_mf = s.spawn(scan_installed_manifests);
+        let h_awacy = s.spawn(load_awacy_anticheat_map);
+        let h_dlc = s.spawn(load_appinfo_dlc_catalog);
+        (
+            h_mf.join().unwrap_or_default(),
+            h_awacy.join().unwrap_or_default(),
+            h_dlc.join().unwrap_or_default(),
+        )
+    });
     let primary_acc = accounts.get(primary_idx).or_else(|| accounts.first());
     let primary_sid64 = primary_acc.map(|a| a.steamid64);
 
@@ -5843,231 +6658,102 @@ fn build_real_library(
         .and_then(|sid| per_acc_configs.get(&sid))
         .cloned()
         .unwrap_or_else(|| load_local_app_configs(primary_acc.map(|a| a.account_id32)));
-    let awacy_map = load_awacy_anticheat_map();
-    let dlc_catalog = load_appinfo_dlc_catalog();
     let default_proton = available_runtimes
         .first()
         .cloned()
         .unwrap_or_else(|| "Steam Default".to_string());
 
-    let mut installed_ids = HashSet::with_capacity(manifests.len());
+    let mut installed_ids: HashSet<u32> = manifests.iter().map(|mf| mf.appid).collect();
     let mut entries = Vec::with_capacity(manifests.len() + total_catalog_len);
 
-    // 1. Installed games (resolve owning account: Primary wins if owned, else matching alt via LastOwner/catalog)
-    for (idx, mf) in manifests.into_iter().enumerate() {
-        let appid = mf.appid;
-        installed_ids.insert(appid);
+    // 1. Installed games (parallelized across bounded worker threads via std::thread::scope
+    //    so PE/DRM/mod/achievement/cloud disk scans finish ~4-6x faster while preserving order)
+    let indexed_manifests: Vec<(usize, _)> = manifests.into_iter().enumerate().collect();
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 6);
+    let chunk_size = indexed_manifests.len().div_ceil(worker_count).max(1);
 
-        let owner_acc: Option<&SteamAccount> = if let Some(p_sid) = primary_sid64 {
-            let primary_owns = per_acc_owned_ids
-                .get(&p_sid)
-                .map(|s| s.contains(&appid))
-                .unwrap_or(false)
-                || mf.last_owner_sid64 == Some(p_sid);
-            if primary_owns {
-                primary_acc
-            } else if let Some(last_sid) = mf.last_owner_sid64 {
-                accounts
-                    .iter()
-                    .find(|a| a.steamid64 == last_sid)
-                    .or(primary_acc)
-            } else {
-                accounts
-                    .iter()
-                    .find(|a| {
-                        a.steamid64 != p_sid
-                            && per_acc_owned_ids
-                                .get(&a.steamid64)
-                                .map(|s| s.contains(&appid))
-                                .unwrap_or(false)
-                    })
-                    .or(primary_acc)
+    let per_acc_configs_ref = &per_acc_configs;
+    let per_acc_owned_ids_ref = &per_acc_owned_ids;
+    let primary_configs_ref = &primary_configs;
+    let awacy_map_ref = &awacy_map;
+    let dlc_catalog_ref = &dlc_catalog;
+    let default_proton_ref = &default_proton;
+
+    let mut built_installed: Vec<(usize, GameEntry)> = if indexed_manifests.len() <= 2 {
+        let mut out = Vec::with_capacity(indexed_manifests.len());
+        for (idx, mf) in indexed_manifests {
+            let entry = build_installed_game_entry(
+                idx,
+                mf,
+                accounts,
+                primary_acc,
+                primary_sid64,
+                per_acc_configs_ref,
+                per_acc_owned_ids_ref,
+                primary_configs_ref,
+                overrides,
+                custom_mod_roots,
+                awacy_map_ref,
+                dlc_catalog_ref,
+                owned_package_appids,
+                default_proton_ref,
+            );
+            out.push((idx, entry));
+        }
+        out
+    } else {
+        let mut chunks: Vec<Vec<(usize, crate::steam::InstalledManifest)>> = Vec::new();
+        let mut iter = indexed_manifests.into_iter();
+        loop {
+            let batch: Vec<_> = iter.by_ref().take(chunk_size).collect();
+            if batch.is_empty() {
+                break;
             }
-        } else {
-            None
-        };
-        let is_alt_owned = match (owner_acc, primary_sid64) {
-            (Some(o), Some(p_sid)) => o.steamid64 != p_sid,
-            _ => false,
-        };
-        let owner_uid32 = owner_acc.map(|a| a.account_id32);
-        let cfg = owner_acc
-            .and_then(|o| per_acc_configs.get(&o.steamid64))
-            .and_then(|m| m.get(&appid))
-            .or_else(|| primary_configs.get(&appid));
-        let ov = overrides.get(&appid);
-
-        let insp = inspect_install_binary_and_ac(appid, &mf.name, &mf.install_path, &awacy_map);
-        let is_native = insp.is_native;
-        let engine_mode = if let Some(reason) = insp.steamstub_drm {
-            EngineMode::SteamStubRequired { reason }
-        } else if let Some(reason) = insp.anticheat {
-            EngineMode::AntiCheatOptionalOffline { reason }
-        } else {
-            EngineMode::ShimZeroMb
-        };
-
-        let runtime = ov
-            .and_then(|o| o.runtime.clone())
-            .or_else(|| cfg.and_then(|c| c.compat_tool.clone()))
-            .unwrap_or_else(|| {
-                if is_native {
-                    "Native Linux".to_string()
-                } else {
-                    default_proton.clone()
+            chunks.push(batch);
+        }
+        std::thread::scope(|s| {
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .map(|batch| {
+                    s.spawn(move || {
+                        let mut local = Vec::with_capacity(batch.len());
+                        for (idx, mf) in batch {
+                            let entry = build_installed_game_entry(
+                                idx,
+                                mf,
+                                accounts,
+                                primary_acc,
+                                primary_sid64,
+                                per_acc_configs_ref,
+                                per_acc_owned_ids_ref,
+                                primary_configs_ref,
+                                overrides,
+                                custom_mod_roots,
+                                awacy_map_ref,
+                                dlc_catalog_ref,
+                                owned_package_appids,
+                                default_proton_ref,
+                            );
+                            local.push((idx, entry));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            let mut merged = Vec::new();
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    merged.extend(part);
                 }
-            });
-
-        let launch_options = ov
-            .and_then(|o| o.launch_options.clone())
-            .or_else(|| cfg.map(|c| c.launch_options.clone()))
-            .unwrap_or_default();
-
-        let install_state =
-            if (mf.state_flags & 2) != 0 || mf.bytes_to_download > mf.bytes_downloaded {
-                let rem_mb = ((mf.bytes_to_download.saturating_sub(mf.bytes_downloaded))
-                    / (1024 * 1024))
-                    .max(120) as u32;
-                InstallState::UpdateRequired { update_mb: rem_mb }
-            } else {
-                InstallState::Playable
-            };
-
-        let storage_gb = (mf.size_on_disk as f64 / 1_073_741_824.0) as f32;
-        let hours_played = cfg.map(|c| c.playtime_mins as f32 / 60.0).unwrap_or(0.0);
-        let last_played = format_relative_timestamp(mf.last_played);
-
-        let game_path_str = mf.install_path.to_string_lossy().into_owned();
-        let saves_path_str = if is_native {
-            format!("~/.local/share/{}", mf.install_dir_name)
-        } else {
-            format!(
-                "{}/steamapps/compatdata/{}/pfx",
-                mf.library_root.to_string_lossy(),
-                appid
-            )
-        };
-        let custom_dirs = custom_mod_roots
-            .get(&appid)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let mod_layout = resolve_game_mod_layout(
-            appid,
-            &mf.install_path,
-            ov.and_then(|o| o.mods_dir.as_deref()),
-            custom_dirs,
-        );
-        let mods_dir = mod_layout
-            .roots
-            .first()
-            .map(|r| r.abs_path.to_string_lossy().into_owned())
-            .unwrap_or_else(|| format!("{game_path_str}/mods"));
-        let local_mods = scan_game_local_mods(appid, &mf.install_path, &mod_layout);
-
-        let raw_achs = load_local_achievements(appid, owner_uid32);
-        let achievements: Vec<Achievement> = raw_achs
-            .into_iter()
-            .enumerate()
-            .map(|(i, r)| {
-                let id = (i + 1) as u32;
-                Achievement {
-                    id,
-                    internal_name: r.internal_name,
-                    title: r.title,
-                    desc: r.desc,
-                    unlocked: r.unlocked,
-                    rarity_pct: r.rarity_pct,
-                    icon_hash: r.icon_hash,
-                    icon_gray_hash: r.icon_gray_hash,
-                    emblem: None,
-                }
-            })
-            .collect();
-
-        let cloud_report = inspect_steam_cloud_and_saves(
-            appid,
-            owner_uid32,
-            &mf.install_path,
-            &saves_path_str,
-            is_native,
-        );
-        let cloud_status = CloudStatus::from_raw(&cloud_report.state);
-        let cloud_detail = cloud_report.detail_note;
-
-        let cached = fetch_cached_meta_only(appid);
-        let hltb_hours = fetch_cached_hltb_only(appid);
-        let workshop_dir = mf
-            .library_root
-            .join("steamapps/workshop/content")
-            .join(appid.to_string());
-        let workshop_supported = cached.has_workshop.unwrap_or_else(|| workshop_dir.is_dir());
-        let workshop_mods = scan_subscribed_workshop_items(appid, &workshop_dir);
-        let manifest_path = mf
-            .library_root
-            .join(format!("steamapps/appmanifest_{appid}.acf"));
-        let disabled_dlcs = read_disabled_dlcs_for_app(&manifest_path);
-        let mut dlcs: Vec<GameDlcEntry> = dlc_catalog
-            .game_dlcs
-            .get(&appid)
-            .into_iter()
-            .flatten()
-            .filter(|dlc_id| owned_package_appids.contains(dlc_id))
-            .map(|&dlc_id| GameDlcEntry {
-                appid: dlc_id,
-                name: dlc_catalog
-                    .dlc_names
-                    .get(&dlc_id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("DLC {dlc_id}")),
-                enabled: !disabled_dlcs.contains(&dlc_id),
-            })
-            .collect();
-        dlcs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-
-        let seed = (idx as u32) + 1;
-        let palette = make_fallback_palette(default_seed_colors(seed));
-
-        entries.push(GameEntry {
-            appid,
-            title: mf.name,
-            developer: cached.developer,
-            release_year: cached.release_year,
-            is_native_linux: is_native,
-            install_state,
-            storage_gb,
-            last_played,
-            hours_played,
-            cloud_status,
-            cloud_detail,
-            runtime,
-            engine_mode,
-            launch_toggles: parse_launch_tokens(&launch_options),
-            launch_options,
-            install_dir_name: mf.install_dir_name,
-            game_path: game_path_str,
-            saves_path: saves_path_str,
-            mods_dir,
-            mod_engine_hint: mod_layout.engine_hint,
-            mod_roots: mod_layout.roots,
-            description: cached.short_desc.unwrap_or_else(|| {
-                "Installed locally in Steam library. Synopsis, live players, and global achievement rarity sync automatically on selection.".into()
-            }),
-            live_players: cached.live_players.unwrap_or(0),
-            hltb_hours,
-            achievements,
-            workshop_supported,
-            mods: workshop_mods,
-            local_mods,
-            dlcs,
-            owner_steamid64: owner_acc.map(|a| a.steamid64),
-            owner_persona: owner_acc.map(|a| a.persona_name.clone()),
-            is_alt_owned,
-            is_non_steam: false,
-            non_steam_exe: None,
-            from_steam_shortcuts: false,
-            palette,
-        });
-    }
+            }
+            merged
+        })
+    };
+    built_installed.sort_by_key(|(idx, _)| *idx);
+    entries.extend(built_installed.into_iter().map(|(_, e)| e));
 
     // 1b. Non-Steam Games (imported from Steam's `shortcuts.vdf` + custom entries in `non_steam.tsv`)
     let mut non_steam_list = load_custom_non_steam_games();
@@ -6195,6 +6881,7 @@ fn build_uninstalled_game_entry(
         is_non_steam: false,
         non_steam_exe: None,
         from_steam_shortcuts: false,
+        recommended_proton: None,
         palette,
     }
 }
@@ -6308,6 +6995,7 @@ fn build_non_steam_game_entry(
         is_non_steam: true,
         non_steam_exe: Some(ns.exe_path.to_string_lossy().into_owned()),
         from_steam_shortcuts: ns.from_steam_shortcuts,
+        recommended_proton: None,
         palette,
     }
 }
@@ -6321,12 +7009,255 @@ fn fetch_cached_hltb_only(appid: u32) -> Option<f32> {
     (h > 0.1).then_some(h)
 }
 
+fn build_installed_game_entry(
+    idx: usize,
+    mf: crate::steam::InstalledManifest,
+    accounts: &[SteamAccount],
+    primary_acc: Option<&SteamAccount>,
+    primary_sid64: Option<u64>,
+    per_acc_configs: &HashMap<u64, HashMap<u32, crate::steam::LocalAppConfig>>,
+    per_acc_owned_ids: &HashMap<u64, HashSet<u32>>,
+    primary_configs: &HashMap<u32, crate::steam::LocalAppConfig>,
+    overrides: &HashMap<u32, UserGameOverride>,
+    custom_mod_roots: &HashMap<u32, Vec<(String, String)>>,
+    awacy_map: &HashMap<String, String>,
+    dlc_catalog: &crate::steam::AppInfoDlcCatalog,
+    owned_package_appids: &HashSet<u32>,
+    default_proton: &str,
+) -> GameEntry {
+    let appid = mf.appid;
+
+    let owner_acc: Option<&SteamAccount> = if let Some(p_sid) = primary_sid64 {
+        let primary_owns = per_acc_owned_ids
+            .get(&p_sid)
+            .map(|s| s.contains(&appid))
+            .unwrap_or(false)
+            || mf.last_owner_sid64 == Some(p_sid);
+        if primary_owns {
+            primary_acc
+        } else if let Some(last_sid) = mf.last_owner_sid64 {
+            accounts
+                .iter()
+                .find(|a| a.steamid64 == last_sid)
+                .or(primary_acc)
+        } else {
+            accounts
+                .iter()
+                .find(|a| {
+                    a.steamid64 != p_sid
+                        && per_acc_owned_ids
+                            .get(&a.steamid64)
+                            .map(|s| s.contains(&appid))
+                            .unwrap_or(false)
+                })
+                .or(primary_acc)
+        }
+    } else {
+        None
+    };
+    let is_alt_owned = match (owner_acc, primary_sid64) {
+        (Some(o), Some(p_sid)) => o.steamid64 != p_sid,
+        _ => false,
+    };
+    let owner_uid32 = owner_acc.map(|a| a.account_id32);
+    let cfg = owner_acc
+        .and_then(|o| per_acc_configs.get(&o.steamid64))
+        .and_then(|m| m.get(&appid))
+        .or_else(|| primary_configs.get(&appid));
+    let ov = overrides.get(&appid);
+
+    let insp = inspect_install_binary_and_ac(appid, &mf.name, &mf.install_path, awacy_map);
+    let is_native = insp.is_native;
+    let cached = fetch_cached_meta_only(appid);
+    let engine_mode = if ov.and_then(|o| o.shim_compat.as_deref()) == Some("blocked") {
+        EngineMode::SteamStubRequired {
+            reason: "0 MB Shim failed previously — using Official Steam",
+        }
+    } else if let Some(reason) = insp.steamstub_drm {
+        EngineMode::SteamStubRequired { reason }
+    } else if let Some(reason) =
+        store_meta_shim_block_reason(cached.drm_notice.as_deref(), cached.is_online_only)
+    {
+        EngineMode::SteamStubRequired { reason }
+    } else if let Some(reason) = insp.anticheat {
+        EngineMode::AntiCheatOptionalOffline { reason }
+    } else {
+        EngineMode::ShimZeroMb
+    };
+
+    let runtime = ov
+        .and_then(|o| o.runtime.clone())
+        .or_else(|| cfg.and_then(|c| c.compat_tool.clone()))
+        .unwrap_or_else(|| {
+            if is_native {
+                "Native Linux".to_string()
+            } else {
+                default_proton.to_string()
+            }
+        });
+
+    let launch_options = ov
+        .and_then(|o| o.launch_options.clone())
+        .or_else(|| cfg.map(|c| c.launch_options.clone()))
+        .unwrap_or_default();
+
+    let install_state =
+        if (mf.state_flags & 2) != 0 || mf.bytes_to_download > mf.bytes_downloaded {
+            let rem_mb = ((mf.bytes_to_download.saturating_sub(mf.bytes_downloaded))
+                / (1024 * 1024))
+                .max(120) as u32;
+            InstallState::UpdateRequired { update_mb: rem_mb }
+        } else {
+            InstallState::Playable
+        };
+
+    let storage_gb = (mf.size_on_disk as f64 / 1_073_741_824.0) as f32;
+    let hours_played = cfg.map(|c| c.playtime_mins as f32 / 60.0).unwrap_or(0.0);
+    let last_played = format_relative_timestamp(mf.last_played);
+
+    let game_path_str = mf.install_path.to_string_lossy().into_owned();
+    let saves_path_str = if is_native {
+        format!("~/.local/share/{}", mf.install_dir_name)
+    } else {
+        format!(
+            "{}/steamapps/compatdata/{}/pfx",
+            mf.library_root.to_string_lossy(),
+            appid
+        )
+    };
+    let custom_dirs = custom_mod_roots
+        .get(&appid)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mod_layout = resolve_game_mod_layout(
+        appid,
+        &mf.install_path,
+        ov.and_then(|o| o.mods_dir.as_deref()),
+        custom_dirs,
+    );
+    let mods_dir = mod_layout
+        .roots
+        .first()
+        .map(|r| r.abs_path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("{game_path_str}/mods"));
+    let local_mods = scan_game_local_mods(appid, &mf.install_path, &mod_layout);
+
+    let raw_achs = load_local_achievements(appid, owner_uid32);
+    let achievements: Vec<Achievement> = raw_achs
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let id = (i + 1) as u32;
+            Achievement {
+                id,
+                internal_name: r.internal_name,
+                title: r.title,
+                desc: r.desc,
+                unlocked: r.unlocked,
+                rarity_pct: r.rarity_pct,
+                icon_hash: r.icon_hash,
+                icon_gray_hash: r.icon_gray_hash,
+                emblem: None,
+            }
+        })
+        .collect();
+
+    let cloud_report = inspect_steam_cloud_and_saves(
+        appid,
+        owner_uid32,
+        &mf.install_path,
+        &saves_path_str,
+        is_native,
+    );
+    let cloud_status = CloudStatus::from_raw(&cloud_report.state);
+    let cloud_detail = cloud_report.detail_note;
+
+    let hltb_hours = fetch_cached_hltb_only(appid);
+    let workshop_dir = mf
+        .library_root
+        .join("steamapps/workshop/content")
+        .join(appid.to_string());
+    let workshop_supported = cached.has_workshop.unwrap_or_else(|| workshop_dir.is_dir());
+    let workshop_mods = scan_subscribed_workshop_items(appid, &workshop_dir);
+    let manifest_path = mf
+        .library_root
+        .join(format!("steamapps/appmanifest_{appid}.acf"));
+    let disabled_dlcs = read_disabled_dlcs_for_app(&manifest_path);
+    let mut dlcs: Vec<GameDlcEntry> = dlc_catalog
+        .game_dlcs
+        .get(&appid)
+        .into_iter()
+        .flatten()
+        .filter(|dlc_id| owned_package_appids.contains(dlc_id))
+        .map(|&dlc_id| GameDlcEntry {
+            appid: dlc_id,
+            name: dlc_catalog
+                .dlc_names
+                .get(&dlc_id)
+                .cloned()
+                .unwrap_or_else(|| format!("DLC {dlc_id}")),
+            enabled: !disabled_dlcs.contains(&dlc_id),
+        })
+        .collect();
+    dlcs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+    let seed = (idx as u32) + 1;
+    let palette = make_fallback_palette(default_seed_colors(seed));
+
+    GameEntry {
+        appid,
+        title: mf.name,
+        developer: cached.developer,
+        release_year: cached.release_year,
+        is_native_linux: is_native,
+        install_state,
+        storage_gb,
+        last_played,
+        hours_played,
+        cloud_status,
+        cloud_detail,
+        runtime,
+        engine_mode,
+        launch_toggles: parse_launch_tokens(&launch_options),
+        launch_options,
+        install_dir_name: mf.install_dir_name,
+        game_path: game_path_str,
+        saves_path: saves_path_str,
+        mods_dir,
+        mod_engine_hint: mod_layout.engine_hint,
+        mod_roots: mod_layout.roots,
+        description: cached.short_desc.unwrap_or_else(|| {
+            "Installed locally in Steam library. Synopsis, live players, and global achievement rarity sync automatically on selection.".into()
+        }),
+        live_players: cached.live_players.unwrap_or(0),
+        hltb_hours,
+        achievements,
+        workshop_supported,
+        mods: workshop_mods,
+        local_mods,
+        dlcs,
+        owner_steamid64: owner_acc.map(|a| a.steamid64),
+        owner_persona: owner_acc.map(|a| a.persona_name.clone()),
+        is_alt_owned,
+        is_non_steam: false,
+        non_steam_exe: None,
+        from_steam_shortcuts: false,
+        recommended_proton: None,
+        palette,
+    }
+}
+
 fn fetch_cached_meta_only(appid: u32) -> CachedStoreMeta {
+    let (drm_notice, is_online_only) = read_cached_drm_meta(appid);
     let cache_file = crate::steam::app_cache_dir()
         .join("meta")
         .join(format!("{appid}.txt"));
     let Ok(cached) = fs::read_to_string(cache_file) else {
-        return CachedStoreMeta::default();
+        return CachedStoreMeta {
+            drm_notice,
+            is_online_only,
+            ..Default::default()
+        };
     };
     let mut lines = cached.lines();
     let developer = lines.next().filter(|s| !s.is_empty()).map(String::from);
@@ -6346,6 +7277,9 @@ fn fetch_cached_meta_only(appid: u32) -> CachedStoreMeta {
         workshop_items: Vec::new(),
         workshop_discover: Vec::new(),
         art_updated: false,
+        drm_notice,
+        is_online_only,
+        protonfix_advisories: Vec::new(),
     }
 }
 
@@ -6690,6 +7624,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             is_non_steam: false,
             non_steam_exe: None,
             from_steam_shortcuts: false,
+            recommended_proton: None,
             palette: pal1,
         },
         GameEntry {
@@ -6731,6 +7666,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             is_non_steam: false,
             non_steam_exe: None,
             from_steam_shortcuts: false,
+            recommended_proton: None,
             palette: pal2,
         },
         GameEntry {
@@ -6789,6 +7725,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             is_non_steam: false,
             non_steam_exe: None,
             from_steam_shortcuts: false,
+            recommended_proton: None,
             palette: pal3,
         },
     ]
@@ -7024,16 +7961,68 @@ fn spawn_store_art_worker(
         });
 }
 
-/// Single persistent network I/O worker (handles Library telemetry + Store API requests
-/// sequentially with zero per-click thread spawning or 64 MB glibc malloc arena bloat).
+/// Split persistent network I/O workers:
+/// - `vapor-lib-net-io`: Library telemetry & catalog sync (coalesces rapid scrolling)
+/// - `vapor-store-net-io`: Store frontpage, search, wishlist & dossiers (coalesces rapid game clicks)
+/// Eliminates head-of-line blocking between Library and Store pages while avoiding thread-spawn storms.
 fn spawn_net_io_worker(
     rx: Receiver<NetIoJob>,
     api_tx: Sender<TelemetryUpdate>,
     store_net_tx: Sender<StoreNetMsg>,
     waker: Arc<Mutex<Option<Waker>>>,
 ) {
+    let (lib_tx, lib_rx) = channel::<NetIoJob>();
+    let (store_tx, store_rx) = channel::<NetIoJob>();
+
+    // Lightweight router thread distributes jobs into Library vs Store lanes immediately
     let _ = std::thread::Builder::new()
-        .name("steam-net-io".into())
+        .name("vapor-net-router".into())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                match job {
+                    NetIoJob::Telemetry { .. } | NetIoJob::LibrarySync { .. } => {
+                        let _ = lib_tx.send(job);
+                    }
+                    _ => {
+                        let _ = store_tx.send(job);
+                    }
+                }
+            }
+        });
+
+    // Dedicated Library telemetry worker
+    let api_tx_lib = api_tx.clone();
+    let store_tx_lib = store_net_tx.clone();
+    let waker_lib = Arc::clone(&waker);
+    let _ = std::thread::Builder::new()
+        .name("vapor-lib-net-io".into())
+        .spawn(move || {
+            let wake_ui = || {
+                if let Ok(guard) = waker_lib.lock() {
+                    if let Some(ref w) = *guard {
+                        w();
+                    }
+                }
+            };
+            while let Ok(mut job) = lib_rx.recv() {
+                // Coalesce bursty Telemetry jobs during fast Library scrolling (keep latest!)
+                if matches!(job, NetIoJob::Telemetry { .. }) {
+                    while let Ok(next) = lib_rx.try_recv() {
+                        if matches!(next, NetIoJob::Telemetry { .. }) {
+                            job = next;
+                        } else {
+                            run_net_io_job(next, &api_tx_lib, &store_tx_lib, &wake_ui);
+                        }
+                    }
+                }
+                run_net_io_job(job, &api_tx_lib, &store_tx_lib, &wake_ui);
+                release_freed_heap_to_os();
+            }
+        });
+
+    // Dedicated Store worker (never blocked by Library telemetry)
+    let _ = std::thread::Builder::new()
+        .name("vapor-store-net-io".into())
         .spawn(move || {
             let wake_ui = || {
                 if let Ok(guard) = waker.lock() {
@@ -7042,14 +8031,21 @@ fn spawn_net_io_worker(
                     }
                 }
             };
-            while let Ok(mut job) = rx.recv() {
-                // Coalesce bursty Telemetry jobs during fast Library scrolling (keep latest!)
-                if matches!(job, NetIoJob::Telemetry { .. }) {
-                    while let Ok(next) = rx.try_recv() {
-                        if matches!(next, NetIoJob::Telemetry { .. }) {
+            while let Ok(mut job) = store_rx.recv() {
+                // Coalesce bursty Store Dossier or Search jobs when clicking quickly
+                if matches!(job, NetIoJob::StoreDossier { .. }) {
+                    while let Ok(next) = store_rx.try_recv() {
+                        if matches!(next, NetIoJob::StoreDossier { .. }) {
                             job = next;
                         } else {
-                            // Execute non-telemetry job immediately after draining
+                            run_net_io_job(next, &api_tx, &store_net_tx, &wake_ui);
+                        }
+                    }
+                } else if matches!(job, NetIoJob::StoreSearch { .. }) {
+                    while let Ok(next) = store_rx.try_recv() {
+                        if matches!(next, NetIoJob::StoreSearch { .. }) {
+                            job = next;
+                        } else {
                             run_net_io_job(next, &api_tx, &store_net_tx, &wake_ui);
                         }
                     }
