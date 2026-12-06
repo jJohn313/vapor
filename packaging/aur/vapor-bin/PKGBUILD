@@ -28,7 +28,7 @@ optdepends=(
 provides=('vapor')
 conflicts=('vapor' 'vapor-git')
 source=("vapor-v${pkgver}-x86_64.tar.gz::https://github.com/jJohn313/vapor/releases/download/v${pkgver}/vapor-v${pkgver}-x86_64.tar.gz")
-sha256sums=('09b5c809e6b14586a9c6e601d21155153ecb7fdb38f0400514c30979543ee897')
+sha256sums=('7dfabacc2553a7dcb42d7b21d58a1f18dd56d27f24e8fcec28bc8ccd1b4d3bbb')
 
 package() {
   cd "$srcdir/vapor-v${pkgver}-x86_64"
