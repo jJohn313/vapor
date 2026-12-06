@@ -82,6 +82,9 @@ No separate mod launcher needed. Toggle mods on or off with zero file copying (`
 <img src="docs/screenshots/cyberpunk_mods.png" alt="Cyberpunk 2077 Multi-Root Mod Manager in Vapor" width="100%"/>
 
 **Mod Crash Bisector — Narrow 1,645 mods down to the culprit in ~10 steps while keeping baseline frameworks pinned:**
+
+> **Status note:** The Mod Crash Bisector is stable and ready to use today, and is actively being refined for future updates (including community framework/dependency detection — see the [Public Roadmap](https://github.com/jJohn313/vapor/discussions/1)).
+
 <img src="docs/screenshots/mod_bisector.png" alt="Vapor Mod Crash Bisector on Cyberpunk 2077" width="100%"/>
 
 **Steam Workshop + Headless Sync — DayZ (`77` subscribed mods):**
