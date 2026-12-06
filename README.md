@@ -19,7 +19,7 @@
 | **Idle RAM Usage** | ~1 GB+ across Chromium/CEF background helpers | **~120 MB PSS (`175M` RSS in `btop`)**, **0 MB** background Steam |
 | **Offline Single-Player** | Must keep Steam running in the background | **0 MB direct launch** via user-provided Goldberg shim (`GseSavePath` shared saves) |
 | **Switching Accounts** | Re-enter Steam Guard / restart client | **One unified library** — silent auto-switch + Primary restore |
-| **Modding** | Workshop only (no local/Nexus folder manager) | **Built-in 4-layer mod manager** (Workshop + local archives + `.disabled/` toggles) |
+| **Modding** | Workshop only (no local/Nexus folder manager) | **Built-in 4-layer mod manager** (Workshop + interactive archive installer + `.disabled/` toggles + **Mod Crash Bisector**) |
 | **Store & Trailers** | Heavy embedded web browser | **Native GPU Store** + isolated `libmpv` trailers (checkout opens safely in your browser) |
 
 ---
@@ -73,8 +73,9 @@ Browse your installed and uninstalled games in a fast split view, or press `Ente
 
 No separate mod launcher needed. Toggle mods on or off with zero file copying (`archive` / `.disabled/`), drop `.zip` or `.7z` mod downloads straight into a game, or sync Steam Workshop subscriptions in one click:
 
-- **Works for non-Workshop & multi-folder games:** Automatically detects mod folders for Unreal, Unity, Creation Engine, RE Engine, REDengine 4, and custom paths.
-- **Safe hardlink staging:** Extracts downloaded archives into `~/.local/share/vapor/mod_staging/<appid>/` and toggles them cleanly without deleting files.
+- **Works for non-Workshop & multi-folder games:** Automatically detects mod folders for Unreal, Unity, Creation Engine, RE Engine, REDengine 4, and custom paths (with smooth virtualized scrolling for 1,600+ mod load orders).
+- **Interactive Archive Installer & Safe Staging:** Preview `.zip`, `.7z`, and `.rar` contents before extracting, auto-uncheck clutter (`README`/screenshots), unwrap variant folders, and stage cleanly via hardlinks under `~/.local/share/vapor/mod_staging/<appid>/`.
+- **Mod Crash Bisector (`Bisect Mods`):** Find a crashing mod in huge load orders in `⌈log₂(N)⌉` launches while pinning required baseline frameworks (`ArchiveXL`, `UE4SS`, `BepInEx`, `SKSE`, etc.), with crash-proof disk snapshots, pairwise conflict detection, and 1-click rollback.
 - **1-click `Sync Workshop`:** Wakes headless Steam in the background (auto-switching to the owning account if needed) and pulls subscribed items with live progress.
 
 **Multi-Root Local Mods — Cyberpunk 2077 (`1,645` mods across 6 REDengine 4 folders):**
@@ -85,11 +86,11 @@ No separate mod launcher needed. Toggle mods on or off with zero file copying (`
 
 ---
 
-## 04 // Guided Launch Options (No Guesswork)
+## 04 // Guided Launch Options & Proton Manager (No Guesswork)
 
-Click **`+ Guided Setup`** on any game and Vapor automatically checks your monitor (HDR, VRR, resolution, refresh rate), GPU, installed tools (`gamemoderun`, `gamescope`, `mangohud`), local mod loaders, `umu-protonfixes`, PCGamingWiki, ProtonDB, and Steam Deck reports — then builds clean, ready-to-run launch options based on your goal (`Balanced`, `Max FPS`, `Visuals & HDR`, `Low Power`, or `Stability`).
+Click **`+ Guided Setup`** on any game for a structured top-to-bottom walkthrough (Display Path → HDR Path → Game Fixes → Utilities). Vapor automatically inspects your monitor (HDR, VRR, resolution, refresh rate), GPU (including NVIDIA DLSS 4 / DRS overrides), Intel hybrid P-core layout, installed tools (`gamemoderun`, `gamescope`, `mangohud`), local mod loaders, `umu-protonfixes`, PCGamingWiki, ProtonDB, and Steam Deck reports — then assembles canonically ordered, Proton-verified launch options.
 
-> **Status note:** Dynamic Launch Options are functional and behave well across common engines and compositors, though edge cases and minor tweaks are still being refined.
+- **Built-in Proton-GE Auto-Updater & Recommender:** Checks for new `GE-Proton` releases, verifies host architecture (`x86_64` ELF) and SHA-512 checksums, upgrades in-place with automatic game migration, and recommends the best Proton runtime per game (including cutscene codec fixes).
 
 <img src="docs/screenshots/launch_wizard.png" alt="Vapor Dynamic Guided Launch Setup" width="100%"/>
 
@@ -108,7 +109,7 @@ Have games spread across more than one Steam account? Vapor merges them into one
 
 ## 06 // Non-Steam Games & Isolated Windows Prefixes
 
-Imports your existing Steam non-Steam shortcuts automatically, or lets you add any Linux binary or Windows `.exe` / `setup.exe` installer with its own isolated Proton prefix under `~/.local/share/vapor/prefixes/`, a `Run EXE in Prefix` helper for patches/mod installers, and automatic SteamGridDB artwork.
+Imports your existing Steam non-Steam shortcuts automatically and syncs new entries cleanly back to Steam's binary `shortcuts.vdf` (with a Steam-running race guard). Add any Linux binary or Windows `.exe` / `setup.exe` installer with its own isolated Proton prefix under `~/.local/share/vapor/prefixes/`, a `Run EXE in Prefix` helper, direct **`Winetricks`** prefix launch, and automatic SteamGridDB artwork.
 
 <img src="docs/screenshots/add_game_modal.png" alt="Vapor Add Non-Steam Game Modal" width="100%"/>
 
@@ -116,7 +117,7 @@ Imports your existing Steam non-Steam shortcuts automatically, or lets you add a
 
 ## 07 // Minimal Store, Real Perf Estimates & Trailers
 
-Explore Spotlight releases, Weekly Deals, and Live Pulse (`HIDE OWNED` keeps things you own out of the way), search the catalog with `/`, sync your Steam Wishlist, watch trailers inside the app via `libmpv`, and see estimated FPS scaled from Steam Deck benchmarks to your exact GPU and monitor resolution. *(Clicking buy opens Valve's checkout in your normal browser — Vapor never handles payment info or Steam passwords.)*
+Explore Spotlight releases, Weekly Deals, and Live Pulse (`HIDE OWNED` keeps things you own out of the way), search the catalog with `/`, sync your Steam Wishlist, open instant progressively-loaded game Dossiers, watch trailers inside the app via `libmpv`, and see dual-anchor FPS estimates calibrated from Steam Deck benchmarks and recommended desktop GPU specs for your exact rig and resolution. *(Clicking buy opens Valve's checkout in your normal browser — Vapor never handles payment info or Steam passwords.)*
 
 <img src="docs/screenshots/store_landing.png" alt="Vapor Store Landing" width="100%"/>
 
@@ -185,7 +186,8 @@ chmod 600 ~/.config/vapor/config.env
 | Tool | What It Unlocks | If Not Installed |
 | :--- | :--- | :--- |
 | `mpv` (`libmpv.so.2`) | Embedded Store video trailers | Opens trailer in browser |
-| `bsdtar` (`libarchive`), `unzip`, or `7z` | One-click mod archive extraction | Shows toast naming the missing extractor |
+| `bsdtar` (`libarchive`), `unzip`, or `7z` | Interactive mod archive preview & extraction | Shows toast naming the missing extractor |
+| `winetricks` | Direct `Winetricks` GUI for any Proton prefix | Optional (use `Run EXE in Prefix` instead) |
 | `zenity` or `kdialog` | Native file picker (`+ Add`, `Run EXE`, custom mod folders) | Manual path input |
 | `systemd` + `cgroup v2` + `zram` | ~560 MB `steamwebhelper` proactive RAM reclaim | Standard headless Steam |
 | `hyprctl` / `wlr-randr` / `kscreen-doctor` / `xrandr`, `nvidia-smi`, `steamcmd` | Monitor HDR/VRR telemetry & optional CLI Workshop downloads | Sensible defaults / CDP `Sync Workshop` |
