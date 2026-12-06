@@ -54,7 +54,8 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     cargo build --release --locked --manifest-path "$REPO_DIR/Cargo.toml"
 fi
 
-BIN_SRC="$REPO_DIR/target/release/vapor"
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/target}"
+BIN_SRC="$TARGET_DIR/release/vapor"
 if [[ ! -x "$BIN_SRC" ]]; then
     echo "Error: Release binary not found at $BIN_SRC (run without --no-build)." >&2
     exit 1

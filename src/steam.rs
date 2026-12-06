@@ -2548,7 +2548,7 @@ pub fn load_owned_games_catalog_ext(
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
-            .map(|age| age.as_secs() > 120)
+            .map(|age| age.as_secs() > 6 * 3600)
             .unwrap_or(true);
 
     // 1. Check local JSON owned-game cache
@@ -2560,8 +2560,10 @@ pub fn load_owned_games_catalog_ext(
         }
     }
 
-    // 2. Refresh from Valve's official GetOwnedGames Web API if empty, stale (>6h), or forced
-    if by_id.is_empty() || own_cache_stale {
+    // 2. Refresh from Valve's official GetOwnedGames Web API if empty or explicitly forced.
+    //    When non-empty cached JSON already exists on disk, return immediately on startup and let
+    //    the background LibrarySync worker refresh stale (>6h) catalogs without blocking window open.
+    if by_id.is_empty() || force_refresh {
         if let (Some(sid), Some(api_key)) = (steamid64, read_optional_steam_api_key()) {
             let url = format!(
                 "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?key={api_key}&steamid={sid}&include_appinfo=1&include_played_free_games=1"
@@ -2611,6 +2613,32 @@ fn save_account_apps_json(sid64: u64, items: &[OwnedGameStub]) {
     let _ = fs::write(path, out);
 }
 
+/// Returns true when any linked account's owned-game cache is missing or older than 6h
+/// (and a Steam Web API key is configured so a background refresh can actually run).
+pub fn any_account_owned_cache_stale(accounts: &[SteamAccount]) -> bool {
+    if read_optional_steam_api_key().is_none() {
+        return false;
+    }
+    if accounts.is_empty() {
+        let own_cache = app_cache_dir().join("owned_games.json");
+        return fs::metadata(&own_cache)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|age| age.as_secs() > 6 * 3600)
+            .unwrap_or(true);
+    }
+    accounts.iter().any(|acc| {
+        let p = account_apps_cache_path(acc.steamid64);
+        fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|age| age.as_secs() > 6 * 3600)
+            .unwrap_or(true)
+    })
+}
+
 /// Load a specific Steam account's owned games (per-account cache + GetOwnedGames API if configured,
 /// plus optional local packageinfo snapshot when this account is Steam's active session).
 pub fn load_owned_games_for_account(
@@ -2620,13 +2648,6 @@ pub fn load_owned_games_for_account(
 ) -> Vec<OwnedGameStub> {
     let mut by_id: HashMap<u32, OwnedGameStub> = HashMap::new();
     let per_acc_path = account_apps_cache_path(sid64);
-    let cache_stale = force_refresh
-        || fs::metadata(&per_acc_path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .map(|age| age.as_secs() > 6 * 3600)
-            .unwrap_or(true);
 
     if let Ok(raw) = fs::read_to_string(&per_acc_path) {
         let mut cached = parse_get_owned_games_api(&raw);
@@ -2647,8 +2668,9 @@ pub fn load_owned_games_for_account(
         }
     }
 
-    // Refresh via Steam Web API (works for any public alt account too!)
-    if by_id.is_empty() || cache_stale {
+    // Refresh via Steam Web API only when cache is empty or explicitly forced (background sync
+    // refreshes stale >6h caches asynchronously after the window opens).
+    if by_id.is_empty() || force_refresh {
         if let Some(api_key) = read_optional_steam_api_key() {
             let url = format!(
                 "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?key={api_key}&steamid={sid64}&include_appinfo=1&include_played_free_games=1"
@@ -6397,17 +6419,38 @@ fn fetch_steamgriddb_art(appid: u32, title: &str, api_key: &str, art_dir: &Path)
 
 /// Live HowLongToBeat Main Story hours fetcher using HLTB's public `/api/search/site/init` +
 /// `/api/search/site` token handshake, cached under `~/.cache/steam-rust/hltb/<appid>.txt`.
-pub fn fetch_hltb_hours(appid: u32, title: &str) -> Option<f32> {
+/// Instant 0 ms disk-cache read for HowLongToBeat hours.
+/// Returns `Some(Some(h))` for cached positive hours, `Some(None)` for fresh (6h) negative cache,
+/// or `None` when missing/stale and a network fetch is needed.
+pub fn read_hltb_disk_cache(appid: u32) -> Option<Option<f32>> {
     let cache_path = app_cache_dir().join("hltb").join(format!("{appid}.txt"));
-    if let Ok(raw) = fs::read_to_string(&cache_path) {
-        let t = raw.trim();
-        if t == "none" {
-            return None;
-        }
-        if let Ok(h) = t.parse::<f32>() {
-            return (h > 0.1).then_some(h);
-        }
+    let raw = fs::read_to_string(&cache_path).ok()?;
+    let t = raw.trim();
+    if t == "none" {
+        let fresh_neg = fs::metadata(&cache_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age.as_secs() < 6 * 3600);
+        return fresh_neg.then_some(None);
     }
+    if let Ok(h) = t.parse::<f32>() {
+        return Some((h > 0.1).then_some(h));
+    }
+    None
+}
+
+pub fn fetch_hltb_hours(appid: u32, title: &str) -> Option<f32> {
+    if let Some(hit) = read_hltb_disk_cache(appid) {
+        return hit;
+    }
+    let cache_path = app_cache_dir().join("hltb").join(format!("{appid}.txt"));
+    let write_neg = || {
+        if let Some(parent) = cache_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&cache_path, "none");
+    };
 
     let clean_title: String = title
         .replace(['™', '®', '©', ':', '—', '–', '-'], " ")
@@ -6425,11 +6468,17 @@ pub fn fetch_hltb_hours(appid: u32, title: &str) -> Option<f32> {
         .unwrap_or(1);
 
     let ua = "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
-    let init_json = curl_get_with_headers(
+    let Some(init_json) = curl_get_with_headers(
         &format!("https://howlongtobeat.com/api/search/site/init?t={ts}"),
         &[ua, "Referer: https://howlongtobeat.com/", "Origin: https://howlongtobeat.com"],
-    )?;
-    let token = extract_json_str(&init_json, "\"token\":\"")?;
+    ) else {
+        write_neg();
+        return None;
+    };
+    let Some(token) = extract_json_str(&init_json, "\"token\":\"") else {
+        write_neg();
+        return None;
+    };
     let terms: Vec<String> = clean_title
         .split_whitespace()
         .map(|w| format!("\"{}\"", w.replace('"', "")))
@@ -6440,11 +6489,13 @@ pub fn fetch_hltb_hours(appid: u32, title: &str) -> Option<f32> {
     );
 
     let auth_hdr = format!("x-auth-token: {token}");
-    let out = Command::new("curl")
+    let Ok(out) = Command::new("curl")
         .args([
             "-fsL",
+            "--connect-timeout",
+            "2",
             "--max-time",
-            "5",
+            "3",
             "-X",
             "POST",
             "-H",
@@ -6463,14 +6514,26 @@ pub fn fetch_hltb_hours(appid: u32, title: &str) -> Option<f32> {
         ])
         .stderr(Stdio::null())
         .output()
-        .ok()?;
+    else {
+        write_neg();
+        return None;
+    };
     if !out.status.success() {
+        write_neg();
         return None;
     }
-    let json = String::from_utf8(out.stdout).ok()?;
-    let comp_main_secs = extract_json_u32(&json, "\"comp_main\":")?;
+    let Ok(json) = String::from_utf8(out.stdout) else {
+        write_neg();
+        return None;
+    };
+    let Some(comp_main_secs) = extract_json_u32(&json, "\"comp_main\":") else {
+        write_neg();
+        return None;
+    };
     let hours = comp_main_secs as f32 / 3600.0;
-    let _ = fs::create_dir_all(cache_path.parent().unwrap());
+    if let Some(parent) = cache_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     if hours > 0.1 {
         let _ = fs::write(&cache_path, format!("{hours:.1}"));
         Some(hours)
@@ -6690,7 +6753,7 @@ fn parse_workshop_objects(json: &str) -> Vec<WorkshopItemMeta> {
 
 fn curl_get_with_headers(url: &str, headers: &[&str]) -> Option<String> {
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsL", "--max-time", "5"]);
+    cmd.args(["-fsL", "--connect-timeout", "2", "--max-time", "3"]);
     for h in headers {
         cmd.arg("-H").arg(h);
     }

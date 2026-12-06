@@ -5065,7 +5065,16 @@ fn percent_encode(s: &str) -> String {
 
 fn curl_get_quiet(url: &str) -> Option<String> {
     let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "5", "-A", "vapor/0.2", url])
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "2",
+            "--max-time",
+            "4",
+            "-A",
+            "vapor/0.2",
+            url,
+        ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -5076,43 +5085,65 @@ fn curl_get_quiet(url: &str) -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
-/// Fetch and cache (14 days) Valve's official Steam Deck Compatibility Report for `appid`.
-pub fn fetch_deck_compat_report(appid: u32) -> Option<DeckCompatReport> {
+/// Instant 0 ms disk-cache read for Steam Deck Compatibility Report.
+/// Returns `Some(Some(report))` on fresh positive hit, `Some(None)` on fresh negative hit,
+/// or `None` when missing/stale and a network fetch is needed.
+pub fn read_deck_compat_disk_cache(appid: u32) -> Option<Option<DeckCompatReport>> {
     let cache = crate::steam::app_cache_dir()
         .join("deck_compat")
         .join(format!("{appid}.txt"));
-    if let Ok(meta) = fs::metadata(&cache) {
-        if let Ok(age) = meta.modified().and_then(|m| SystemTime::now().duration_since(m).map_err(|_| std::io::Error::other("time"))) {
-            if age < Duration::from_secs(14 * 86400) {
-                if let Ok(raw) = fs::read_to_string(&cache) {
-                    let p: Vec<&str> = raw.trim().split('\t').collect();
-                    if p.len() >= 6 {
-                        return Some(DeckCompatReport {
-                            category: p[0].parse().unwrap_or(0),
-                            requires_launcher: p[1] == "1",
-                            requires_online: p[2] == "1",
-                            has_anticheat_issue: p[3] == "1",
-                            needs_manual_gfx: p[4] == "1",
-                            small_text: p[5] == "1",
-                            recommended_runtime: p
-                                .get(6)
-                                .map(|s| s.trim())
-                                .filter(|s| !s.is_empty())
-                                .map(String::from),
-                        });
-                    }
-                }
-            }
-        }
+    let meta = fs::metadata(&cache).ok()?;
+    let age = meta
+        .modified()
+        .ok()
+        .and_then(|m| SystemTime::now().duration_since(m).ok())?;
+    let raw = fs::read_to_string(&cache).ok()?;
+    let trimmed = raw.trim();
+    if trimmed == "none" {
+        return (age < Duration::from_secs(6 * 3600)).then_some(None);
     }
+    if age >= Duration::from_secs(14 * 86400) {
+        return None;
+    }
+    let p: Vec<&str> = trimmed.split('\t').collect();
+    if p.len() >= 6 {
+        Some(Some(DeckCompatReport {
+            category: p[0].parse().unwrap_or(0),
+            requires_launcher: p[1] == "1",
+            requires_online: p[2] == "1",
+            has_anticheat_issue: p[3] == "1",
+            needs_manual_gfx: p[4] == "1",
+            small_text: p[5] == "1",
+            recommended_runtime: p
+                .get(6)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+        }))
+    } else {
+        None
+    }
+}
+
+/// Fetch and cache (14 days) Valve's official Steam Deck Compatibility Report for `appid`.
+pub fn fetch_deck_compat_report(appid: u32) -> Option<DeckCompatReport> {
+    if let Some(hit) = read_deck_compat_disk_cache(appid) {
+        return hit;
+    }
+    let cache = crate::steam::app_cache_dir()
+        .join("deck_compat")
+        .join(format!("{appid}.txt"));
     let url = format!(
         "https://store.steampowered.com/saleaction/ajaxgetdeckappcompatibilityreport?nAppID={appid}"
     );
-    let raw = curl_get_quiet(&url)?;
-    let report = parse_deck_compat_json(&raw)?;
+    let report = curl_get_quiet(&url).and_then(|raw| parse_deck_compat_json(&raw));
     if let Some(parent) = cache.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    let Some(report) = report else {
+        let _ = fs::write(&cache, "none");
+        return None;
+    };
     let payload = format!(
         "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         report.category,
@@ -5544,6 +5575,31 @@ pub fn parse_renodx_mods_md(md: &str) -> Vec<(String, String)> {
 }
 
 /// Look up whether `title` has a community RenoDX HDR mod (backed by a weekly single-file cache).
+/// Disk-only 0 ms RenoDX lookup (never spawns `curl`). Returns `(match, cache_is_fresh)`.
+pub fn lookup_renodx_hdr_cached_only(title: &str) -> (Option<String>, bool) {
+    let target = normalize_game_key(title);
+    if target.len() < 2 {
+        return (None, true);
+    }
+    let cache_path = crate::steam::app_cache_dir().join("renodx_hdr.tsv");
+    let fresh = fs::metadata(&cache_path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age < Duration::from_secs(7 * 86400));
+    let found = fs::read_to_string(&cache_path).ok().and_then(|raw| {
+        for line in raw.lines() {
+            if let Some((k, st)) = line.split_once('\t') {
+                if k == target {
+                    return Some(st.to_string());
+                }
+            }
+        }
+        None
+    });
+    (found, fresh)
+}
+
 pub fn lookup_renodx_hdr(title: &str) -> Option<String> {
     let target = normalize_game_key(title);
     if target.len() < 2 {

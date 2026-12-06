@@ -195,6 +195,42 @@ pub struct StoreDossierExtra {
     pub rig_estimate: Option<RigFpsEstimate>,
 }
 
+/// Incremental secondary telemetry patch streamed into an open Store Archival Dossier
+/// after Phase 1 (`fetch_store_dossier_core`) has already rendered the page.
+#[derive(Clone, Debug)]
+pub enum StoreDossierPatch {
+    LivePlayers(Option<u32>),
+    ProtonDb(Option<String>),
+    DeckCompat(Option<DeckCompatReport>),
+    Hltb(Option<f32>),
+    HistoricalLow(Option<f32>),
+    ValveFps(Option<ValveFrameRateStats>),
+    RenoDx(Option<String>),
+}
+
+impl StoreDossierExtra {
+    pub fn apply_patch(&mut self, patch: StoreDossierPatch) {
+        match patch {
+            StoreDossierPatch::LivePlayers(v) => self.live_players = v,
+            StoreDossierPatch::ProtonDb(v) => self.protondb_tier = v,
+            StoreDossierPatch::DeckCompat(v) => self.deck_compat = v,
+            StoreDossierPatch::Hltb(v) => self.hltb_hours = v,
+            StoreDossierPatch::HistoricalLow(v) => self.historical_low_usd = v,
+            StoreDossierPatch::ValveFps(v) => {
+                self.valve_fps = v;
+                let rig = local_rig_profile();
+                self.rig_estimate = Some(estimate_rig_performance(
+                    rig,
+                    self.valve_fps.as_ref(),
+                    &self.pc_min_specs,
+                    &self.pc_rec_specs,
+                ));
+            }
+            StoreDossierPatch::RenoDx(v) => self.renodx_hdr = v,
+        }
+    }
+}
+
 pub fn format_cents_price(cents: u32, currency: &str) -> String {
     let whole = cents / 100;
     let frac = cents % 100;
@@ -252,7 +288,16 @@ pub fn save_local_watchlist(ids: &[u32]) {
 
 fn curl_get_text(url: &str, timeout_s: &str) -> Option<String> {
     let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", timeout_s, "-A", "vapor/0.2", url])
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "2",
+            "--max-time",
+            timeout_s,
+            "-A",
+            "vapor/0.2",
+            url,
+        ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -747,94 +792,107 @@ pub fn fetch_store_wishlist(
 }
 
 /// Lazy-fetch full Archival Monograph details for one Store game in parallel across all endpoints
-/// (appdetails in English for international descriptions/specs/trailers, live players, ProtonDB,
-/// Valve Deck Compat, HLTB, CheapShark historical low, Valve live Deck FPS & local rig estimate).
-pub fn fetch_store_dossier(appid: u32, title: &str, _cc: &str) -> StoreDossierExtra {
+/// Instant 0 ms disk-cache read for ProtonDB tier (24h positive, 6h `"none"` negative).
+fn read_protondb_disk_cache(appid: u32) -> Option<Option<String>> {
+    let cache_p = crate::steam::app_cache_dir()
+        .join("protondb")
+        .join(format!("{appid}.txt"));
+    let meta = fs::metadata(&cache_p).ok()?;
+    let age = meta.modified().ok()?.elapsed().ok()?;
+    let raw = fs::read_to_string(&cache_p).ok()?;
+    let t = raw.trim();
+    if t == "none" {
+        return (age.as_secs() < 6 * 3600).then_some(None);
+    }
+    if age.as_secs() < 24 * 3600 && !t.is_empty() {
+        return Some(Some(t.to_string()));
+    }
+    None
+}
+
+fn fetch_protondb_tier_cached(appid: u32) -> Option<String> {
+    if let Some(hit) = read_protondb_disk_cache(appid) {
+        return hit;
+    }
+    let cache_dir = crate::steam::app_cache_dir().join("protondb");
+    let cache_p = cache_dir.join(format!("{appid}.txt"));
+    let tier = curl_get_text(
+        &format!("https://www.protondb.com/api/v1/reports/summaries/{appid}.json"),
+        "3",
+    )
+    .and_then(|raw| extract_json_str(&raw, "\"tier\":\""))
+    .and_then(|tier| {
+        let mut c = tier.chars();
+        c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+    });
+    let _ = fs::create_dir_all(&cache_dir);
+    match tier {
+        Some(t) => {
+            let _ = fs::write(&cache_p, &t);
+            Some(t)
+        }
+        None => {
+            let _ = fs::write(&cache_p, "none");
+            None
+        }
+    }
+}
+
+/// Phase 1 (Immediate Core Render — `<5 ms` cached / `~150–300 ms` cold):
+/// Loads ONLY Steam `appdetails` (6h disk cache) + instant 0 ms disk-cached telemetry
+/// (ProtonDB, Deck Compat, HLTB, CheapShark, Valve FPS, RenoDX, AWACY) so the Dossier
+/// renders descriptions, specs, trailers, and begins loading screenshots immediately.
+pub fn fetch_store_dossier_core(appid: u32, title: &str, _cc: &str) -> StoreDossierExtra {
     let mut extra = StoreDossierExtra {
         appid,
         ..Default::default()
     };
 
-    // Run all 7 independent telemetry/catalog endpoints concurrently (~0.5-0.7s instead of ~2.8s serial).
-    // Always pass `l=english&cc=US` to `appdetails` so descriptions, specs, and trailers are English
-    // regardless of region (regional currency pricing already comes from `StoreItem`).
-    let (
-        live_players,
-        appdetails_raw,
-        protondb_tier,
-        deck_compat,
-        hltb_hours,
-        historical_low_usd,
-        valve_fps,
-    ) = std::thread::scope(|s| {
-        let h_players = s.spawn(move || {
-            curl_get_text(
-                &format!("https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/?appid={appid}"),
-                "4",
-            )
-            .and_then(|raw| extract_json_u32(&raw, "\"player_count\":"))
-        });
-        let h_details = s.spawn(move || {
-            let cache_path = crate::steam::app_cache_dir()
-                .join("store_dossier_raw")
-                .join(format!("{appid}.json"));
-            let fresh = fs::metadata(&cache_path)
-                .and_then(|m| m.modified())
-                .and_then(|t| t.elapsed().map_err(|_| std::io::Error::other("clock")))
-                .map(|d| d.as_secs() < 6 * 3600)
-                .unwrap_or(false);
-            if fresh {
-                if let Ok(cached) = fs::read_to_string(&cache_path) {
-                    if !cached.is_empty() {
-                        return Some(cached);
-                    }
-                }
+    let cache_path = crate::steam::app_cache_dir()
+        .join("store_dossier_raw")
+        .join(format!("{appid}.json"));
+    let fresh = fs::metadata(&cache_path)
+        .and_then(|m| m.modified())
+        .and_then(|t| t.elapsed().map_err(|_| std::io::Error::other("clock")))
+        .map(|d| d.as_secs() < 6 * 3600)
+        .unwrap_or(false);
+    let appdetails_raw = if fresh {
+        fs::read_to_string(&cache_path)
+            .ok()
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    }
+    .or_else(|| {
+        let fetched = curl_get_text(
+            &format!("https://store.steampowered.com/api/appdetails?appids={appid}&l=english&cc=US"),
+            "4",
+        );
+        if let Some(ref raw) = fetched {
+            if let Some(p) = cache_path.parent() {
+                let _ = fs::create_dir_all(p);
             }
-            let fetched = curl_get_text(
-                &format!("https://store.steampowered.com/api/appdetails?appids={appid}&l=english&cc=US"),
-                "5",
-            );
-            if let Some(ref raw) = fetched {
-                if let Some(p) = cache_path.parent() {
-                    let _ = fs::create_dir_all(p);
-                }
-                let _ = fs::write(&cache_path, raw);
-            }
-            fetched
-        });
-        let h_pdb = s.spawn(move || {
-            curl_get_text(
-                &format!("https://www.protondb.com/api/v1/reports/summaries/{appid}.json"),
-                "4",
-            )
-            .and_then(|raw| extract_json_str(&raw, "\"tier\":\""))
-            .and_then(|tier| {
-                let mut c = tier.chars();
-                c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str())
-            })
-        });
-        let h_deck = s.spawn(move || fetch_deck_compat_report(appid));
-        let h_hltb = s.spawn(move || fetch_hltb_hours(appid, title));
-        let h_low = s.spawn(move || fetch_historical_low_usd(appid));
-        let h_fps = s.spawn(move || fetch_valve_framerate_stats(appid));
-
-        (
-            h_players.join().ok().flatten(),
-            h_details.join().ok().flatten(),
-            h_pdb.join().ok().flatten(),
-            h_deck.join().ok().flatten(),
-            h_hltb.join().ok().flatten(),
-            h_low.join().ok().flatten(),
-            h_fps.join().ok().flatten(),
-        )
+            let _ = fs::write(&cache_path, raw);
+        }
+        fetched
     });
 
-    extra.live_players = live_players;
-    extra.protondb_tier = protondb_tier;
-    extra.deck_compat = deck_compat;
-    extra.hltb_hours = hltb_hours;
-    extra.historical_low_usd = historical_low_usd;
-    extra.valve_fps = valve_fps;
+    // Hydrate any secondary telemetry that already sits fresh on disk (0 ms I/O, zero network)
+    if let Some(hit) = read_protondb_disk_cache(appid) {
+        extra.protondb_tier = hit;
+    }
+    if let Some(hit) = crate::launch_opts::read_deck_compat_disk_cache(appid) {
+        extra.deck_compat = hit;
+    }
+    if let Some(hit) = crate::steam::read_hltb_disk_cache(appid) {
+        extra.hltb_hours = hit;
+    }
+    if let Some(hit) = read_historical_low_disk_cache(appid) {
+        extra.historical_low_usd = hit;
+    }
+    if let Some(hit) = crate::perf_est::read_valve_fps_disk_cache(appid) {
+        extra.valve_fps = hit;
+    }
 
     if let Some(raw) = appdetails_raw {
         if let Some(desc) = extract_json_str(&raw, "\"short_description\":\"") {
@@ -928,13 +986,13 @@ pub fn fetch_store_dossier(appid: u32, title: &str, _cc: &str) -> StoreDossierEx
 
         // Pre-purchase traps & feature badges already inside `appdetails` (0 extra HTTP calls!)
         if let Some(drm) = extract_json_str(&raw, "\"drm_notice\":\"") {
-            let clean = decode_html_text(&drm);
+            let clean = decode_html_notice(&drm);
             if !clean.is_empty() {
                 extra.drm_notice = Some(clean);
             }
         }
         if let Some(ext_acc) = extract_json_str(&raw, "\"ext_user_account_notice\":\"") {
-            let clean = decode_html_text(&ext_acc);
+            let clean = decode_html_notice(&ext_acc);
             if !clean.is_empty() {
                 extra.third_party_account = Some(clean);
             }
@@ -952,8 +1010,9 @@ pub fn fetch_store_dossier(appid: u32, title: &str, _cc: &str) -> StoreDossierEx
         }
     }
 
-    // Local/cached fast lookups (RenoDX, AWACY, Local Rig FPS scaling)
-    extra.renodx_hdr = lookup_renodx_hdr(title);
+    // Local/cached fast lookups (0 ms disk-only RenoDX, AWACY, initial Local Rig FPS scaling)
+    let (renodx_cached, _renodx_fresh) = crate::launch_opts::lookup_renodx_hdr_cached_only(title);
+    extra.renodx_hdr = renodx_cached;
 
     let awacy = load_awacy_anticheat_map();
     let key = title
@@ -977,6 +1036,75 @@ pub fn fetch_store_dossier(appid: u32, title: &str, _cc: &str) -> StoreDossierEx
     ));
 
     extra
+}
+
+/// Phase 2 (Non-Blocking Background Telemetry Stream):
+/// Spawns concurrent threads ONLY for secondary endpoints that missed disk cache (plus live players)
+/// and invokes `on_patch` immediately as each individual call completes — zero tail-latency barrier.
+pub fn stream_store_dossier_telemetry<F>(appid: u32, title: &str, on_patch: F)
+where
+    F: Fn(StoreDossierPatch) + Send + Sync,
+{
+    let need_pdb = read_protondb_disk_cache(appid).is_none();
+    let need_deck = crate::launch_opts::read_deck_compat_disk_cache(appid).is_none();
+    let need_hltb = crate::steam::read_hltb_disk_cache(appid).is_none();
+    let need_low = read_historical_low_disk_cache(appid).is_none();
+    let need_fps = crate::perf_est::read_valve_fps_disk_cache(appid).is_none();
+    let (_, renodx_fresh) = crate::launch_opts::lookup_renodx_hdr_cached_only(title);
+
+    std::thread::scope(|s| {
+        let cb = &on_patch;
+        s.spawn(move || {
+            let v = curl_get_text(
+                &format!("https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/?appid={appid}"),
+                "3",
+            )
+            .and_then(|raw| extract_json_u32(&raw, "\"player_count\":"));
+            cb(StoreDossierPatch::LivePlayers(v));
+        });
+        if need_pdb {
+            s.spawn(move || {
+                cb(StoreDossierPatch::ProtonDb(fetch_protondb_tier_cached(appid)));
+            });
+        }
+        if need_deck {
+            s.spawn(move || {
+                cb(StoreDossierPatch::DeckCompat(fetch_deck_compat_report(appid)));
+            });
+        }
+        if need_hltb {
+            s.spawn(move || {
+                cb(StoreDossierPatch::Hltb(fetch_hltb_hours(appid, title)));
+            });
+        }
+        if need_low {
+            s.spawn(move || {
+                cb(StoreDossierPatch::HistoricalLow(fetch_historical_low_usd(appid)));
+            });
+        }
+        if need_fps {
+            s.spawn(move || {
+                cb(StoreDossierPatch::ValveFps(fetch_valve_framerate_stats(appid)));
+            });
+        }
+        if !renodx_fresh {
+            s.spawn(move || {
+                cb(StoreDossierPatch::RenoDx(lookup_renodx_hdr(title)));
+            });
+        }
+    });
+}
+
+/// Convenience synchronous wrapper (used by tests / one-shot callers).
+#[allow(dead_code)]
+pub fn fetch_store_dossier(appid: u32, title: &str, cc: &str) -> StoreDossierExtra {
+    let extra = std::sync::Mutex::new(fetch_store_dossier_core(appid, title, cc));
+    stream_store_dossier_telemetry(appid, title, |patch| {
+        if let Ok(mut g) = extra.lock() {
+            g.apply_patch(patch);
+        }
+    });
+    extra.into_inner().unwrap_or_default()
 }
 
 fn extract_appdetails_descriptions(raw: &str, array_key: &str, max: usize) -> Vec<String> {
@@ -1003,57 +1131,99 @@ fn extract_appdetails_descriptions(raw: &str, array_key: &str, max: usize) -> Ve
     out
 }
 
-/// Fetch all-time historical low price (USD) from CheapShark's free public API (24h disk cache).
+/// Instant 0 ms disk-cache read for CheapShark historical low (24h positive, 4h `"none"` negative).
+fn read_historical_low_disk_cache(appid: u32) -> Option<Option<f32>> {
+    let cache_p = crate::steam::app_cache_dir()
+        .join("hist_low")
+        .join(format!("{appid}.txt"));
+    let meta = fs::metadata(&cache_p).ok()?;
+    let age = meta.modified().ok()?.elapsed().ok()?;
+    let raw = fs::read_to_string(&cache_p).ok()?;
+    let t = raw.trim();
+    if t == "none" {
+        return (age.as_secs() < 4 * 3600).then_some(None);
+    }
+    if age.as_secs() < 24 * 3600 {
+        return t.parse::<f32>().ok().map(Some);
+    }
+    None
+}
+
+/// Fetch all-time historical low price (USD) from CheapShark's free public API (24h positive / 4h negative cache).
 fn fetch_historical_low_usd(appid: u32) -> Option<f32> {
+    if let Some(hit) = read_historical_low_disk_cache(appid) {
+        return hit;
+    }
     let cache_dir = crate::steam::app_cache_dir().join("hist_low");
     let cache_p = cache_dir.join(format!("{appid}.txt"));
-    if let Ok(meta) = fs::metadata(&cache_p) {
-        let fresh = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|d| d.as_secs() < 24 * 3600);
-        if fresh {
-            if let Ok(raw) = fs::read_to_string(&cache_p) {
-                let t = raw.trim();
-                return if t == "none" { None } else { t.parse::<f32>().ok() };
-            }
-        }
-    }
+    let write_neg = || {
+        let _ = fs::create_dir_all(&cache_dir);
+        let _ = fs::write(&cache_p, "none");
+    };
 
     let deals_url = format!("https://www.cheapshark.com/api/1.0/deals?steamAppID={appid}&pageSize=1");
-    let out1 = Command::new("curl")
+    let Ok(out1) = Command::new("curl")
         .args([
             "-fsSL",
+            "--connect-timeout",
+            "2",
             "--max-time",
-            "4",
+            "2.5",
             "-A",
             "SteamRust/0.1 (linux-native-client)",
             &deals_url,
         ])
         .stderr(Stdio::null())
         .output()
-        .ok()?;
+    else {
+        write_neg();
+        return None;
+    };
+    if !out1.status.success() {
+        write_neg();
+        return None;
+    }
     let body1 = String::from_utf8_lossy(&out1.stdout);
-    let game_id = extract_json_str(&body1, "\"gameID\":\"")?;
+    let Some(game_id) = extract_json_str(&body1, "\"gameID\":\"") else {
+        write_neg();
+        return None;
+    };
 
     let game_url = format!("https://www.cheapshark.com/api/1.0/games?id={game_id}");
-    let out2 = Command::new("curl")
+    let Ok(out2) = Command::new("curl")
         .args([
             "-fsSL",
+            "--connect-timeout",
+            "2",
             "--max-time",
-            "4",
+            "2.5",
             "-A",
             "SteamRust/0.1 (linux-native-client)",
             &game_url,
         ])
         .stderr(Stdio::null())
         .output()
-        .ok()?;
+    else {
+        write_neg();
+        return None;
+    };
+    if !out2.status.success() {
+        write_neg();
+        return None;
+    }
     let body2 = String::from_utf8_lossy(&out2.stdout);
-    let low_pos = body2.find("\"cheapestPriceEver\"")?;
-    let price_str = extract_json_str(&body2[low_pos..], "\"price\":\"")?;
-    let price = price_str.parse::<f32>().ok()?;
+    let Some(low_pos) = body2.find("\"cheapestPriceEver\"") else {
+        write_neg();
+        return None;
+    };
+    let Some(price_str) = extract_json_str(&body2[low_pos..], "\"price\":\"") else {
+        write_neg();
+        return None;
+    };
+    let Some(price) = price_str.parse::<f32>().ok() else {
+        write_neg();
+        return None;
+    };
 
     let _ = fs::create_dir_all(&cache_dir);
     let _ = fs::write(&cache_p, format!("{price:.2}"));
@@ -1359,23 +1529,50 @@ pub fn parse_steam_req_html(html: &str) -> Vec<(String, String)> {
 }
 
 fn strip_html_tags(s: &str) -> String {
+    strip_html_tags_with_br(s, " ")
+}
+
+/// Strip raw HTML tags (`<br>`, `<p>`, `<strong>`, `<a ...>`) before decoding entities so
+/// legitimate `&lt;`/`&gt;` entities are preserved while Steam HTML markup never leaks to the UI.
+fn strip_html_tags_with_br(s: &str, br_replacement: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for c in s.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '<' {
+            let mut tag = String::new();
+            let mut closed = false;
+            for tc in chars.by_ref() {
+                if tc == '>' {
+                    closed = true;
+                    break;
+                }
+                tag.push(tc);
+            }
+            if !closed {
+                out.push('<');
+                out.push_str(&tag);
+            } else {
+                let low = tag.trim().to_ascii_lowercase();
+                if low == "br" || low == "br/" || low == "br /" || low.starts_with("br ") {
+                    out.push_str(br_replacement);
+                } else {
+                    out.push(' ');
+                }
+            }
+        } else {
+            out.push(c);
         }
     }
     out
 }
 
-fn decode_html_text(s: &str) -> String {
-    s.replace("\\r\\n", " ")
+fn decode_html_text_with_br(s: &str, br_replacement: &str) -> String {
+    let unescaped = s
+        .replace("\\/", "/")
+        .replace("\\r\\n", " ")
         .replace("\\n", " ")
-        .replace("\\\"", "\"")
+        .replace("\\\"", "\"");
+    strip_html_tags_with_br(&unescaped, br_replacement)
         .replace("&amp;", "&")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
@@ -1386,6 +1583,14 @@ fn decode_html_text(s: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn decode_html_text(s: &str) -> String {
+    decode_html_text_with_br(s, " ")
+}
+
+fn decode_html_notice(s: &str) -> String {
+    decode_html_text_with_br(s, " · ")
 }
 
 /// Extract a balanced `{ ... }` JSON object block starting at the first `{`, ignoring braces inside strings.
@@ -1514,4 +1719,41 @@ fn read_json_string_at(s: &str, start: usize) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod dossier_patch_tests {
+    use super::*;
+
+    #[test]
+    fn apply_patch_streams_secondary_telemetry_into_core_dossier() {
+        let mut extra = StoreDossierExtra {
+            appid: 1808500,
+            detailed_desc: "Loaded instantly from Phase 1".into(),
+            ..Default::default()
+        };
+        extra.apply_patch(StoreDossierPatch::LivePlayers(Some(42_500)));
+        extra.apply_patch(StoreDossierPatch::ProtonDb(Some("Platinum".into())));
+        extra.apply_patch(StoreDossierPatch::Hltb(Some(24.5)));
+        extra.apply_patch(StoreDossierPatch::HistoricalLow(Some(19.99)));
+        extra.apply_patch(StoreDossierPatch::RenoDx(Some("Native".into())));
+
+        assert_eq!(extra.live_players, Some(42_500));
+        assert_eq!(extra.protondb_tier.as_deref(), Some("Platinum"));
+        assert_eq!(extra.hltb_hours, Some(24.5));
+        assert_eq!(extra.historical_low_usd, Some(19.99));
+        assert_eq!(extra.renodx_hdr.as_deref(), Some("Native"));
+    }
+
+    #[test]
+    fn decode_html_notice_strips_br_and_tags_without_eating_entities() {
+        assert_eq!(
+            decode_html_notice("Denuvo Anti-tamper<br>5 different PC within a day machine activation limit"),
+            "Denuvo Anti-tamper · 5 different PC within a day machine activation limit"
+        );
+        assert_eq!(
+            decode_html_text("<strong>Fast</strong> &amp; &lt;5ms<br/>startup"),
+            "Fast & <5ms startup"
+        );
+    }
 }

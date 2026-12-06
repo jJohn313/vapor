@@ -336,6 +336,20 @@ impl Drop for EmbeddedVideoPlayer {
 fn resolve_worker_exe() -> Result<std::path::PathBuf, String> {
     #[cfg(test)]
     {
+        if let Some(bin) = option_env!("CARGO_BIN_EXE_vapor") {
+            let p = std::path::PathBuf::from(bin);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+        if let Ok(tdir) = std::env::var("CARGO_TARGET_DIR") {
+            for sub in ["release/vapor", "debug/vapor"] {
+                let p = std::path::Path::new(&tdir).join(sub);
+                if p.is_file() {
+                    return Ok(p);
+                }
+            }
+        }
         let rel = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target/release/vapor");
         if rel.is_file() {

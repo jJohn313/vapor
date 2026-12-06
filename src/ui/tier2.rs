@@ -1574,6 +1574,7 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
             ));
         }
 
+        let bisect_active = s.active_bisect_for_selected().is_some();
         let right_actions = if showing_local {
             let mf_open = mods_folder.clone();
             row()
@@ -1599,6 +1600,41 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                             })
                             .font(typo::BADGE)
                             .color(gp.accent_ink),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("btn-bisect-mods-ws-local")
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .fill(if bisect_active {
+                            palette::UPDATE_AMBER_BG
+                        } else {
+                            gp.glass
+                        })
+                        .border(
+                            1.0,
+                            if bisect_active {
+                                palette::UPDATE_AMBER.alpha(0.45)
+                            } else {
+                                palette::HAIRLINE
+                            },
+                        )
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.open_mod_bisector())
+                        .child(
+                            text(if bisect_active {
+                                "Resume Bisect"
+                            } else {
+                                "Bisect Mods"
+                            })
+                            .font(typo::BADGE)
+                            .color(if bisect_active {
+                                palette::UPDATE_AMBER
+                            } else {
+                                palette::TEXT
+                            }),
                         ),
                 )
                 .child(
@@ -1659,6 +1695,41 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
             row()
                 .gap(8.0)
                 .center_y()
+                .child(
+                    row()
+                        .key("btn-bisect-mods-ws")
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .fill(if bisect_active {
+                            palette::UPDATE_AMBER_BG
+                        } else {
+                            gp.glass
+                        })
+                        .border(
+                            1.0,
+                            if bisect_active {
+                                palette::UPDATE_AMBER.alpha(0.45)
+                            } else {
+                                palette::HAIRLINE
+                            },
+                        )
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.open_mod_bisector())
+                        .child(
+                            text(if bisect_active {
+                                "Resume Bisect"
+                            } else {
+                                "Bisect Mods"
+                            })
+                            .font(typo::BADGE)
+                            .color(if bisect_active {
+                                palette::UPDATE_AMBER
+                            } else {
+                                palette::TEXT
+                            }),
+                        ),
+                )
                 .child(
                     row()
                         .key("btn-sync-workshop")
@@ -1760,6 +1831,7 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
             format!("{mods_folder}  (Hardlink staging + .disabled/ toggle)")
         };
 
+        let bisect_active = s.active_bisect_for_selected().is_some();
         let mut local_actions = row()
             .gap(8.0)
             .center_y()
@@ -1783,6 +1855,41 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                         })
                         .font(typo::BADGE)
                         .color(gp.accent_ink),
+                    ),
+            )
+            .child(
+                row()
+                    .key("btn-bisect-mods-local")
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(if bisect_active {
+                        palette::UPDATE_AMBER_BG
+                    } else {
+                        gp.glass_strong
+                    })
+                    .border(
+                        1.0,
+                        if bisect_active {
+                            palette::UPDATE_AMBER.alpha(0.45)
+                        } else {
+                            palette::HAIRLINE
+                        },
+                    )
+                    .hover(gp.accent_soft)
+                    .on_press(|s: &mut AppState| s.open_mod_bisector())
+                    .child(
+                        text(if bisect_active {
+                            "Resume Bisect"
+                        } else {
+                            "Bisect Mods"
+                        })
+                        .font(typo::BADGE)
+                        .color(if bisect_active {
+                            palette::UPDATE_AMBER
+                        } else {
+                            palette::TEXT
+                        }),
                     ),
             )
             .child(
@@ -2023,19 +2130,24 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
             }
         })
         .collect();
+    let cmp_ascii_icase = |a: &str, b: &str| -> std::cmp::Ordering {
+        a.bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+    };
     match s.mod_sort {
         ModSort::Recent => {
             visible_mods.sort_by(|a, b| {
                 b.updated_ts
                     .cmp(&a.updated_ts)
-                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                    .then_with(|| cmp_ascii_icase(&a.title, &b.title))
             });
         }
         ModSort::NameAsc => {
-            visible_mods.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+            visible_mods.sort_by(|a, b| cmp_ascii_icase(&a.title, &b.title));
         }
         ModSort::NameDesc => {
-            visible_mods.sort_by(|a, b| b.title.to_lowercase().cmp(&a.title.to_lowercase()));
+            visible_mods.sort_by(|a, b| cmp_ascii_icase(&b.title, &a.title));
         }
     }
 
@@ -2054,7 +2166,10 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                 .gap(2.0)
                 .radius(4.0)
                 .hover(palette::HOVER_WHITE)
-                .on_press(move |s: &mut AppState| s.mod_sort = srt)
+                .on_press(move |s: &mut AppState| {
+                    s.mod_sort = srt;
+                    s.reset_mod_list_scroll();
+                })
                 .child(
                     text(lbl)
                         .font(typo::BADGE)
@@ -2097,7 +2212,11 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
         )
         .child(sort_tabs);
 
-    let mut list = col().key("workshop-list").w_full().gap(5.0);
+    const MOD_ROW_H: f32 = 62.0;
+    const MOD_ROW_GAP: f32 = 5.0;
+    const MOD_ROW_STRIDE: f32 = MOD_ROW_H + MOD_ROW_GAP;
+
+    let mut list = col().key("workshop-list").w_full().gap(MOD_ROW_GAP);
     if visible_mods.is_empty() {
         list = list.child(
             col()
@@ -2117,15 +2236,28 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                 ),
         );
     } else {
-        for m in &visible_mods {
+        // Sliding-window virtualization: lay out ONLY the visible ~28 mod cards (plus overscan)
+        // instead of all 1,600+ cards every frame, keeping Tier 2 & overlays locked at 60 FPS.
+        let total_mods = visible_mods.len();
+        let scroll_y = f32::from_bits(s.mod_list_scroll_y.load(Ordering::Relaxed)).max(0.0);
+        let overscan = 8usize;
+        let first = ((scroll_y / MOD_ROW_STRIDE).floor() as usize).saturating_sub(overscan);
+        let window_len = 14usize + overscan * 2;
+        let end = (first + window_len).min(total_mods);
+
+        if first > 0 {
+            let top_h = (first as f32 * MOD_ROW_STRIDE - MOD_ROW_GAP).max(0.0);
+            list = list.child(el().w_full().h(top_h));
+        }
+        for m in &visible_mods[first..end] {
             let mid = m.id;
             let selected = s.selected_mod_id == Some(mid);
             list = list.child(
                 row()
                     .key(format!("ws-mod-{mid}"))
                     .w_full()
+                    .h(MOD_ROW_H)
                     .px(14.0)
-                    .py(11.0)
                     .gap(12.0)
                     .center_y()
                     .justify_between()
@@ -2222,6 +2354,11 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                             .child(text("Install").font(typo::BADGE).color(gp.accent_ink))
                     }),
             );
+        }
+        let rem = total_mods.saturating_sub(end);
+        if rem > 0 {
+            let bot_h = (rem as f32 * MOD_ROW_STRIDE - MOD_ROW_GAP).max(0.0);
+            list = list.child(el().w_full().h(bot_h));
         }
     }
 
@@ -2409,13 +2546,31 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
     if let Some(strip) = location_strip {
         left_col = left_col.child(strip);
     }
+    let mod_scroll_y = s.mod_list_scroll_y.clone();
+    let mod_scroll_row = s.mod_list_scroll_row.clone();
+    let mod_scroll_dirty = s.mod_list_scroll_dirty.clone();
+    let mod_waker = std::sync::Arc::clone(&s.worker_waker);
     left_col = left_col.child(filter_bar).child(
-        list.scroll(ScrollSpec { stick_bottom: false })
+        list.key("workshop-list-scroll")
+            .scroll(ScrollSpec { stick_bottom: false })
+            .on_scroll_offset(move |pos: ScrollPos| {
+                let y = pos.offset[1].max(0.0);
+                mod_scroll_y.store(y.to_bits(), Ordering::Relaxed);
+                let row = (y / MOD_ROW_STRIDE) as u32;
+                if mod_scroll_row.swap(row, Ordering::Relaxed) != row {
+                    mod_scroll_dirty.store(true, Ordering::Relaxed);
+                    if let Ok(g) = mod_waker.lock() {
+                        if let Some(ref w) = *g {
+                            w();
+                        }
+                    }
+                }
+            })
             .grow(1.0)
             .min_h(0.0),
     );
 
-    col()
+    let mut body = col()
         .key("tab-workshop-body")
         .w_full()
         .grow(1.0)
@@ -2423,17 +2578,98 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
         .pt(6.0)
         .gap(14.0)
         .transition(Transition::scale(0.99))
-        .child(top_bar)
-        .child(
+        .child(top_bar);
+
+    if let Some(bisect) = s.active_bisect_for_selected() {
+        let status_line = match bisect.phase {
+            crate::mod_manager::BisectPhase::Testing => format!(
+                "MOD BISECTOR ACTIVE  ·  Step {}  ·  {} off / {} active  ·  {} pinned",
+                bisect.step,
+                bisect.disabled_half_count(),
+                bisect.active_half_count(),
+                bisect.pinned_count(),
+            ),
+            crate::mod_manager::BisectPhase::Verifying => format!(
+                "MOD BISECTOR VERIFYING  ·  Testing {} suspect(s) alone with {} pinned baseline",
+                bisect.suspect_count(),
+                bisect.pinned_count(),
+            ),
+            crate::mod_manager::BisectPhase::Found => format!(
+                "MOD BISECTOR READY  ·  Narrowed to {} suspect mod(s) — open to finish or verify",
+                bisect.suspect_count(),
+            ),
+            crate::mod_manager::BisectPhase::PairwiseConflict => {
+                "MOD BISECTOR  ·  Pairwise conflict detected — open to review or restore".to_string()
+            }
+            crate::mod_manager::BisectPhase::Setup => String::new(),
+        };
+        body = body.child(
             row()
+                .key("active-bisect-banner")
                 .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(28.0)
-                .child(left_col)
-                .child(el().w(1.0).h_full().fill(palette::HAIRLINE))
-                .child(inspector),
-        )
+                .px(14.0)
+                .py(9.0)
+                .gap(12.0)
+                .center_y()
+                .justify_between()
+                .radius(10.0)
+                .fill(palette::UPDATE_AMBER_BG)
+                .border(1.0, palette::UPDATE_AMBER.alpha(0.45))
+                .child(
+                    text(status_line)
+                        .font(typo::MONO_SM)
+                        .color(palette::UPDATE_AMBER)
+                        .truncate(),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            row()
+                                .key("btn-banner-resume-bisect")
+                                .px(11.0)
+                                .py(5.0)
+                                .radius(6.0)
+                                .fill(gp.primary)
+                                .hover(gp.primary.alpha(0.88))
+                                .on_press(|s: &mut AppState| s.open_mod_bisector())
+                                .child(
+                                    text("Open Bisector")
+                                        .font(typo::BADGE)
+                                        .color(gp.accent_ink),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .key("btn-banner-restore-bisect")
+                                .px(10.0)
+                                .py(5.0)
+                                .radius(6.0)
+                                .fill(rgba(255, 255, 255, 10))
+                                .border(1.0, palette::HAIRLINE)
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(|s: &mut AppState| s.bisect_restore_original())
+                                .child(
+                                    text("Restore All")
+                                        .font(typo::BADGE)
+                                        .color(palette::TEXT),
+                                ),
+                        ),
+                ),
+        );
+    }
+
+    body.child(
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(28.0)
+            .child(left_col)
+            .child(el().w(1.0).h_full().fill(palette::HAIRLINE))
+            .child(inspector),
+    )
 }
 
 #[derive(Clone, Debug)]

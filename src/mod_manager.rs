@@ -2060,3 +2060,681 @@ pub fn install_mod_archive_selection(
         location_summary: target_rel_location.to_string(),
     })
 }
+
+// ============================================================================
+// Mod Crash Bisector (Binary Search / `git bisect` for Mods with Pinned Baseline)
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum BisectModKind {
+    Local,
+    Workshop,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct BisectModKey {
+    pub kind: BisectModKind,
+    pub id: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BisectModRole {
+    Pinned,
+    ActiveHalf,
+    DisabledHalf,
+    Eliminated,
+    Suspect,
+}
+
+#[derive(Clone, Debug)]
+pub struct BisectModEntry {
+    pub key: BisectModKey,
+    pub name: String,
+    pub name_lower: String,
+    pub root_label: String,
+    pub root_lower: String,
+    pub initially_enabled: bool,
+    pub suggested_pin: bool,
+    pub role: BisectModRole,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BisectPhase {
+    Setup,
+    Testing,
+    Found,
+    Verifying,
+    PairwiseConflict,
+}
+
+#[derive(Clone, Debug)]
+pub struct BisectSession {
+    pub appid: u32,
+    pub phase: BisectPhase,
+    pub step: usize,
+    pub verified: bool,
+    pub mods: Vec<BisectModEntry>,
+}
+
+/// Heuristic detector for baseline mod loaders / core frameworks that should usually stay
+/// pinned (never disabled) while bisecting a crash.
+/// Matches ONLY the mod's own `name` (never `root_label`, otherwise every plugin living inside
+/// a `RED4ext/`, `Redscript/`, or `Cyber Engine Tweaks/` folder would be falsely flagged!).
+pub fn is_likely_baseline_mod(name: &str, _root_label: &str) -> bool {
+    let low = name.to_lowercase();
+    let trimmed = low.trim();
+
+    // Strip common archive/script extensions and leading load-order digits (e.g. "000_ArchiveXL.archive")
+    let stem = trimmed
+        .strip_suffix(".archive")
+        .or_else(|| trimmed.strip_suffix(".xl"))
+        .or_else(|| trimmed.strip_suffix(".reds"))
+        .or_else(|| trimmed.strip_suffix(".dll"))
+        .or_else(|| trimmed.strip_suffix(".asi"))
+        .or_else(|| trimmed.strip_suffix(".pak"))
+        .or_else(|| trimmed.strip_suffix(".esp"))
+        .or_else(|| trimmed.strip_suffix(".esm"))
+        .or_else(|| trimmed.strip_suffix(".esl"))
+        .unwrap_or(trimmed);
+    let clean_stem = stem
+        .trim_start_matches(|c: char| c.is_ascii_digit() || c == '_' || c == '-' || c == ' ');
+
+    if clean_stem == "cet" || clean_stem == "mcm" || clean_stem == "amm" {
+        return true;
+    }
+
+    // Tokens that clothing/addon mods often append as suffixes (e.g. `Outfit_ArchiveXL.archive`):
+    // only match when the mod's own stem starts with or equals the framework name!
+    const PREFIX_FRAMEWORKS: &[&str] = &[
+        "archivexl",
+        "tweakxl",
+        "codeware",
+        "red4ext",
+        "redscript",
+        "equipment-ex",
+        "equipmentex",
+        "virtual atelier",
+        "audioware",
+        "cyber engine tweaks",
+        "mod settings",
+        "native settings",
+        "input loader",
+        "browser extension",
+        "reddata",
+        "redfilesystem",
+        "redhottools",
+    ];
+    for tok in PREFIX_FRAMEWORKS {
+        if let Some(rest) = clean_stem.strip_prefix(tok) {
+            if rest.is_empty()
+                || rest.starts_with(|c: char| {
+                    c == ' ' || c == '_' || c == '-' || c == '.' || c == 'v' || c.is_ascii_digit()
+                })
+            {
+                return true;
+            }
+        }
+    }
+
+    // Unambiguous engine/loader framework keywords safe for substring matching
+    const CONTAINS_FRAMEWORKS: &[&str] = &[
+        "bepinex",
+        "ue4ss",
+        "skse",
+        "f4se",
+        "sfse",
+        "nvse",
+        "obse",
+        "reframework",
+        "address library",
+        "script extender",
+        "melonloader",
+        "smapi",
+        "harmony",
+        "mod engine",
+        "modloader",
+        "mod loader",
+        "dinput8",
+        "engine fixes",
+        "unofficial patch",
+        "corelib",
+        "core lib",
+        "framework",
+        "skyui",
+        "mod configuration menu",
+        "uiextensions",
+        "base mod",
+        "material and texture override",
+        "appearance menu mod",
+    ];
+    CONTAINS_FRAMEWORKS.iter().any(|n| clean_stem.contains(n))
+}
+
+impl BisectSession {
+    pub fn new_setup(appid: u32, mut mods: Vec<BisectModEntry>) -> Self {
+        for m in &mut mods {
+            m.name_lower = m.name.to_lowercase();
+            m.root_lower = m.root_label.to_lowercase();
+            m.suggested_pin = is_likely_baseline_mod(&m.name, &m.root_label);
+            m.role = BisectModRole::ActiveHalf;
+        }
+        mods.sort_by(|a, b| {
+            b.suggested_pin
+                .cmp(&a.suggested_pin)
+                .then_with(|| a.name_lower.cmp(&b.name_lower))
+        });
+        Self {
+            appid,
+            phase: BisectPhase::Setup,
+            step: 0,
+            verified: false,
+            mods,
+        }
+    }
+
+    pub fn pinned_count(&self) -> usize {
+        self.mods
+            .iter()
+            .filter(|m| m.role == BisectModRole::Pinned)
+            .count()
+    }
+
+    pub fn unpinned_pool_count(&self) -> usize {
+        self.mods
+            .iter()
+            .filter(|m| m.role != BisectModRole::Pinned)
+            .count()
+    }
+
+    pub fn suggested_unpinned_count(&self) -> usize {
+        self.mods
+            .iter()
+            .filter(|m| m.suggested_pin && m.role != BisectModRole::Pinned)
+            .count()
+    }
+
+    pub fn active_half_count(&self) -> usize {
+        self.mods
+            .iter()
+            .filter(|m| m.role == BisectModRole::ActiveHalf)
+            .count()
+    }
+
+    pub fn disabled_half_count(&self) -> usize {
+        self.mods
+            .iter()
+            .filter(|m| m.role == BisectModRole::DisabledHalf)
+            .count()
+    }
+
+    pub fn suspect_count(&self) -> usize {
+        match self.phase {
+            BisectPhase::Testing => self.active_half_count() + self.disabled_half_count(),
+            BisectPhase::Found | BisectPhase::Verifying | BisectPhase::PairwiseConflict => self
+                .mods
+                .iter()
+                .filter(|m| m.role == BisectModRole::Suspect)
+                .count(),
+            BisectPhase::Setup => self.unpinned_pool_count(),
+        }
+    }
+
+    pub fn estimated_total_steps(&self) -> usize {
+        let n = self.unpinned_pool_count();
+        if n <= 1 {
+            return 0;
+        }
+        let mut steps = 0usize;
+        let mut cur = n;
+        while cur > 3 {
+            cur = cur.div_ceil(2);
+            steps += 1;
+        }
+        steps.max(1)
+    }
+
+    pub fn toggle_pin(&mut self, key: BisectModKey) {
+        if self.phase != BisectPhase::Setup {
+            return;
+        }
+        if let Some(m) = self.mods.iter_mut().find(|m| m.key == key) {
+            m.role = if m.role == BisectModRole::Pinned {
+                BisectModRole::ActiveHalf
+            } else {
+                BisectModRole::Pinned
+            };
+        }
+    }
+
+    pub fn pin_all_suggested(&mut self) {
+        if self.phase != BisectPhase::Setup {
+            return;
+        }
+        for m in &mut self.mods {
+            if m.suggested_pin {
+                m.role = BisectModRole::Pinned;
+            }
+        }
+    }
+
+    fn split_indices(&mut self, indices: &[usize]) {
+        let mid = (indices.len() / 2).max(1);
+        for (pos, &idx) in indices.iter().enumerate() {
+            self.mods[idx].role = if pos < mid {
+                BisectModRole::DisabledHalf
+            } else {
+                BisectModRole::ActiveHalf
+            };
+        }
+    }
+
+    pub fn start(&mut self) -> Result<(), String> {
+        let pool: Vec<usize> = self
+            .mods
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role != BisectModRole::Pinned)
+            .map(|(i, _)| i)
+            .collect();
+        if pool.len() < 2 {
+            return Err("Need at least 2 unpinned enabled mods to bisect".into());
+        }
+        self.verified = false;
+        self.step = 1;
+        self.phase = BisectPhase::Testing;
+        self.split_indices(&pool);
+        Ok(())
+    }
+
+    /// User reports the crash disappeared while `DisabledHalf` was OFF and `ActiveHalf` was ON.
+    /// Therefore the culprit is inside `DisabledHalf` (or is a pairwise conflict).
+    pub fn report_crash_gone(&mut self) {
+        match self.phase {
+            BisectPhase::Testing => {
+                let disabled_idxs: Vec<usize> = self
+                    .mods
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.role == BisectModRole::DisabledHalf)
+                    .map(|(i, _)| i)
+                    .collect();
+                for m in &mut self.mods {
+                    if m.role == BisectModRole::ActiveHalf {
+                        m.role = BisectModRole::Eliminated;
+                    }
+                }
+                if disabled_idxs.len() <= 3 {
+                    for &idx in &disabled_idxs {
+                        self.mods[idx].role = BisectModRole::Suspect;
+                    }
+                    self.phase = BisectPhase::Found;
+                } else {
+                    self.step += 1;
+                    self.split_indices(&disabled_idxs);
+                }
+            }
+            BisectPhase::Verifying => {
+                // Suspect(s) ran cleanly alone with pinned baseline -> pairwise conflict!
+                self.verified = false;
+                self.phase = BisectPhase::PairwiseConflict;
+            }
+            _ => {}
+        }
+    }
+
+    /// User reports the crash STILL occurred while `ActiveHalf` was ON and `DisabledHalf` was OFF.
+    /// Therefore the culprit is inside `ActiveHalf`.
+    pub fn report_still_crashes(&mut self) {
+        match self.phase {
+            BisectPhase::Testing => {
+                let active_idxs: Vec<usize> = self
+                    .mods
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.role == BisectModRole::ActiveHalf)
+                    .map(|(i, _)| i)
+                    .collect();
+                for m in &mut self.mods {
+                    if m.role == BisectModRole::DisabledHalf {
+                        m.role = BisectModRole::Eliminated;
+                    }
+                }
+                if active_idxs.len() <= 3 {
+                    for &idx in &active_idxs {
+                        self.mods[idx].role = BisectModRole::Suspect;
+                    }
+                    self.phase = BisectPhase::Found;
+                } else {
+                    self.step += 1;
+                    self.split_indices(&active_idxs);
+                }
+            }
+            BisectPhase::Verifying => {
+                self.verified = true;
+                self.phase = BisectPhase::Found;
+            }
+            _ => {}
+        }
+    }
+
+    /// Continue splitting a `<= 3` handful of suspects down to a single culprit.
+    pub fn narrow_further(&mut self) -> Result<(), String> {
+        if self.phase != BisectPhase::Found {
+            return Err("Not in Found state".into());
+        }
+        let suspect_idxs: Vec<usize> = self
+            .mods
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == BisectModRole::Suspect)
+            .map(|(i, _)| i)
+            .collect();
+        if suspect_idxs.len() < 2 {
+            return Err("Already narrowed to a single culprit".into());
+        }
+        self.verified = false;
+        self.step += 1;
+        self.phase = BisectPhase::Testing;
+        self.split_indices(&suspect_idxs);
+        Ok(())
+    }
+
+    /// Test ONLY `Pinned + Suspect` enabled to prove standalone crash vs pairwise conflict.
+    pub fn start_verify_alone(&mut self) {
+        if self.phase == BisectPhase::Found && self.suspect_count() > 0 {
+            self.phase = BisectPhase::Verifying;
+        }
+    }
+
+    /// Desired on-disk enabled state for every tracked mod during the active bisect phase.
+    pub fn desired_enabled_states(&self) -> Vec<(BisectModKey, bool)> {
+        self.mods
+            .iter()
+            .map(|m| {
+                let on = match self.phase {
+                    BisectPhase::Setup => m.initially_enabled,
+                    BisectPhase::Testing => {
+                        matches!(m.role, BisectModRole::Pinned | BisectModRole::ActiveHalf)
+                    }
+                    BisectPhase::Verifying => {
+                        matches!(m.role, BisectModRole::Pinned | BisectModRole::Suspect)
+                    }
+                    BisectPhase::Found | BisectPhase::PairwiseConflict => {
+                        matches!(m.role, BisectModRole::Pinned | BisectModRole::ActiveHalf)
+                    }
+                };
+                (m.key, on)
+            })
+            .collect()
+    }
+
+    pub fn restore_original_states(&self) -> Vec<(BisectModKey, bool)> {
+        self.mods
+            .iter()
+            .map(|m| (m.key, m.initially_enabled))
+            .collect()
+    }
+
+    pub fn disable_culprits_restore_rest_states(&self) -> Vec<(BisectModKey, bool)> {
+        self.mods
+            .iter()
+            .map(|m| {
+                let on = if m.role == BisectModRole::Suspect {
+                    false
+                } else {
+                    m.initially_enabled
+                };
+                (m.key, on)
+            })
+            .collect()
+    }
+
+    pub fn to_tsv(&self) -> String {
+        let phase_s = match self.phase {
+            BisectPhase::Setup => "setup",
+            BisectPhase::Testing => "testing",
+            BisectPhase::Found => "found",
+            BisectPhase::Verifying => "verifying",
+            BisectPhase::PairwiseConflict => "pairwise",
+        };
+        let mut out = format!(
+            "v1\t{}\t{}\t{}\t{}\n",
+            self.appid,
+            phase_s,
+            self.step,
+            if self.verified { "1" } else { "0" }
+        );
+        for m in &self.mods {
+            let kind_s = match m.key.kind {
+                BisectModKind::Local => "L",
+                BisectModKind::Workshop => "W",
+            };
+            let role_s = match m.role {
+                BisectModRole::Pinned => "P",
+                BisectModRole::ActiveHalf => "A",
+                BisectModRole::DisabledHalf => "D",
+                BisectModRole::Eliminated => "E",
+                BisectModRole::Suspect => "S",
+            };
+            let clean_name = m.name.replace(['\t', '\n', '\r'], " ");
+            let clean_root = m.root_label.replace(['\t', '\n', '\r'], " ");
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                kind_s,
+                m.key.id,
+                if m.initially_enabled { "1" } else { "0" },
+                if m.suggested_pin { "1" } else { "0" },
+                role_s,
+                clean_root,
+                clean_name
+            ));
+        }
+        out
+    }
+
+    pub fn from_tsv(raw: &str) -> Option<Self> {
+        let mut lines = raw.lines();
+        let hdr: Vec<&str> = lines.next()?.split('\t').collect();
+        if hdr.len() < 5 || hdr[0] != "v1" {
+            return None;
+        }
+        let appid = hdr[1].parse::<u32>().ok()?;
+        let phase = match hdr[2] {
+            "setup" => BisectPhase::Setup,
+            "testing" => BisectPhase::Testing,
+            "found" => BisectPhase::Found,
+            "verifying" => BisectPhase::Verifying,
+            "pairwise" => BisectPhase::PairwiseConflict,
+            _ => return None,
+        };
+        let step = hdr[3].parse::<usize>().ok()?;
+        let verified = hdr[4] == "1";
+
+        let mut mods = Vec::new();
+        for line in lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let p: Vec<&str> = line.splitn(7, '\t').collect();
+            if p.len() < 7 {
+                continue;
+            }
+            let kind = match p[0] {
+                "L" => BisectModKind::Local,
+                "W" => BisectModKind::Workshop,
+                _ => continue,
+            };
+            let Ok(id) = p[1].parse::<u64>() else {
+                continue;
+            };
+            let initially_enabled = p[2] == "1";
+            let suggested_pin = p[3] == "1";
+            let role = match p[4] {
+                "P" => BisectModRole::Pinned,
+                "A" => BisectModRole::ActiveHalf,
+                "D" => BisectModRole::DisabledHalf,
+                "E" => BisectModRole::Eliminated,
+                "S" => BisectModRole::Suspect,
+                _ => BisectModRole::Eliminated,
+            };
+            let root_label = p[5].to_string();
+            let name = p[6].to_string();
+            mods.push(BisectModEntry {
+                key: BisectModKey { kind, id },
+                name_lower: name.to_lowercase(),
+                root_lower: root_label.to_lowercase(),
+                root_label,
+                name,
+                initially_enabled,
+                suggested_pin,
+                role,
+            });
+        }
+        Some(Self {
+            appid,
+            phase,
+            step,
+            verified,
+            mods,
+        })
+    }
+}
+
+pub fn bisect_session_path(appid: u32) -> PathBuf {
+    crate::steam::app_config_dir().join(format!("bisect_{appid}.tsv"))
+}
+
+pub fn save_bisect_session(session: &BisectSession) -> Result<(), String> {
+    let path = bisect_session_path(session.appid);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("tsv.tmp");
+    fs::write(&tmp, session.to_tsv()).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+pub fn load_bisect_session(appid: u32) -> Option<BisectSession> {
+    let raw = fs::read_to_string(bisect_session_path(appid)).ok()?;
+    BisectSession::from_tsv(&raw)
+}
+
+pub fn delete_bisect_session(appid: u32) {
+    let _ = fs::remove_file(bisect_session_path(appid));
+}
+
+#[cfg(test)]
+mod bisect_tests {
+    use super::*;
+
+    fn mk_mod(id: u64, name: &str, kind: BisectModKind) -> BisectModEntry {
+        let root_label = if kind == BisectModKind::Workshop {
+            "Workshop".to_string()
+        } else {
+            "~mods".to_string()
+        };
+        BisectModEntry {
+            key: BisectModKey { kind, id },
+            name_lower: name.to_lowercase(),
+            root_lower: root_label.to_lowercase(),
+            name: name.to_string(),
+            root_label,
+            initially_enabled: true,
+            suggested_pin: false,
+            role: BisectModRole::ActiveHalf,
+        }
+    }
+
+    #[test]
+    fn bisect_pins_baseline_narrows_to_culprit_and_roundtrips_tsv() {
+        let mut entries = vec![mk_mod(1, "UE4SS Framework", BisectModKind::Local)];
+        for i in 2..=17 {
+            entries.push(mk_mod(i, &format!("GameplayMod_{i:02}"), BisectModKind::Local));
+        }
+        let mut s = BisectSession::new_setup(12345, entries);
+        assert_eq!(s.suggested_unpinned_count(), 1);
+        s.pin_all_suggested();
+        assert_eq!(s.pinned_count(), 1);
+        assert_eq!(s.unpinned_pool_count(), 16);
+
+        s.start().expect("start bisect");
+        assert_eq!(s.phase, BisectPhase::Testing);
+        assert_eq!(s.disabled_half_count(), 8);
+        assert_eq!(s.active_half_count(), 8);
+
+        // Pick a hidden culprit in the unpinned pool and simulate binary search
+        let culprit = s
+            .mods
+            .iter()
+            .find(|m| m.name == "GameplayMod_05")
+            .unwrap()
+            .key;
+        let pin_key = BisectModKey {
+            kind: BisectModKind::Local,
+            id: 1,
+        };
+
+        let mut guard = 0;
+        while s.phase == BisectPhase::Testing {
+            guard += 1;
+            assert!(guard <= 6, "binary search took too many steps");
+            let states: HashMap<BisectModKey, bool> =
+                s.desired_enabled_states().into_iter().collect();
+            // Pinned baseline must NEVER be disabled
+            assert_eq!(states.get(&pin_key), Some(&true));
+            if states.get(&culprit) == Some(&true) {
+                s.report_still_crashes();
+            } else {
+                s.report_crash_gone();
+            }
+        }
+
+        assert_eq!(s.phase, BisectPhase::Found);
+        assert!(s.suspect_count() <= 3);
+        // Narrow all the way to 1 culprit
+        while s.suspect_count() > 1 {
+            s.narrow_further().unwrap();
+            let states: HashMap<BisectModKey, bool> =
+                s.desired_enabled_states().into_iter().collect();
+            if states.get(&culprit) == Some(&true) {
+                s.report_still_crashes();
+            } else {
+                s.report_crash_gone();
+            }
+        }
+        assert_eq!(s.suspect_count(), 1);
+        assert!(s
+            .mods
+            .iter()
+            .any(|m| m.key == culprit && m.role == BisectModRole::Suspect));
+
+        // Verify crash-proof TSV persistence round-trip
+        let parsed = BisectSession::from_tsv(&s.to_tsv()).expect("parse TSV");
+        assert_eq!(parsed.appid, 12345);
+        assert_eq!(parsed.phase, BisectPhase::Found);
+        assert_eq!(parsed.pinned_count(), 1);
+        assert_eq!(parsed.suspect_count(), 1);
+
+        // Verify pairwise conflict detection path
+        s.start_verify_alone();
+        assert_eq!(s.phase, BisectPhase::Verifying);
+        s.report_crash_gone();
+        assert_eq!(s.phase, BisectPhase::PairwiseConflict);
+
+        // Verify keep-culprit-disabled map keeps culprit OFF and restores pinned + others ON
+        let finish_map: HashMap<BisectModKey, bool> =
+            s.disable_culprits_restore_rest_states().into_iter().collect();
+        assert_eq!(finish_map.get(&culprit), Some(&false));
+        assert_eq!(finish_map.get(&pin_key), Some(&true));
+        assert_eq!(finish_map.values().filter(|&&on| !on).count(), 1);
+
+        // Plugins inside a loader folder & ArchiveXL clothing addons must NOT be falsely flagged
+        assert!(!is_likely_baseline_mod("CoolJacketV2", "RED4ext"));
+        assert!(!is_likely_baseline_mod("BetterHeadlights", "Redscript"));
+        assert!(!is_likely_baseline_mod("Batgirl_Casual_Outfit_ArchiveXL.archive", "Archives"));
+        assert!(!is_likely_baseline_mod("Bodysuit_Spandex_ArchiveXL.xl", "Archives"));
+        assert!(is_likely_baseline_mod("ArchiveXL", "RED4ext"));
+        assert!(is_likely_baseline_mod("ArchiveXL.archive", "Archives"));
+        assert!(is_likely_baseline_mod("Codeware", "RED4ext"));
+    }
+}

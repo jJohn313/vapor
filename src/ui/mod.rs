@@ -10,7 +10,11 @@ use crate::launch_opts::{
 };
 use crate::model::{AppMode, AppState, ViewTier, WizardPhase};
 use crate::theme::{GamePalette, palette, rgba, typo};
-use rune::{Cx, El, ScrollSpec, SurfaceFit, col, el, row, spacer, text, text_input};
+use rune::{
+    Cx, El, GrowthSpec, ScrollSpec, SurfaceFit, col, el, row, spacer, text, text_input,
+};
+use std::borrow::Cow;
+use std::rc::Rc;
 
 pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let gp = s.active_palette();
@@ -54,6 +58,10 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
 
     if s.mod_archive_modal.is_some() {
         root = root.child(mod_archive_installer_modal(s, gp));
+    }
+
+    if s.mod_bisector_open {
+        root = root.child(mod_bisector_modal(s, gp));
     }
 
     if s.storage_hygiene_open {
@@ -3382,6 +3390,963 @@ fn mod_archive_installer_modal(s: &AppState, gp: GamePalette) -> El {
         );
 
     el().key("mod-archive-modal-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(rgba(4, 6, 10, 185))
+        .center()
+        .child(card)
+}
+
+fn mod_bisector_modal(s: &AppState, gp: GamePalette) -> El {
+    use crate::mod_manager::{BisectModKind, BisectModRole, BisectPhase};
+
+    let Some(b) = s.active_bisect.as_ref() else {
+        return el();
+    };
+    let game = s
+        .games
+        .iter()
+        .find(|g| g.appid == b.appid)
+        .unwrap_or_else(|| s.selected_game());
+
+    let pinned_n = b.pinned_count();
+    let unpinned_n = b.unpinned_pool_count();
+    let est_steps = b.estimated_total_steps();
+    let suggested_unpinned = b.suggested_unpinned_count();
+
+    let subtitle = match b.phase {
+        BisectPhase::Setup => format!(
+            "{} enabled mod(s) · {} pinned baseline · ~{} bisect step(s)",
+            b.mods.len(),
+            pinned_n,
+            est_steps
+        ),
+        BisectPhase::Testing => format!(
+            "Step {} · {} suspect(s) remaining · {} pinned baseline always ON",
+            b.step,
+            b.suspect_count(),
+            pinned_n
+        ),
+        BisectPhase::Verifying => format!(
+            "Verification pass · Testing {} suspect(s) alone with {} pinned baseline",
+            b.suspect_count(),
+            pinned_n
+        ),
+        BisectPhase::Found => format!(
+            "Narrowed to {} suspect mod(s) in {} step(s){}",
+            b.suspect_count(),
+            b.step,
+            if b.verified { " · Verified standalone" } else { "" }
+        ),
+        BisectPhase::PairwiseConflict => format!(
+            "Pairwise conflict detected after {} step(s) · {} suspect(s) clean alone",
+            b.step,
+            b.suspect_count()
+        ),
+    };
+
+    let mut card = col()
+        .key("mod-bisector-modal-card")
+        .w(680.0)
+        .padding(22.0)
+        .gap(12.0)
+        .radius(16.0)
+        .fill(gp.bg_deep.alpha(0.97))
+        .border(1.0, gp.accent_border)
+        .backdrop_blur(18.0)
+        .modal(false, |s: &mut AppState| s.close_mod_bisector())
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    col()
+                        .gap(2.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text(format!("MOD CRASH BISECTOR · {}", game.title.to_uppercase()))
+                                .font(typo::LABEL)
+                                .color(gp.primary)
+                                .truncate(),
+                        )
+                        .child(
+                            text(subtitle)
+                                .font(typo::MONO_SM)
+                                .color(palette::TEXT_SECONDARY),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("btn-close-mod-bisector")
+                        .w(30.0)
+                        .h(30.0)
+                        .center()
+                        .radius(7.0)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.close_mod_bisector())
+                        .child(svg(&icons::CLOSE, 13.0, palette::TEXT_SECONDARY)),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT));
+
+    match b.phase {
+        BisectPhase::Setup => {
+            const ROW_H: f32 = 34.0;
+            const VIEWPORT_H: f32 = 450.0;
+
+            let q = s.mod_bisector_search.text.trim().to_lowercase();
+            let pinned_only = s.mod_bisector_pinned_only;
+
+            // Zero-allocation match pass using precomputed lowercase strings
+            let matching_idxs: Rc<Vec<usize>> = Rc::new(
+                b.mods
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| {
+                        if pinned_only && m.role != BisectModRole::Pinned {
+                            return false;
+                        }
+                        if q.is_empty() {
+                            return true;
+                        }
+                        m.name_lower.contains(&q) || m.root_lower.contains(&q)
+                    })
+                    .map(|(i, _)| i)
+                    .collect(),
+            );
+
+            let total_matches = matching_idxs.len();
+            let list_body = if total_matches == 0 {
+                col()
+                    .w_full()
+                    .child(
+                        text(if pinned_only {
+                            "No pinned baseline mods yet — click mods in the list to pin them."
+                        } else {
+                            "No mods match this filter."
+                        })
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT_MUTED),
+                    )
+            } else {
+                let idxs_key = Rc::clone(&matching_idxs);
+                let idxs_build = Rc::clone(&matching_idxs);
+                col()
+                    .key("bisect-virtual-rows")
+                    .w_full()
+                    .gap(4.0)
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        total_matches,
+                        ROW_H + 4.0,
+                        move |_s: &AppState, i| {
+                            let idx = idxs_key.get(i).copied().unwrap_or(i);
+                            Cow::Owned(format!("bisect-r-{idx}"))
+                        },
+                        move |s: &AppState, i| {
+                            let Some(idx) = idxs_build.get(i).copied() else {
+                                return el().h(ROW_H);
+                            };
+                            let Some(m) = s
+                                .active_bisect
+                                .as_ref()
+                                .and_then(|bs| bs.mods.get(idx))
+                            else {
+                                return el().h(ROW_H);
+                            };
+                            let is_pinned = m.role == BisectModRole::Pinned;
+                            let key = m.key;
+                            let kind_tag = match m.key.kind {
+                                BisectModKind::Local => m.root_label.as_str(),
+                                BisectModKind::Workshop => "Workshop",
+                            };
+                            let mut right_meta = row().gap(6.0).center_y();
+                            if m.suggested_pin && !is_pinned {
+                                right_meta = right_meta.child(
+                                    text("framework")
+                                        .font(typo::BADGE)
+                                        .color(palette::UPDATE_AMBER),
+                                );
+                            }
+                            right_meta = right_meta
+                                .child(
+                                    text(kind_tag)
+                                        .font(typo::BADGE)
+                                        .color(palette::TEXT_MUTED),
+                                )
+                                .child(
+                                    row()
+                                        .px(7.0)
+                                        .py(2.0)
+                                        .radius(4.0)
+                                        .fill(if is_pinned {
+                                            gp.primary.alpha(0.22)
+                                        } else {
+                                            rgba(255, 255, 255, 7)
+                                        })
+                                        .child(
+                                            text(if is_pinned { "PINNED" } else { "Bisect Pool" })
+                                                .font(typo::BADGE)
+                                                .color(if is_pinned {
+                                                    gp.primary
+                                                } else {
+                                                    palette::TEXT_MUTED
+                                                }),
+                                        ),
+                                );
+
+                            row()
+                                .w_full()
+                                .h(ROW_H)
+                                .px(10.0)
+                                .gap(8.0)
+                                .center_y()
+                                .justify_between()
+                                .radius(6.0)
+                                .fill(if is_pinned {
+                                    gp.accent_soft
+                                } else {
+                                    rgba(255, 255, 255, 6)
+                                })
+                                .border(
+                                    1.0,
+                                    if is_pinned {
+                                        gp.accent_border
+                                    } else {
+                                        rune::Color::TRANSPARENT
+                                    },
+                                )
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(move |s: &mut AppState| s.bisect_toggle_pin(key))
+                                .child(
+                                    row()
+                                        .gap(8.0)
+                                        .center_y()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .child(
+                                            text(if is_pinned { "★" } else { "○" })
+                                                .font(typo::MONO_SM)
+                                                .color(if is_pinned {
+                                                    gp.primary
+                                                } else {
+                                                    palette::TEXT_MUTED
+                                                }),
+                                        )
+                                        .child(
+                                            text(m.name.clone())
+                                                .font(typo::MONO_SM)
+                                                .color(if is_pinned {
+                                                    palette::TEXT
+                                                } else {
+                                                    palette::TEXT_SECONDARY
+                                                })
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(right_meta)
+                        },
+                    )
+                    .virtual_rows_version((b.appid, pinned_only, q.clone(), total_matches, pinned_n))
+            };
+
+            let mut tools_row = row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(32.0)
+                        .px(10.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(rgba(0, 0, 0, 95))
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .child(
+                            text_input(&s.mod_bisector_search, typo::MONO_SM)
+                                .key("input-bisector-pin-search")
+                                .single_line()
+                                .w_full()
+                                .color(palette::TEXT)
+                                .placeholder(
+                                    "Search mods to pin as baseline (never disabled)…",
+                                    palette::TEXT_MUTED,
+                                )
+                                .on_edit(|s: &mut AppState| &mut s.mod_bisector_search),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("btn-bisect-filter-pinned")
+                        .px(9.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .fill(if pinned_only {
+                            gp.primary.alpha(0.22)
+                        } else {
+                            rgba(255, 255, 255, 8)
+                        })
+                        .border(
+                            1.0,
+                            if pinned_only {
+                                gp.accent_border
+                            } else {
+                                palette::HAIRLINE_SOFT
+                            },
+                        )
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| {
+                            s.mod_bisector_pinned_only = !s.mod_bisector_pinned_only;
+                            s.reset_bisector_scroll();
+                        })
+                        .child(
+                            text(format!("Pinned ({pinned_n})"))
+                                .font(typo::BADGE)
+                                .color(if pinned_only {
+                                    gp.primary
+                                } else {
+                                    palette::TEXT_SECONDARY
+                                }),
+                        ),
+                );
+            if suggested_unpinned > 0 {
+                tools_row = tools_row.child(
+                    row()
+                        .key("btn-bisect-pin-suggested")
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .fill(palette::UPDATE_AMBER_BG)
+                        .border(1.0, palette::UPDATE_AMBER.alpha(0.45))
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.bisect_pin_all_suggested())
+                        .child(
+                            text(format!("Pin {suggested_unpinned} Framework(s)"))
+                                .font(typo::BADGE)
+                                .color(palette::UPDATE_AMBER),
+                        ),
+                );
+            }
+
+            card = card
+                .child(
+                    text("Step 1 — Click any essential baseline or dependency mod below to pin it so it stays enabled across every split. Your full load order is snapshotted to disk before any mod is toggled.")
+                        .font(typo::BODY)
+                        .color(palette::TEXT_SECONDARY)
+                        .wrap(),
+                )
+                .child(tools_row)
+                .child(
+                    col()
+                        .key("bisector-mod-scroll")
+                        .w_full()
+                        .h(VIEWPORT_H)
+                        .padding(8.0)
+                        .radius(8.0)
+                        .fill(rgba(0, 0, 0, 95))
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .child(list_body),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .justify_end()
+                        .child(
+                            row()
+                                .key("btn-bisect-cancel")
+                                .px(14.0)
+                                .py(8.0)
+                                .radius(8.0)
+                                .fill(rgba(255, 255, 255, 8))
+                                .border(1.0, palette::HAIRLINE_SOFT)
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(|s: &mut AppState| s.close_mod_bisector())
+                                .child(
+                                    text("Cancel")
+                                        .font(typo::BUTTON)
+                                        .color(palette::TEXT_SECONDARY),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .key("btn-bisect-start")
+                                .px(16.0)
+                                .py(8.0)
+                                .radius(8.0)
+                                .fill(if unpinned_n >= 2 {
+                                    gp.primary
+                                } else {
+                                    rgba(255, 255, 255, 10)
+                                })
+                                .hover(gp.primary.alpha(0.86))
+                                .on_press(|s: &mut AppState| s.bisect_start())
+                                .child(
+                                    text(format!(
+                                        "Start Bisecting ({unpinned_n} mods · ~{est_steps} steps)"
+                                    ))
+                                    .font(typo::BUTTON)
+                                    .color(if unpinned_n >= 2 {
+                                        gp.accent_ink
+                                    } else {
+                                        palette::TEXT_MUTED
+                                    }),
+                                ),
+                        ),
+                );
+        }
+        BisectPhase::Testing => {
+            const PREVIEW_CAP: usize = 35;
+            let off_n = b.disabled_half_count();
+            let on_n = b.active_half_count();
+
+            let mut off_list = col().w_full().gap(3.0);
+            let mut on_list = col().w_full().gap(3.0);
+            let mut off_shown = 0usize;
+            let mut on_shown = 0usize;
+            for m in &b.mods {
+                match m.role {
+                    BisectModRole::DisabledHalf => {
+                        if off_shown < PREVIEW_CAP {
+                            off_shown += 1;
+                            off_list = off_list.child(
+                                text(format!("✕  {}", m.name))
+                                    .font(typo::MONO_SM)
+                                    .color(palette::TEXT_MUTED)
+                                    .truncate(),
+                            );
+                        }
+                    }
+                    BisectModRole::Pinned => {
+                        if on_shown < PREVIEW_CAP {
+                            on_shown += 1;
+                            on_list = on_list.child(
+                                text(format!("★  {} (pinned)", m.name))
+                                    .font(typo::MONO_SM)
+                                    .color(gp.primary)
+                                    .truncate(),
+                            );
+                        }
+                    }
+                    BisectModRole::ActiveHalf => {
+                        if on_shown < PREVIEW_CAP {
+                            on_shown += 1;
+                            on_list = on_list.child(
+                                text(format!("●  {}", m.name))
+                                    .font(typo::MONO_SM)
+                                    .color(palette::TEXT)
+                                    .truncate(),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if off_n > off_shown {
+                off_list = off_list.child(
+                    text(format!("… +{} more disabled mod(s)", off_n - off_shown))
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT_MUTED),
+                );
+            }
+            let total_on_plus_pin = on_n + pinned_n;
+            if total_on_plus_pin > on_shown {
+                on_list = on_list.child(
+                    text(format!(
+                        "… +{} more active/pinned mod(s)",
+                        total_on_plus_pin - on_shown
+                    ))
+                    .font(typo::MONO_SM)
+                    .color(palette::TEXT_MUTED),
+                );
+            }
+
+            let stat_chip = |lbl: &str, val: String, col_accent: rune::Color| -> El {
+                col()
+                    .grow(1.0)
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(2.0)
+                    .radius(8.0)
+                    .fill(rgba(255, 255, 255, 6))
+                    .border(1.0, palette::HAIRLINE_SOFT)
+                    .child(text(lbl).font(typo::BADGE).color(palette::TEXT_MUTED))
+                    .child(text(val).font(typo::MONO_SM).color(col_accent))
+            };
+
+            card = card
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(stat_chip(
+                            "DISABLED HALF (OFF)",
+                            format!("{off_n} mod(s)"),
+                            palette::UPDATE_AMBER,
+                        ))
+                        .child(stat_chip(
+                            "ACTIVE HALF (ON)",
+                            format!("{on_n} mod(s)"),
+                            palette::PLAYABLE_GREEN,
+                        ))
+                        .child(stat_chip(
+                            "PINNED BASELINE",
+                            format!("{pinned_n} locked ON"),
+                            gp.primary,
+                        )),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(4.0)
+                                .child(
+                                    text("CURRENTLY DISABLED HALF")
+                                        .font(typo::BADGE)
+                                        .color(palette::TEXT_SECONDARY),
+                                )
+                                .child(
+                                    col()
+                                        .w_full()
+                                        .h(165.0)
+                                        .padding(8.0)
+                                        .radius(8.0)
+                                        .fill(rgba(0, 0, 0, 95))
+                                        .border(1.0, palette::HAIRLINE_SOFT)
+                                        .scroll(ScrollSpec { stick_bottom: false })
+                                        .child(off_list),
+                                ),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(4.0)
+                                .child(
+                                    text("CURRENTLY ACTIVE + PINNED")
+                                        .font(typo::BADGE)
+                                        .color(palette::TEXT_SECONDARY),
+                                )
+                                .child(
+                                    col()
+                                        .w_full()
+                                        .h(165.0)
+                                        .padding(8.0)
+                                        .radius(8.0)
+                                        .fill(rgba(0, 0, 0, 95))
+                                        .border(1.0, palette::HAIRLINE_SOFT)
+                                        .scroll(ScrollSpec { stick_bottom: false })
+                                        .child(on_list),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .px(12.0)
+                        .py(9.0)
+                        .gap(10.0)
+                        .center_y()
+                        .justify_between()
+                        .radius(8.0)
+                        .fill(gp.glass)
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .child(
+                            text("Launch the game now to test this split, then pick what happened below:")
+                                .font(typo::BODY)
+                                .color(palette::TEXT_SECONDARY)
+                                .wrap(),
+                        )
+                        .child(
+                            row()
+                                .key("btn-bisect-launch-game")
+                                .px(12.0)
+                                .py(7.0)
+                                .gap(6.0)
+                                .center_y()
+                                .radius(7.0)
+                                .fill(gp.primary)
+                                .hover(gp.primary.alpha(0.86))
+                                .on_press(|s: &mut AppState| s.bisect_launch_test())
+                                .child(svg(&icons::PLAY, 11.0, gp.accent_ink))
+                                .child(
+                                    text("Launch Game")
+                                        .font(typo::BADGE)
+                                        .color(gp.accent_ink),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .child(
+                            col()
+                                .key("btn-bisect-crash-gone")
+                                .grow(1.0)
+                                .px(14.0)
+                                .py(11.0)
+                                .gap(3.0)
+                                .radius(9.0)
+                                .fill(palette::PLAYABLE_GREEN.alpha(0.16))
+                                .border(1.0, palette::PLAYABLE_GREEN.alpha(0.55))
+                                .hover(palette::PLAYABLE_GREEN.alpha(0.24))
+                                .on_press(|s: &mut AppState| s.bisect_report_crash_gone())
+                                .child(
+                                    text("Crash Gone — Bisect Disabled Half")
+                                        .font(typo::BUTTON)
+                                        .color(palette::PLAYABLE_GREEN),
+                                )
+                                .child(
+                                    text(format!(
+                                        "Game worked → culprit is inside the {off_n} disabled mod(s)"
+                                    ))
+                                    .font(typo::MONO_SM)
+                                    .color(palette::TEXT_SECONDARY)
+                                    .wrap(),
+                                ),
+                        )
+                        .child(
+                            col()
+                                .key("btn-bisect-still-crashes")
+                                .grow(1.0)
+                                .px(14.0)
+                                .py(11.0)
+                                .gap(3.0)
+                                .radius(9.0)
+                                .fill(palette::DANGER_RED.alpha(0.16))
+                                .border(1.0, palette::DANGER_RED.alpha(0.55))
+                                .hover(palette::DANGER_RED.alpha(0.24))
+                                .on_press(|s: &mut AppState| s.bisect_report_still_crashes())
+                                .child(
+                                    text("Still Crashes — Bisect Active Half")
+                                        .font(typo::BUTTON)
+                                        .color(palette::DANGER_RED),
+                                )
+                                .child(
+                                    text(format!(
+                                        "Still broken → narrow down the {on_n} active mod(s)"
+                                    ))
+                                    .font(typo::MONO_SM)
+                                    .color(palette::TEXT_SECONDARY)
+                                    .wrap(),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .justify_between()
+                        .child(
+                            row()
+                                .key("btn-bisect-restore-mid")
+                                .px(12.0)
+                                .py(7.0)
+                                .radius(8.0)
+                                .fill(palette::UPDATE_AMBER_BG)
+                                .border(1.0, palette::UPDATE_AMBER.alpha(0.45))
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(|s: &mut AppState| s.bisect_restore_original())
+                                .child(
+                                    text("Abort & Restore Original Load Order")
+                                        .font(typo::BADGE)
+                                        .color(palette::UPDATE_AMBER),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .key("btn-bisect-minimize")
+                                .px(14.0)
+                                .py(7.0)
+                                .radius(8.0)
+                                .fill(rgba(255, 255, 255, 8))
+                                .border(1.0, palette::HAIRLINE_SOFT)
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(|s: &mut AppState| s.close_mod_bisector())
+                                .child(
+                                    text("Minimize")
+                                        .font(typo::BADGE)
+                                        .color(palette::TEXT_SECONDARY),
+                                ),
+                        ),
+                );
+        }
+        BisectPhase::Verifying => {
+            let mut suspect_list = col().w_full().gap(4.0);
+            for m in b.mods.iter().filter(|m| m.role == BisectModRole::Suspect) {
+                suspect_list = suspect_list.child(
+                    row()
+                        .w_full()
+                        .px(10.0)
+                        .py(6.0)
+                        .justify_between()
+                        .radius(6.0)
+                        .fill(palette::DANGER_RED.alpha(0.12))
+                        .border(1.0, palette::DANGER_RED.alpha(0.35))
+                        .child(text(m.name.clone()).font(typo::MONO_SM).color(palette::TEXT))
+                        .child(
+                            text(m.root_label.clone())
+                                .font(typo::BADGE)
+                                .color(palette::TEXT_MUTED),
+                        ),
+                );
+            }
+
+            card = card
+                .child(
+                    text(format!(
+                        "Only your {pinned_n} pinned baseline mod(s) + the suspect(s) below are enabled right now. Launch once to prove this isn't a pairwise conflict with another mod."
+                    ))
+                    .font(typo::BODY)
+                    .color(palette::TEXT_SECONDARY)
+                    .wrap(),
+                )
+                .child(suspect_list)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .child(
+                            row()
+                                .key("btn-bisect-verify-launch")
+                                .px(13.0)
+                                .py(8.0)
+                                .gap(6.0)
+                                .center_y()
+                                .radius(8.0)
+                                .fill(gp.primary)
+                                .hover(gp.primary.alpha(0.86))
+                                .on_press(|s: &mut AppState| s.bisect_launch_test())
+                                .child(svg(&icons::PLAY, 11.0, gp.accent_ink))
+                                .child(
+                                    text("Launch Game")
+                                        .font(typo::BUTTON)
+                                        .color(gp.accent_ink),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .key("btn-bisect-verify-crashed")
+                                .grow(1.0)
+                                .px(12.0)
+                                .py(8.0)
+                                .center()
+                                .radius(8.0)
+                                .fill(palette::DANGER_RED.alpha(0.18))
+                                .border(1.0, palette::DANGER_RED.alpha(0.55))
+                                .hover(palette::DANGER_RED.alpha(0.28))
+                                .on_press(|s: &mut AppState| s.bisect_report_still_crashes())
+                                .child(
+                                    text("Still Crashes (Confirmed)")
+                                        .font(typo::BUTTON)
+                                        .color(palette::DANGER_RED),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .key("btn-bisect-verify-clean")
+                                .grow(1.0)
+                                .px(12.0)
+                                .py(8.0)
+                                .center()
+                                .radius(8.0)
+                                .fill(palette::UPDATE_AMBER_BG)
+                                .border(1.0, palette::UPDATE_AMBER.alpha(0.55))
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(|s: &mut AppState| s.bisect_report_crash_gone())
+                                .child(
+                                    text("Crash Gone (Pairwise)")
+                                        .font(typo::BUTTON)
+                                        .color(palette::UPDATE_AMBER),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .justify_end()
+                        .child(
+                            row()
+                                .key("btn-bisect-verify-restore")
+                                .px(12.0)
+                                .py(7.0)
+                                .radius(8.0)
+                                .fill(rgba(255, 255, 255, 8))
+                                .border(1.0, palette::HAIRLINE_SOFT)
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(|s: &mut AppState| s.bisect_restore_original())
+                                .child(
+                                    text("Restore Original Load Order")
+                                        .font(typo::BADGE)
+                                        .color(palette::TEXT_SECONDARY),
+                                ),
+                        ),
+                );
+        }
+        BisectPhase::Found | BisectPhase::PairwiseConflict => {
+            let is_pairwise = b.phase == BisectPhase::PairwiseConflict;
+            let suspect_n = b.suspect_count();
+            let mut suspect_list = col().w_full().gap(5.0);
+            for m in b.mods.iter().filter(|m| m.role == BisectModRole::Suspect) {
+                let kind_lbl = match m.key.kind {
+                    BisectModKind::Local => m.root_label.as_str(),
+                    BisectModKind::Workshop => "Workshop",
+                };
+                suspect_list = suspect_list.child(
+                    row()
+                        .w_full()
+                        .px(12.0)
+                        .py(8.0)
+                        .gap(10.0)
+                        .center_y()
+                        .justify_between()
+                        .radius(7.0)
+                        .fill(if is_pairwise {
+                            palette::UPDATE_AMBER_BG
+                        } else {
+                            palette::DANGER_RED.alpha(0.14)
+                        })
+                        .border(
+                            1.0,
+                            if is_pairwise {
+                                palette::UPDATE_AMBER.alpha(0.45)
+                            } else {
+                                palette::DANGER_RED.alpha(0.45)
+                            },
+                        )
+                        .child(
+                            text(m.name.clone())
+                                .font(typo::MONO_SM)
+                                .color(palette::TEXT)
+                                .truncate(),
+                        )
+                        .child(
+                            text(kind_lbl)
+                                .font(typo::BADGE)
+                                .color(palette::TEXT_SECONDARY),
+                        ),
+                );
+            }
+
+            let summary = if is_pairwise {
+                "Pairwise conflict detected: the suspect mod(s) below ran cleanly alone with your pinned baseline. That means the crash only triggers when combined with another mod from the cleared pool."
+            } else if b.verified {
+                "Confirmed culprit: disabling the mod(s) below fixes the crash, and enabling them alone reproduces it."
+            } else {
+                "Culprit narrowed to the handful of mod(s) below (currently disabled). You can stop here, narrow further down to 1 mod, or verify them alone against pairwise conflicts."
+            };
+
+            card = card
+                .child(
+                    text(summary)
+                        .font(typo::BODY)
+                        .color(if is_pairwise {
+                            palette::UPDATE_AMBER
+                        } else {
+                            palette::TEXT_SECONDARY
+                        })
+                        .wrap(),
+                )
+                .child(suspect_list);
+
+            if !is_pairwise && (suspect_n > 1 || !b.verified) {
+                let mut extra_tools = row().w_full().gap(8.0).center_y();
+                if suspect_n > 1 {
+                    extra_tools = extra_tools.child(
+                        row()
+                            .key("btn-bisect-narrow-more")
+                            .px(12.0)
+                            .py(7.0)
+                            .radius(7.0)
+                            .fill(gp.accent_soft)
+                            .border(1.0, gp.accent_border)
+                            .hover(palette::HOVER_WHITE)
+                            .on_press(|s: &mut AppState| s.bisect_narrow_further())
+                            .child(
+                                text(format!("Narrow Further ({suspect_n} → 1)"))
+                                    .font(typo::BADGE)
+                                    .color(gp.primary),
+                            ),
+                    );
+                }
+                if !b.verified {
+                    extra_tools = extra_tools.child(
+                        row()
+                            .key("btn-bisect-verify-alone")
+                            .px(12.0)
+                            .py(7.0)
+                            .radius(7.0)
+                            .fill(rgba(255, 255, 255, 8))
+                            .border(1.0, palette::HAIRLINE_SOFT)
+                            .hover(palette::HOVER_WHITE)
+                            .on_press(|s: &mut AppState| s.bisect_verify_alone())
+                            .child(
+                                text("Verify Suspects Alone (Check Pairwise Conflict)")
+                                    .font(typo::BADGE)
+                                    .color(palette::TEXT_SECONDARY),
+                            ),
+                    );
+                }
+                card = card.child(extra_tools);
+            }
+
+            card = card.child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .center_y()
+                    .justify_end()
+                    .child(
+                        row()
+                            .key("btn-bisect-finish-restore")
+                            .px(14.0)
+                            .py(8.0)
+                            .radius(8.0)
+                            .fill(rgba(255, 255, 255, 8))
+                            .border(1.0, palette::HAIRLINE_SOFT)
+                            .hover(palette::HOVER_WHITE)
+                            .on_press(|s: &mut AppState| s.bisect_restore_original())
+                            .child(
+                                text("Restore Original Load Order")
+                                    .font(typo::BUTTON)
+                                    .color(palette::TEXT_SECONDARY),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .key("btn-bisect-finish-keep-disabled")
+                            .px(16.0)
+                            .py(8.0)
+                            .radius(8.0)
+                            .fill(gp.primary)
+                            .hover(gp.primary.alpha(0.86))
+                            .on_press(|s: &mut AppState| s.bisect_disable_culprits_and_finish())
+                            .child(
+                                text(format!(
+                                    "Disable {suspect_n} Suspect(s) & Restore Rest"
+                                ))
+                                .font(typo::BUTTON)
+                                .color(gp.accent_ink),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    el().key("mod-bisector-modal-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(rgba(4, 6, 10, 185))
         .center()

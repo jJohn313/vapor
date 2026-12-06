@@ -10,11 +10,12 @@ use crate::art::{
     update_aurora_surface, warm_fast_hero_cache_if_needed, write_fast_hero_cache,
 };
 use crate::store::{
-    DealsSort, DossierTab, PulseFeed, SpecTier, StoreDossierExtra, StoreFrontpage, StoreItem,
-    StoreView, StoreWishlistResult, WishlistSort, fetch_store_dossier, fetch_store_frontpage,
-    fetch_store_image_cached, fetch_store_wishlist, load_local_watchlist,
-    prefetch_store_images_parallel, read_cached_store_image, save_local_watchlist,
-    search_store_items,
+    DealsSort, DossierTab, PulseFeed, SpecTier, StoreDossierExtra, StoreDossierPatch,
+    StoreFrontpage, StoreItem, StoreView, StoreWishlistResult, WishlistSort,
+    fetch_store_dossier_core, fetch_store_frontpage, fetch_store_image_cached,
+    fetch_store_wishlist, load_local_watchlist, prefetch_store_images_parallel,
+    read_cached_store_image, save_local_watchlist, search_store_items,
+    stream_store_dossier_telemetry,
 };
 use crate::launch_opts::{
     DeckCompatReport, ExclusiveGroup, GameLaunchIntel, GuideGoal, LaunchSuggestion, LaunchToggle,
@@ -25,17 +26,20 @@ use crate::launch_opts::{
     recommend_best_proton,
 };
 use crate::mod_manager::{
-    ArchiveInstallOutcome, ArchivePreview, GameModLayout, ModRoot, default_label_for_path,
-    delete_managed_local_mod, ensure_thunderstore_cache_async, install_mod_archive_selection,
-    load_custom_mod_roots, pick_directory_dialog, pick_mod_archive_dialog,
-    prepare_mod_archive_preview, resolve_game_mod_layout, save_custom_mod_roots,
-    scan_game_local_mods, toggle_managed_local_mod,
+    ArchiveInstallOutcome, ArchivePreview, BisectModEntry, BisectModKey, BisectModKind,
+    BisectModRole, BisectPhase, BisectSession, GameModLayout, ModRoot, default_label_for_path,
+    delete_bisect_session, delete_managed_local_mod, ensure_thunderstore_cache_async,
+    install_mod_archive_selection, load_bisect_session, load_custom_mod_roots,
+    pick_directory_dialog, pick_mod_archive_dialog, prepare_mod_archive_preview,
+    resolve_game_mod_layout, save_bisect_session, save_custom_mod_roots, scan_game_local_mods,
+    toggle_managed_local_mod,
 };
 use crate::steam::{
     CachedStoreMeta, CloudStateRaw, CloudSyncReport, DOWNLOAD_REGIONS, GameDlcEntry,
     InstallDriveOption, LaunchContext, LiveDownloadTelemetry, LocalModEntry, NonSteamGame,
     OrphanBloatEntry, OwnedGameStub, ProtonInstallOutcome, ProtonReleaseInfo, ShortcutSyncOutcome,
-    SteamAccount, SystemReadiness, UserGameOverride, WorkshopSyncEvent, app_data_dir,
+    SteamAccount, SystemReadiness, UserGameOverride, WorkshopSyncEvent,
+    any_account_owned_cache_stale, app_data_dir,
     apply_download_region_live_cdp, delete_orphan_dir, detect_system_readiness,
     discover_install_drives, discover_proton_runtimes, dispatch_real_download,
     dispatch_real_game_launch, dispatch_real_uninstall, dispatch_toggle_dlc, download_region_name,
@@ -69,7 +73,7 @@ use rune::{Pixels, TextEdit, Waker};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -646,6 +650,7 @@ pub enum StoreNetMsg {
     Search { query: String, items: Vec<StoreItem> },
     Wishlist(StoreWishlistResult),
     Dossier(StoreDossierExtra),
+    DossierPatch { appid: u32, patch: StoreDossierPatch },
     LibrarySync(Vec<crate::steam::OwnedGameStub>),
 }
 
@@ -881,6 +886,17 @@ pub struct AppState {
     pub install_prompt: Option<InstallPrompt>,
     pub launch_wizard: Option<LaunchWizardState>,
     pub mod_archive_modal: Option<ModArchiveModalState>,
+    pub mod_bisector_open: bool,
+    pub mod_bisector_search: TextEdit,
+    pub last_bisector_search_text: String,
+    pub last_mod_search_text: String,
+    pub mod_bisector_pinned_only: bool,
+    pub pending_bisector_scroll_reset: bool,
+    pub mod_list_scroll_y: Arc<AtomicU32>,
+    pub mod_list_scroll_row: Arc<AtomicU32>,
+    pub mod_list_scroll_dirty: Arc<AtomicBool>,
+    pub pending_mod_list_scroll_reset: bool,
+    pub active_bisect: Option<BisectSession>,
     pub sys_launch_profile: SystemLaunchProfile,
     pub games: Vec<GameEntry>,
     /// All AppIDs (base games + owned DLCs) parsed offline from Steam's `appcache/packageinfo.vdf`
@@ -1178,6 +1194,17 @@ impl AppState {
             install_prompt: None,
             launch_wizard: None,
             mod_archive_modal: None,
+            mod_bisector_open: false,
+            mod_bisector_search: TextEdit::new(""),
+            last_bisector_search_text: String::new(),
+            last_mod_search_text: String::new(),
+            mod_bisector_pinned_only: false,
+            pending_bisector_scroll_reset: false,
+            mod_list_scroll_y: Arc::new(AtomicU32::new(0)),
+            mod_list_scroll_row: Arc::new(AtomicU32::new(0)),
+            mod_list_scroll_dirty: Arc::new(AtomicBool::new(false)),
+            pending_mod_list_scroll_reset: false,
+            active_bisect: None,
             sys_launch_profile,
             games,
             owned_package_appids,
@@ -1282,6 +1309,15 @@ impl AppState {
                     }
                 }
             });
+            // Non-blocking startup stale-cache refresh: if owned-game caches are >6h old,
+            // refresh asynchronously after the window opens instead of stalling AppState::new().
+            if any_account_owned_cache_stale(&s.accounts) {
+                s.lib_sync_in_flight = true;
+                let primary_sid = s.active_account().map(|a| a.steamid64);
+                let _ = s
+                    .net_io_tx
+                    .send(NetIoJob::LibrarySync { steamid64: primary_sid });
+            }
         }
         s.enqueue_neighbor_prefetch(0);
         s.request_live_telemetry_for_selected();
@@ -2813,6 +2849,7 @@ impl AppState {
         self.exe_candidates.clear();
         self.active_prefix_mb = 0.0;
         self.active_shader_mb = 0.0;
+        self.hydrate_bisect_for_selected();
         if let Some(g) = self.games.get_mut(idx) {
             let appid = g.appid;
             if !g.is_native_linux && g.recommended_proton.is_none() {
@@ -3867,6 +3904,372 @@ impl AppState {
     pub fn toggle_mod(&mut self, mod_id: u64) {
         self.toggle_workshop_mod(mod_id);
         self.toggle_local_mod(mod_id);
+    }
+
+    /// Return the active Mod Crash Bisector session for the currently selected game (if any).
+    pub fn active_bisect_for_selected(&self) -> Option<&BisectSession> {
+        let appid = self.selected_game().appid;
+        self.active_bisect
+            .as_ref()
+            .filter(|b| b.appid == appid && b.phase != BisectPhase::Setup)
+    }
+
+    fn hydrate_bisect_for_selected(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let appid = self.selected_game().appid;
+        if self.active_bisect.as_ref().is_some_and(|b| b.appid == appid) {
+            return;
+        }
+        if let Some(saved) = load_bisect_session(appid) {
+            self.active_bisect = Some(saved);
+        }
+    }
+
+    pub fn reset_bisector_scroll(&mut self) {
+        self.pending_bisector_scroll_reset = true;
+    }
+
+    pub fn reset_mod_list_scroll(&mut self) {
+        self.mod_list_scroll_y.store(0, Ordering::Relaxed);
+        self.mod_list_scroll_row.store(0, Ordering::Relaxed);
+        self.pending_mod_list_scroll_reset = true;
+    }
+
+    pub fn open_mod_bisector(&mut self) {
+        let appid = self.selected_game().appid;
+        if self.active_bisect.as_ref().is_some_and(|b| b.appid == appid) {
+            self.mod_bisector_search = TextEdit::new("");
+            self.mod_bisector_pinned_only = false;
+            self.reset_bisector_scroll();
+            self.mod_bisector_open = true;
+            return;
+        }
+        if !cfg!(test) {
+            if let Some(saved) = load_bisect_session(appid) {
+                self.active_bisect = Some(saved);
+                self.mod_bisector_search = TextEdit::new("");
+                self.mod_bisector_pinned_only = false;
+                self.reset_bisector_scroll();
+                self.mod_bisector_open = true;
+                return;
+            }
+        }
+
+        let game = self.selected_game();
+        let mut entries = Vec::new();
+        for m in &game.local_mods {
+            if m.enabled {
+                entries.push(BisectModEntry {
+                    key: BisectModKey {
+                        kind: BisectModKind::Local,
+                        id: m.id,
+                    },
+                    name_lower: String::new(),
+                    root_lower: String::new(),
+                    name: m.name.clone(),
+                    root_label: m.root_label.clone(),
+                    initially_enabled: true,
+                    suggested_pin: false,
+                    role: BisectModRole::ActiveHalf,
+                });
+            }
+        }
+        for m in &game.mods {
+            if m.installed && m.enabled {
+                entries.push(BisectModEntry {
+                    key: BisectModKey {
+                        kind: BisectModKind::Workshop,
+                        id: m.id,
+                    },
+                    name_lower: String::new(),
+                    root_lower: String::new(),
+                    name: m.title.clone(),
+                    root_label: "Workshop".into(),
+                    initially_enabled: true,
+                    suggested_pin: false,
+                    role: BisectModRole::ActiveHalf,
+                });
+            }
+        }
+        if entries.len() < 2 {
+            self.toast("Need at least 2 enabled mods to start crash bisecting".into());
+            return;
+        }
+
+        self.active_bisect = Some(BisectSession::new_setup(appid, entries));
+        self.mod_bisector_search = TextEdit::new("");
+        self.mod_bisector_pinned_only = false;
+        self.reset_bisector_scroll();
+        self.mod_bisector_open = true;
+    }
+
+    pub fn close_mod_bisector(&mut self) {
+        self.mod_bisector_open = false;
+        if self
+            .active_bisect
+            .as_ref()
+            .is_some_and(|b| b.phase == BisectPhase::Setup)
+        {
+            self.active_bisect = None;
+            release_freed_heap_to_os();
+        }
+    }
+
+    pub fn bisect_toggle_pin(&mut self, key: BisectModKey) {
+        if let Some(ref mut b) = self.active_bisect {
+            b.toggle_pin(key);
+        }
+    }
+
+    pub fn bisect_pin_all_suggested(&mut self) {
+        if let Some(ref mut b) = self.active_bisect {
+            b.pin_all_suggested();
+        }
+    }
+
+    fn apply_bisect_states_to_disk(
+        &mut self,
+        appid: u32,
+        targets: &[(BisectModKey, bool)],
+    ) -> (usize, usize) {
+        let Some(g_idx) = self.games.iter().position(|g| g.appid == appid) else {
+            return (0, 0);
+        };
+        let layout_opt = self.current_game_mod_layout(g_idx);
+        let Some(game) = self.games.get_mut(g_idx) else {
+            return (0, 0);
+        };
+
+        let mut toggled = 0usize;
+        let mut errors = 0usize;
+        let mut touched_local = false;
+
+        // O(N) lookup maps so toggling 700+ mods in large modpacks (e.g. Cyberpunk 2077) stays instant
+        let local_by_id: HashMap<u64, usize> = game
+            .local_mods
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.id, i))
+            .collect();
+        let ws_by_id: HashMap<u64, usize> = game
+            .mods
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.installed)
+            .map(|(i, m)| (m.id, i))
+            .collect();
+
+        for &(key, want_enabled) in targets {
+            match key.kind {
+                BisectModKind::Local => {
+                    let Some(&li) = local_by_id.get(&key.id) else {
+                        continue;
+                    };
+                    if game.local_mods[li].enabled == want_enabled {
+                        continue;
+                    }
+                    if cfg!(test) {
+                        game.local_mods[li].enabled = want_enabled;
+                        toggled += 1;
+                    } else if let Some((_, ref install_path, _)) = layout_opt {
+                        let entry = game.local_mods[li].clone();
+                        match toggle_managed_local_mod(appid, install_path, &entry) {
+                            Ok(_) => {
+                                toggled += 1;
+                                touched_local = true;
+                            }
+                            Err(_) => errors += 1,
+                        }
+                    }
+                }
+                BisectModKind::Workshop => {
+                    let Some(&wi) = ws_by_id.get(&key.id) else {
+                        continue;
+                    };
+                    let m = &mut game.mods[wi];
+                    if m.enabled == want_enabled {
+                        continue;
+                    }
+                    if cfg!(test) {
+                        m.enabled = want_enabled;
+                        toggled += 1;
+                    } else {
+                        match toggle_workshop_mod_on_disk(appid, key.id, m.enabled) {
+                            Ok(new_state) => {
+                                m.enabled = new_state;
+                                toggled += 1;
+                            }
+                            Err(_) => errors += 1,
+                        }
+                    }
+                }
+            }
+        }
+
+        if touched_local {
+            if let Some((_, install_path, layout)) = layout_opt {
+                game.mod_engine_hint = layout.engine_hint.clone();
+                game.mod_roots = layout.roots.clone();
+                game.local_mods = scan_game_local_mods(appid, &install_path, &layout);
+            }
+        }
+        (toggled, errors)
+    }
+
+    fn persist_and_apply_active_bisect(&mut self, toast_summary: String) {
+        let Some(snap) = self.active_bisect.clone() else {
+            return;
+        };
+        if !cfg!(test) {
+            if let Err(e) = save_bisect_session(&snap) {
+                self.toast(format!("Failed to save bisect state: {e}"));
+                return;
+            }
+        }
+        let targets = snap.desired_enabled_states();
+        let (_toggled, errors) = self.apply_bisect_states_to_disk(snap.appid, &targets);
+        if errors > 0 {
+            self.toast(format!("{toast_summary} ({errors} toggle error(s))"));
+        } else {
+            self.toast(toast_summary);
+        }
+    }
+
+    pub fn bisect_start(&mut self) {
+        let res = match self.active_bisect.as_mut() {
+            Some(b) => b.start(),
+            None => return,
+        };
+        if let Err(e) = res {
+            self.toast(e);
+            return;
+        }
+        let (off_n, on_n, pin_n) = self
+            .active_bisect
+            .as_ref()
+            .map(|b| (b.disabled_half_count(), b.active_half_count(), b.pinned_count()))
+            .unwrap_or((0, 0, 0));
+        self.persist_and_apply_active_bisect(format!(
+            "Bisect Step 1: disabled {off_n} mod(s), kept {on_n} active + {pin_n} pinned"
+        ));
+    }
+
+    pub fn bisect_report_crash_gone(&mut self) {
+        let Some(b) = self.active_bisect.as_mut() else {
+            return;
+        };
+        b.report_crash_gone();
+        let msg = match b.phase {
+            BisectPhase::Found => format!(
+                "Culprit narrowed to {} suspect mod(s)!",
+                b.suspect_count()
+            ),
+            BisectPhase::PairwiseConflict => {
+                "Pairwise conflict detected — suspect runs cleanly alone".into()
+            }
+            _ => format!(
+                "Step {}: bisecting the disabled half ({} off, {} active)",
+                b.step,
+                b.disabled_half_count(),
+                b.active_half_count()
+            ),
+        };
+        self.persist_and_apply_active_bisect(msg);
+    }
+
+    pub fn bisect_report_still_crashes(&mut self) {
+        let Some(b) = self.active_bisect.as_mut() else {
+            return;
+        };
+        b.report_still_crashes();
+        let msg = match b.phase {
+            BisectPhase::Found if b.verified => "Culprit confirmed standalone!".into(),
+            BisectPhase::Found => format!(
+                "Culprit narrowed to {} suspect mod(s)!",
+                b.suspect_count()
+            ),
+            _ => format!(
+                "Step {}: bisecting the active half ({} off, {} active)",
+                b.step,
+                b.disabled_half_count(),
+                b.active_half_count()
+            ),
+        };
+        self.persist_and_apply_active_bisect(msg);
+    }
+
+    pub fn bisect_narrow_further(&mut self) {
+        let res = match self.active_bisect.as_mut() {
+            Some(b) => b.narrow_further(),
+            None => return,
+        };
+        if let Err(e) = res {
+            self.toast(e);
+            return;
+        }
+        let step = self.active_bisect.as_ref().map(|b| b.step).unwrap_or(1);
+        self.persist_and_apply_active_bisect(format!("Step {step}: narrowing remaining suspects"));
+    }
+
+    pub fn bisect_verify_alone(&mut self) {
+        let Some(b) = self.active_bisect.as_mut() else {
+            return;
+        };
+        b.start_verify_alone();
+        let n = b.suspect_count();
+        self.persist_and_apply_active_bisect(format!(
+            "Verifying {n} suspect(s) alone with pinned baseline — launch game to confirm"
+        ));
+    }
+
+    pub fn bisect_launch_test(&mut self) {
+        self.mod_bisector_open = false;
+        self.launch_game(self.selected_idx, false);
+    }
+
+    pub fn bisect_restore_original(&mut self) {
+        let Some(snap) = self.active_bisect.take() else {
+            self.mod_bisector_open = false;
+            return;
+        };
+        let targets = snap.restore_original_states();
+        let (_toggled, errors) = self.apply_bisect_states_to_disk(snap.appid, &targets);
+        if !cfg!(test) {
+            delete_bisect_session(snap.appid);
+        }
+        self.mod_bisector_open = false;
+        release_freed_heap_to_os();
+        if errors > 0 {
+            self.toast(format!("Restored load order ({errors} toggle error(s))"));
+        } else {
+            self.toast("Restored original mod load order".into());
+        }
+    }
+
+    pub fn bisect_disable_culprits_and_finish(&mut self) {
+        let Some(snap) = self.active_bisect.take() else {
+            self.mod_bisector_open = false;
+            return;
+        };
+        let targets = snap.disable_culprits_restore_rest_states();
+        let culprits = snap.suspect_count();
+        let (_toggled, errors) = self.apply_bisect_states_to_disk(snap.appid, &targets);
+        if !cfg!(test) {
+            delete_bisect_session(snap.appid);
+        }
+        self.mod_bisector_open = false;
+        release_freed_heap_to_os();
+        if errors > 0 {
+            self.toast(format!(
+                "Kept {culprits} suspect(s) disabled & restored rest ({errors} error(s))"
+            ));
+        } else {
+            self.toast(format!(
+                "Disabled {culprits} culprit mod(s) and restored all other mods"
+            ));
+        }
     }
 
     pub fn install_mod(&mut self, mod_id: u64) {
@@ -5426,6 +5829,9 @@ impl AppState {
         };
         self.last_poll_t = t;
         let mut changed = false;
+        if self.mod_list_scroll_dirty.swap(false, Ordering::Relaxed) {
+            changed = true;
+        }
 
         // 0. Drain off-thread decoded hero/logo art (drop stale rapid-scroll generations, cache in 6-slot LRU)
         // Guard on AppMode::Library so background library refreshes never clobber Store's shared banner surface.
@@ -5825,6 +6231,26 @@ impl AppState {
                         self.request_store_dossier_media_async(aid, &shots);
                         if self.store.pending_trailer_play {
                             self.store_start_trailer();
+                        }
+                    }
+                }
+                StoreNetMsg::DossierPatch { appid, patch } => {
+                    if let Some((_, cached)) = self
+                        .store
+                        .dossier_cache
+                        .iter_mut()
+                        .find(|(id, _)| *id == appid)
+                    {
+                        cached.apply_patch(patch.clone());
+                    }
+                    if self
+                        .store
+                        .dossier_item
+                        .as_ref()
+                        .is_some_and(|d| d.appid == appid)
+                    {
+                        if let Some(ref mut extra) = self.store.dossier_extra {
+                            extra.apply_patch(patch);
                         }
                     }
                 }
@@ -7973,8 +8399,9 @@ fn spawn_net_io_worker(
 ) {
     let (lib_tx, lib_rx) = channel::<NetIoJob>();
     let (store_tx, store_rx) = channel::<NetIoJob>();
+    let (dossier_tx, dossier_rx) = channel::<(u32, String, String)>();
 
-    // Lightweight router thread distributes jobs into Library vs Store lanes immediately
+    // Lightweight router thread distributes jobs into Library, Store Browse, and Priority Dossier lanes
     let _ = std::thread::Builder::new()
         .name("vapor-net-router".into())
         .spawn(move || {
@@ -7982,6 +8409,9 @@ fn spawn_net_io_worker(
                 match job {
                     NetIoJob::Telemetry { .. } | NetIoJob::LibrarySync { .. } => {
                         let _ = lib_tx.send(job);
+                    }
+                    NetIoJob::StoreDossier { appid, title, cc } => {
+                        let _ = dossier_tx.send((appid, title, cc));
                     }
                     _ => {
                         let _ = store_tx.send(job);
@@ -8020,7 +8450,61 @@ fn spawn_net_io_worker(
             }
         });
 
-    // Dedicated Store worker (never blocked by Library telemetry)
+    // Dedicated Priority Store Dossier worker (never head-of-line blocked by StoreFrontpage/Wishlist,
+    // and Phase 2 secondary telemetry streams asynchronously in a generation-guarded background wave)
+    let dossier_net_tx = store_net_tx.clone();
+    let waker_dossier = Arc::clone(&waker);
+    let dossier_gen = Arc::new(AtomicU64::new(0));
+    let _ = std::thread::Builder::new()
+        .name("vapor-dossier-net-io".into())
+        .spawn(move || {
+            let wake_ui = || {
+                if let Ok(guard) = waker_dossier.lock() {
+                    if let Some(ref w) = *guard {
+                        w();
+                    }
+                }
+            };
+            while let Ok(mut req) = dossier_rx.recv() {
+                // Coalesce rapid clicks so only the latest clicked game loads
+                while let Ok(next) = dossier_rx.try_recv() {
+                    req = next;
+                }
+                let (appid, title, cc) = req;
+                let my_gen = dossier_gen.fetch_add(1, Ordering::SeqCst) + 1;
+
+                // Phase 1: Immediate core render (appdetails + 0 ms disk-cached telemetry)
+                let core = fetch_store_dossier_core(appid, &title, &cc);
+                if dossier_gen.load(Ordering::SeqCst) != my_gen {
+                    continue;
+                }
+                let _ = dossier_net_tx.send(StoreNetMsg::Dossier(core));
+                wake_ui();
+
+                // Phase 2: Non-blocking streaming telemetry patches (never blocks next Dossier click!)
+                let patch_tx = dossier_net_tx.clone();
+                let patch_waker = Arc::clone(&waker_dossier);
+                let patch_gen = Arc::clone(&dossier_gen);
+                let _ = std::thread::Builder::new()
+                    .name("vapor-dossier-enrich".into())
+                    .spawn(move || {
+                        stream_store_dossier_telemetry(appid, &title, |patch| {
+                            if patch_gen.load(Ordering::SeqCst) != my_gen {
+                                return;
+                            }
+                            let _ = patch_tx.send(StoreNetMsg::DossierPatch { appid, patch });
+                            if let Ok(guard) = patch_waker.lock() {
+                                if let Some(ref w) = *guard {
+                                    w();
+                                }
+                            }
+                        });
+                    });
+                release_freed_heap_to_os();
+            }
+        });
+
+    // Dedicated Store Browse worker (Frontpage / Wishlist / Search)
     let _ = std::thread::Builder::new()
         .name("vapor-store-net-io".into())
         .spawn(move || {
@@ -8032,16 +8516,7 @@ fn spawn_net_io_worker(
                 }
             };
             while let Ok(mut job) = store_rx.recv() {
-                // Coalesce bursty Store Dossier or Search jobs when clicking quickly
-                if matches!(job, NetIoJob::StoreDossier { .. }) {
-                    while let Ok(next) = store_rx.try_recv() {
-                        if matches!(next, NetIoJob::StoreDossier { .. }) {
-                            job = next;
-                        } else {
-                            run_net_io_job(next, &api_tx, &store_net_tx, &wake_ui);
-                        }
-                    }
-                } else if matches!(job, NetIoJob::StoreSearch { .. }) {
+                if matches!(job, NetIoJob::StoreSearch { .. }) {
                     while let Ok(next) = store_rx.try_recv() {
                         if matches!(next, NetIoJob::StoreSearch { .. }) {
                             job = next;
@@ -8105,12 +8580,26 @@ fn run_net_io_job(
             wake_ui();
         }
         NetIoJob::StoreDossier { appid, title, cc } => {
-            let extra = fetch_store_dossier(appid, &title, &cc);
+            let extra = fetch_store_dossier_core(appid, &title, &cc);
             let _ = store_net_tx.send(StoreNetMsg::Dossier(extra));
             wake_ui();
         }
         NetIoJob::LibrarySync { steamid64 } => {
-            let stubs = load_owned_games_catalog_ext(steamid64, true);
+            let accounts = load_steam_accounts();
+            let mut merged: HashMap<u32, OwnedGameStub> = HashMap::new();
+            if accounts.is_empty() {
+                for stub in load_owned_games_catalog_ext(steamid64, true) {
+                    merged.insert(stub.appid, stub);
+                }
+            } else {
+                for acc in &accounts {
+                    let is_primary = steamid64.is_some_and(|sid| sid == acc.steamid64) || acc.most_recent;
+                    for stub in load_owned_games_for_account(acc.steamid64, is_primary, true) {
+                        merged.entry(stub.appid).or_insert(stub);
+                    }
+                }
+            }
+            let stubs: Vec<OwnedGameStub> = merged.into_values().collect();
             let _ = store_net_tx.send(StoreNetMsg::LibrarySync(stubs));
             wake_ui();
         }

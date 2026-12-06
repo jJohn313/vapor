@@ -30,6 +30,24 @@ fn on_poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
         tx.scroll_to_y("store-landing-scroll", y);
         changed = true;
     }
+    if s.mod_bisector_search.text != s.last_bisector_search_text {
+        s.last_bisector_search_text = s.mod_bisector_search.text.clone();
+        s.pending_bisector_scroll_reset = true;
+    }
+    if s.mod_search.text != s.last_mod_search_text {
+        s.last_mod_search_text = s.mod_search.text.clone();
+        s.reset_mod_list_scroll();
+    }
+    if s.pending_bisector_scroll_reset {
+        s.pending_bisector_scroll_reset = false;
+        tx.scroll_to_y("bisector-mod-scroll", 0.0);
+        changed = true;
+    }
+    if s.pending_mod_list_scroll_reset {
+        s.pending_mod_list_scroll_reset = false;
+        tx.scroll_to_y("workshop-list-scroll", 0.0);
+        changed = true;
+    }
 
     // Compute exact remaining time until the next 60 FPS Aurora frame so mouse/hover events
     // never push or jitter the animation cadence on high-refresh monitors.
@@ -130,6 +148,8 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.install_prompt = None;
             } else if s.uninstall_prompt.is_some() {
                 s.uninstall_prompt = None;
+            } else if s.mod_bisector_open {
+                s.close_mod_bisector();
             } else if s.mod_archive_modal.is_some() {
                 s.cancel_mod_archive_modal();
             } else if s.add_game_modal_open {
@@ -2134,5 +2154,83 @@ mod tests {
                 ..
             }) if options.iter().any(|o| o.id == "env:DXVK_HDR") && !options.iter().any(|o| o.id == "env:PROTON_ENABLE_HDR")
         ));
+    }
+
+    #[test]
+    fn mod_bisector_modal_scrolls_on_mouse_wheel() {
+        let mut s = AppState::new();
+        let appid = s.selected_game().appid;
+        let entries: Vec<mod_manager::BisectModEntry> = (0..200)
+            .map(|i| mod_manager::BisectModEntry {
+                key: mod_manager::BisectModKey {
+                    kind: mod_manager::BisectModKind::Local,
+                    id: i as u64 + 1,
+                },
+                name: format!("TestMod_{i:04}"),
+                name_lower: format!("testmod_{i:04}"),
+                root_label: "Archives".into(),
+                root_lower: "archives".into(),
+                initially_enabled: true,
+                suggested_pin: false,
+                role: mod_manager::BisectModRole::ActiveHalf,
+            })
+            .collect();
+        s.tier = ViewTier::Tier2;
+        s.detail_tab = DetailTab::Workshop;
+        s.active_bisect = Some(mod_manager::BisectSession::new_setup(appid, entries));
+        s.mod_bisector_open = true;
+
+        let mut rt = rune::Runtime::new(
+            s,
+            ui::root_view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.02);
+
+        let sc = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bisector-mod-scroll"))
+            .expect("bisector-mod-scroll mounted");
+        let r0_before = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bisect-r-0"))
+            .expect("bisect-r-0 mounted");
+        let cx = sc.rect[0] + sc.rect[2] * 0.5;
+        let cy = sc.rect[1] + sc.rect[3] * 0.5;
+
+        // Verify on_edit did NOT set pending_bisector_scroll_reset during mount/focus sync!
+        assert!(
+            !rt.state.pending_bisector_scroll_reset,
+            "on_edit side-effect must NEVER trigger scroll reset on commit/focus sync!"
+        );
+
+        rt.pointer_move(cx, cy);
+        rt.frame(0.04);
+        rt.wheel_event(rune::WheelEvent::new(0.0, -120.0).at(cx, cy));
+        rt.frame(0.06);
+        rt.wheel_event(rune::WheelEvent::new(0.0, -120.0).at(cx, cy));
+        rt.frame(0.08);
+        assert!(
+            !rt.state.pending_bisector_scroll_reset,
+            "scrolling must NEVER trigger pending_bisector_scroll_reset!"
+        );
+        let r0_after = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bisect-r-0"));
+        let moved = match r0_after {
+            None => true,
+            Some(ref r) => r.rect[1] < r0_before.rect[1] - 50.0,
+        };
+        assert!(
+            moved,
+            "bisector-mod-scroll did not scroll on wheel_event! before={:?} after={:?}",
+            r0_before.rect,
+            r0_after.map(|e| e.rect)
+        );
     }
 }

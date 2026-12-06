@@ -149,53 +149,74 @@ fn fps_cache_path(appid: u32) -> PathBuf {
 
 /// Fetch Valve's public crowdsourced framerate stats (`IGamePerformanceStatsService/GetGameFrameRateStats/v1/`)
 /// with 24h local disk cache. Zero API key required.
+/// Instant 0 ms disk-cache read for Valve Deck/PC Framerate Stats.
+/// Returns `Some(Some(stats))` on fresh 24h positive hit, `Some(None)` on fresh 6h negative hit,
+/// or `None` when missing/stale and a network fetch is needed.
+pub fn read_valve_fps_disk_cache(appid: u32) -> Option<Option<ValveFrameRateStats>> {
+    if appid == 0 {
+        return Some(None);
+    }
+    let cache_p = fps_cache_path(appid);
+    let meta = fs::metadata(&cache_p).ok()?;
+    let age = meta.modified().ok()?.elapsed().ok()?;
+    let raw = fs::read_to_string(&cache_p).ok()?;
+    let trimmed = raw.trim();
+    if trimmed == "none" {
+        return (age.as_secs() < 6 * 3600).then_some(None);
+    }
+    if age.as_secs() >= 24 * 3600 || trimmed.is_empty() {
+        return None;
+    }
+    Some(parse_valve_framerate_stats_json(appid, trimmed))
+}
+
 pub fn fetch_valve_framerate_stats(appid: u32) -> Option<ValveFrameRateStats> {
     if appid == 0 {
         return None;
     }
+    if let Some(hit) = read_valve_fps_disk_cache(appid) {
+        return hit;
+    }
     let cache_p = fps_cache_path(appid);
-    let raw = if let Ok(meta) = fs::metadata(&cache_p) {
-        let fresh = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|d| d.as_secs() < 24 * 3600);
-        if fresh {
-            fs::read_to_string(&cache_p).ok()
-        } else {
-            None
+    let write_neg = || {
+        if let Some(parent) = cache_p.parent() {
+            let _ = fs::create_dir_all(parent);
         }
-    } else {
-        None
+        let _ = fs::write(&cache_p, "none");
     };
 
-    let json = match raw {
-        Some(s) if !s.is_empty() => s,
-        _ => {
-            let url = format!(
-                "https://api.steampowered.com/IGamePerformanceStatsService/GetGameFrameRateStats/v1/?input_json=%7B%22appid%22:{appid}%7D"
-            );
-            let out = Command::new("curl")
-                .args(["-fsSL", "--max-time", "5", &url])
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let body = String::from_utf8_lossy(&out.stdout).into_owned();
-            if body.trim().is_empty() {
-                return None;
-            }
-            if let Some(parent) = cache_p.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::write(&cache_p, &body);
-            body
-        }
+    let url = format!(
+        "https://api.steampowered.com/IGamePerformanceStatsService/GetGameFrameRateStats/v1/?input_json=%7B%22appid%22:{appid}%7D"
+    );
+    let Ok(out) = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "2",
+            "--max-time",
+            "3",
+            &url,
+        ])
+        .stderr(Stdio::null())
+        .output()
+    else {
+        write_neg();
+        return None;
     };
-
-    parse_valve_framerate_stats_json(appid, &json)
+    if !out.status.success() {
+        write_neg();
+        return None;
+    }
+    let body = String::from_utf8_lossy(&out.stdout).into_owned();
+    let Some(parsed) = parse_valve_framerate_stats_json(appid, &body) else {
+        write_neg();
+        return None;
+    };
+    if let Some(parent) = cache_p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&cache_p, &body);
+    Some(parsed)
 }
 
 pub fn parse_valve_framerate_stats_json(appid: u32, json: &str) -> Option<ValveFrameRateStats> {
