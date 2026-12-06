@@ -81,7 +81,10 @@ No separate mod launcher needed. Toggle mods on or off with zero file copying (`
 **Multi-Root Local Mods — Cyberpunk 2077 (`1,645` mods across 6 REDengine 4 folders):**
 <img src="docs/screenshots/cyberpunk_mods.png" alt="Cyberpunk 2077 Multi-Root Mod Manager in Vapor" width="100%"/>
 
-**Steam Workshop + Headless Sync — DayZ (`61` subscribed mods):**
+**Mod Crash Bisector — Narrow 1,645 mods down to the culprit in ~10 steps while keeping baseline frameworks pinned:**
+<img src="docs/screenshots/mod_bisector.png" alt="Vapor Mod Crash Bisector on Cyberpunk 2077" width="100%"/>
+
+**Steam Workshop + Headless Sync — DayZ (`77` subscribed mods):**
 <img src="docs/screenshots/tier2_workshop.png" alt="DayZ Steam Workshop and Mod Manager in Vapor" width="100%"/>
 
 ---
