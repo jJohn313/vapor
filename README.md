@@ -4,7 +4,7 @@
 
 <br/><br/>
 
-[Why Vapor](#vapor-vs-default-steam) · [RAM Proof](#01--stops-steams-background-browser-from-eating-your-ram) · [Library](#02--clean-library-without-clutter) · [Mod Manager](#03--built-in-mod-manager-workshop--local-mods) · [Launch Setup](#04--guided-launch-options-no-guesswork) · [Multi-Account](#05--all-your-steam-accounts-in-one-library) · [Store](#07--minimal-store-real-perf-estimates--trailers) · [Install](#install) · [User Guide](docs/GUIDE.md) · [Support](#08--support-vapor)
+[Why Vapor](#vapor-vs-default-steam) · [RAM Proof](#01--stops-steams-background-browser-from-eating-your-ram) · [Library](#02--clean-library-without-clutter) · [Mod Manager](#03--built-in-mod-manager-workshop--local-mods) · [Launch Setup](#04--guided-launch-options-no-guesswork) · [Multi-Account](#05--all-your-steam-accounts-in-one-library) · [Store](#07--minimal-store-real-perf-estimates--trailers) · [Install](#install) · [User Guide](docs/GUIDE.md) · [Roadmap](https://github.com/jJohn313/vapor/discussions/1) · [Support](#08--support-vapor)
 
 <img src="docs/screenshots/tier1_1080p.png" alt="Vapor Tier 1 Library View (1920x1080)" width="100%"/>
 
