@@ -116,13 +116,7 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
                         })
                         .hover(palette::HOVER_WHITE)
                         .on_press(|s: &mut AppState| {
-                            s.offline_mode = !s.offline_mode;
-                            let m = if s.offline_mode {
-                                "Offline mode enabled"
-                            } else {
-                                "Online mode active"
-                            };
-                            s.toast(m.into());
+                            s.toggle_offline_mode();
                         })
                         .child(
                             text(if s.offline_mode { "OFF" } else { "ON" })

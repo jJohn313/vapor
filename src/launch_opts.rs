@@ -311,6 +311,7 @@ pub struct GameLaunchIntel {
     pub advisories: Vec<String>,
     pub native_hdr_confirmed: bool,
     pub recommended_proton: Option<ProtonRecommendation>,
+    pub classification: Option<crate::launch_classifier::LaunchClassification>,
 }
 
 /// One Vulkan overlay/post-processing layer auto-discovered from system Vulkan layer JSON manifests
@@ -346,6 +347,9 @@ pub struct SystemLaunchProfile {
     /// Intel hybrid CPU Performance-Core mask from `/sys/devices/cpu_core/cpus` (e.g. `"0-15"` on i7-14700K).
     pub pcore_mask: Option<String>,
     pub vulkan_layers: Vec<DiscoveredVulkanLayer>,
+    pub monitor_scale: f32,
+    pub has_lsfg_vk: bool,
+    pub lossless_dll_path: Option<PathBuf>,
 }
 
 impl SystemLaunchProfile {
@@ -363,6 +367,8 @@ impl SystemLaunchProfile {
         let has_taskset = cmd_exists("taskset");
         let pcore_mask = detect_hybrid_pcore_mask();
         let vulkan_layers = discover_vulkan_layers();
+        let monitor_scale = crate::launch_classifier::detect_monitor_scale();
+        let (has_lsfg_vk, lossless_dll_path) = crate::launch_classifier::detect_lsfg_vk_and_dll();
 
         Self {
             monitor_w,
@@ -383,6 +389,9 @@ impl SystemLaunchProfile {
             has_taskset,
             pcore_mask,
             vulkan_layers,
+            monitor_scale,
+            has_lsfg_vk,
+            lossless_dll_path,
         }
     }
 
@@ -2563,21 +2572,32 @@ pub fn build_structured_wizard_steps(
         });
     }
     if !display_opts.is_empty() {
-        let rec_idx = if !is_native_linux && sys.is_wayland && sys.gpu_vendor == "NVIDIA" {
-            display_opts.iter().position(|o| o.id == "env:PROTON_ENABLE_WAYLAND")
-        } else if goal == GuideGoal::LowPower && sys.has_gamescope {
+        // When the monitor supports HDR on Wayland (and user isn't in Stability/Troubleshoot or
+        // Low Power mode), naturally recommend Native Wayland so HDR works end-to-end instead
+        // of silently defaulting to SDR-only XWayland.
+        let rec_idx = if goal == GuideGoal::LowPower && sys.has_gamescope {
             display_opts.iter().position(|o| o.id == "wrap:gamescope")
-        } else if sys.is_wayland {
-            Some(0)
+        } else if !is_native_linux
+            && sys.hdr_capable
+            && sys.is_wayland
+            && !matches!(goal, GuideGoal::Troubleshoot)
+        {
+            display_opts
+                .iter()
+                .position(|o| o.id == "env:PROTON_ENABLE_WAYLAND")
         } else {
             None
         };
-        let reason = if !is_native_linux && sys.is_wayland && sys.gpu_vendor == "NVIDIA" {
-            "Recommended on NVIDIA Wayland: Native Wayland avoids Gamescope WSI + DLSS Frame Gen pacing issues and enables clean PROTON_ENABLE_HDR=1."
-        } else if sys.is_wayland {
-            "Pick Native Wayland for lowest latency & native HDR, Gamescope for strict scaling/legacy games, or Keep Default (XWayland)."
+        let reason = if goal == GuideGoal::LowPower && sys.has_gamescope {
+            "Low Power focus: Gamescope caps refresh cleanly; or keep default XWayland (%command%)."
+        } else if !is_native_linux
+            && sys.hdr_capable
+            && sys.is_wayland
+            && !matches!(goal, GuideGoal::Troubleshoot)
+        {
+            "HDR display detected: Native Wayland unlocks real HDR (PROTON_ENABLE_HDR=1 in Step 2). Default XWayland/X.Org 26.1 stays sRGB/SDR only — use it only if a launcher/anti-cheat misbehaves."
         } else {
-            "Choose Gamescope for nested scaling/refresh pacing, or Keep Default."
+            "XWayland (%command%) is the safest baseline for stability & multi-launcher compatibility (SDR only — pick Native Wayland or Gamescope for HDR)."
         };
         ordered.push(WizardStep::Choice {
             group: ExclusiveGroup::DisplayBackend,
@@ -2657,11 +2677,11 @@ pub fn build_structured_wizard_steps(
             let d = lookup_token_doc(TokenKind::EnvVar, "DXVK_HDR=1");
             hdr_opts.push(LaunchSuggestion {
                 id: "env:DXVK_HDR".into(),
-                label: "Expose HDR Metadata (DXVK_HDR=1)".into(),
+                label: "Expose HDR Metadata (DXVK_HDR=1 — needs Wayland/Gamescope)".into(),
                 kind: TokenKind::EnvVar,
                 default_token: "DXVK_HDR=1".into(),
-                description: d.summary,
-                when_to_use: "For best HDR on Wayland, choose Native Wayland or Gamescope in Step 1.".into(),
+                description: "Exposes HDR10 color-space metadata inside DXVK/VKD3D-Proton, but plain XWayland / X.Org 26.1 cannot pass HDR to your Wayland compositor on its own.".into(),
+                when_to_use: "Go back to Step 1 and pick Native Wayland (PROTON_ENABLE_WAYLAND=1) or Gamescope for real HDR output.".into(),
                 tradeoff: d.tradeoff,
                 source: "Step 2 · HDR".into(),
                 category: SuggestionCategory::Tweak,
@@ -2671,7 +2691,7 @@ pub fn build_structured_wizard_steps(
             });
             (
                 None,
-                "Default XWayland selected in Step 1 — select Native Wayland or Gamescope in Step 1 for full HDR output.",
+                "Plain XWayland/X.Org 26.1 is sRGB/SDR only — go back to Step 1 and select Native Wayland or Gamescope for real HDR.",
             )
         };
         ordered.push(WizardStep::Choice {
@@ -3738,27 +3758,73 @@ pub fn fetch_dynamic_launch_intel(
         }
     }
 
-    // 4. Hardware-matched DLSS / NVAPI recommendation backed by real evidence (local DLL or PCGW)
-    if !is_native_linux
-        && has_dlss
-        && sys.gpu_vendor == "NVIDIA"
-        && seen_ids.insert("env:PROTON_ENABLE_NVAPI".into())
-    {
-        let doc = lookup_token_doc(TokenKind::EnvVar, "PROTON_ENABLE_NVAPI=1");
-        intel.suggestions.push(LaunchSuggestion {
-            id: "env:PROTON_ENABLE_NVAPI".into(),
-            label: "Enable NVIDIA NVAPI / DLSS".into(),
-            kind: TokenKind::EnvVar,
-            default_token: "PROTON_ENABLE_NVAPI=1".into(),
-            description: "Confirmed DLSS support for this title and an NVIDIA GPU on your system. Exposes NVAPI so DLSS and Reflex unlock in-game.".into(),
-            when_to_use: doc.when_to_use,
-            tradeoff: doc.tradeoff,
-            source: "Detected DLSS + NVIDIA".into(),
-            category: SuggestionCategory::Recommended,
-            exclusive_group: None,
-            goal_affinities: vec![GuideGoal::VisualQuality, GuideGoal::FpsLatency, GuideGoal::Balanced],
-            customizable: false,
-        });
+    // 4. Hardware-matched DLSS / NVAPI recommendations backed by real evidence (local DLL or PCGW)
+    if !is_native_linux && has_dlss && sys.gpu_vendor == "NVIDIA" {
+        if seen_ids.insert("env:PROTON_ENABLE_NVAPI".into()) {
+            let doc = lookup_token_doc(TokenKind::EnvVar, "PROTON_ENABLE_NVAPI=1");
+            intel.suggestions.push(LaunchSuggestion {
+                id: "env:PROTON_ENABLE_NVAPI".into(),
+                label: "Enable NVIDIA NVAPI / DLSS".into(),
+                kind: TokenKind::EnvVar,
+                default_token: "PROTON_ENABLE_NVAPI=1".into(),
+                description: "Confirmed DLSS support for this title and an NVIDIA GPU on your system. Exposes NVAPI so DLSS and Reflex unlock in-game.".into(),
+                when_to_use: doc.when_to_use,
+                tradeoff: doc.tradeoff,
+                source: "Detected DLSS + NVIDIA".into(),
+                category: SuggestionCategory::Recommended,
+                exclusive_group: None,
+                goal_affinities: vec![GuideGoal::VisualQuality, GuideGoal::FpsLatency, GuideGoal::Balanced],
+                customizable: false,
+            });
+        }
+        if seen_ids.insert("env:PROTON_ENABLE_NGX_UPDATER".into()) {
+            intel.suggestions.push(LaunchSuggestion {
+                id: "env:PROTON_ENABLE_NGX_UPDATER".into(),
+                label: "Auto-Update DLSS DLLs (NGX)".into(),
+                kind: TokenKind::EnvVar,
+                default_token: "PROTON_ENABLE_NGX_UPDATER=1".into(),
+                description: "Lets Proton automatically pull newer NVIDIA NGX/DLSS runtime DLLs for sharper upscaling and cleaner motion.".into(),
+                when_to_use: "Recommended for DLSS games on NVIDIA RTX GPUs (Proton Experimental / GE-Proton).".into(),
+                tradeoff: Some("Needs internet access on the first DLL update; safe to leave enabled afterward.".into()),
+                source: "Detected DLSS + NVIDIA".into(),
+                category: SuggestionCategory::Recommended,
+                exclusive_group: None,
+                goal_affinities: vec![GuideGoal::VisualQuality, GuideGoal::FpsLatency, GuideGoal::Balanced],
+                customizable: false,
+            });
+        }
+        if seen_ids.insert("env:PROTON_DLSS_UPGRADE".into()) {
+            intel.suggestions.push(LaunchSuggestion {
+                id: "env:PROTON_DLSS_UPGRADE".into(),
+                label: "Cutting-Edge DLSS 4 Upgrade (Proton)".into(),
+                kind: TokenKind::EnvVar,
+                default_token: "PROTON_DLSS_UPGRADE=1".into(),
+                description: "Auto-upgrades this game's DLSS binaries to NVIDIA's newest DLSS 4 Transformer model at launch (auto-validated against your selected Proton build).".into(),
+                when_to_use: "Best image clarity & motion stability on RTX GPUs with GE-Proton / Proton-CachyOS.".into(),
+                tradeoff: Some("Avoid in strict anti-cheat multiplayer; Vapor strips it automatically if your Proton lacks the hook.".into()),
+                source: "Detected DLSS + NVIDIA".into(),
+                category: SuggestionCategory::Recommended,
+                exclusive_group: None,
+                goal_affinities: vec![GuideGoal::VisualQuality, GuideGoal::FpsLatency, GuideGoal::Balanced],
+                customizable: false,
+            });
+        }
+        if seen_ids.insert("env:DXVK_NVAPI_DRS_SETTINGS".into()) {
+            intel.suggestions.push(LaunchSuggestion {
+                id: "env:DXVK_NVAPI_DRS_SETTINGS".into(),
+                label: "NVIDIA DLSS Latest Preset (DRS)".into(),
+                kind: TokenKind::EnvVar,
+                default_token: "DXVK_NVAPI_DRS_SETTINGS=\"NGX_DLSS_SR_OVERRIDE=on,NGX_DLSS_RR_OVERRIDE=on,NGX_DLSS_FG_OVERRIDE=on,NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION=render_preset_latest\"".into(),
+                description: "Forces NVIDIA's latest DLSS Super Resolution, Ray Reconstruction & Frame Gen Transformer preset via dxvk-nvapi.".into(),
+                when_to_use: "Pair with PROTON_ENABLE_NVAPI=1 on NVIDIA driver 570+ for cutting-edge DLSS Transformer presets.".into(),
+                tradeoff: Some("Requires NVIDIA 570+ driver and modern dxvk-nvapi; disable if a title crashes on startup.".into()),
+                source: "Detected DLSS + NVIDIA".into(),
+                category: SuggestionCategory::Recommended,
+                exclusive_group: None,
+                goal_affinities: vec![GuideGoal::VisualQuality, GuideGoal::FpsLatency, GuideGoal::Balanced],
+                customizable: true,
+            });
+        }
     }
 
     // 5. Engine-documented standard options filtered by PCGamingWiki verified API capabilities
@@ -3785,6 +3851,26 @@ pub fn fetch_dynamic_launch_intel(
             rec.preferred_runtime, rec.reason
         ));
     }
+
+    // 6. 3-Signal Pre-Launch Classifier (Signals A: local PE/symbols, B: host/GPU/scale, C: PCGW Cargo)
+    let bin_sig = install_path
+        .map(crate::launch_classifier::scan_local_binary_signals)
+        .unwrap_or_default();
+    let pcgw_cargo = crate::launch_classifier::fetch_pcgw_cargo_capabilities(appid)
+        .unwrap_or_else(|| crate::launch_classifier::PcgwCapabilities {
+            video_hdr: if intel.native_hdr_confirmed {
+                Some(true)
+            } else {
+                None
+            },
+            steam_input: None,
+        });
+    intel.classification = Some(crate::launch_classifier::classify_launch_route(
+        sys,
+        bin_sig,
+        pcgw_cargo,
+        is_native_linux,
+    ));
     intel
 }
 

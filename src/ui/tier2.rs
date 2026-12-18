@@ -377,6 +377,23 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
                     .child(svg(&icons::SETTINGS, 12.0, gp.secondary))
                     .child(text("Winetricks").font(typo::CTA_LARGE).color(palette::TEXT)),
             );
+            ribbon = ribbon.child(
+                row()
+                    .key("btn-patch-chainer")
+                    .h(46.0)
+                    .px(14.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(10.0)
+                    .fill(gp.glass_strong)
+                    .border(1.0, palette::HAIRLINE)
+                    .backdrop_blur(14.0)
+                    .hover(gp.accent_soft)
+                    .press(palette::PRESS_WHITE)
+                    .on_press(|s: &mut AppState| s.open_patch_chainer_modal())
+                    .child(svg(&icons::DOWNLOAD, 12.0, gp.secondary))
+                    .child(text("Patch Chain").font(typo::CTA_LARGE).color(palette::TEXT)),
+            );
             if !game.from_steam_shortcuts {
                 ribbon = ribbon.child(
                     row()
@@ -471,12 +488,7 @@ fn hero_action_stage(s: &AppState, idx: usize, gp: GamePalette) -> El {
             .backdrop_blur(14.0)
             .hover(palette::HOVER_WHITE)
             .on_press(|s: &mut AppState| {
-                s.offline_mode = !s.offline_mode;
-                s.toast(if s.offline_mode {
-                    "Switched to Offline Mode".into()
-                } else {
-                    "Switched to Online Mode".into()
-                });
+                s.toggle_offline_mode();
             })
             .child(
                 text(if s.offline_mode { "Offline" } else { "Online" })
@@ -715,6 +727,23 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
                         .on_press(|s: &mut AppState| s.open_launch_wizard())
                         .child(svg(&icons::SPARKLE, 11.0, gp.primary))
                         .child(text("Guided Setup").font(typo::BADGE).color(gp.primary)),
+                )
+                .child(
+                    row()
+                        .key("btn-display-hdr-issue")
+                        .px(9.0)
+                        .py(6.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(rgba(255, 255, 255, 10))
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .hover(palette::UPDATE_AMBER_BG)
+                        .on_press(|s: &mut AppState| s.report_display_hdr_issue())
+                        .child(
+                            text("Display / HDR issue?")
+                                .font(typo::BADGE)
+                                .color(palette::TEXT_SECONDARY),
+                        ),
                 ),
         );
 

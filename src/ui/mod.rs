@@ -60,6 +60,10 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         root = root.child(mod_archive_installer_modal(s, gp));
     }
 
+    if s.patch_chainer.is_some() {
+        root = root.child(patch_chainer_modal(s, gp));
+    }
+
     if s.mod_bisector_open {
         root = root.child(mod_bisector_modal(s, gp));
     }
@@ -1037,6 +1041,439 @@ fn add_non_steam_modal(s: &AppState, gp: GamePalette) -> El {
         .child(modal)
 }
 
+/// Interactive Sequential Patch Chainer modal (strictly for manual / Non-Steam games).
+fn patch_chainer_modal(s: &AppState, gp: GamePalette) -> El {
+    let Some(pc) = &s.patch_chainer else {
+        return el();
+    };
+    let can_run = !pc.running && !pc.queue.is_empty();
+    let mode_badge = if pc.is_windows {
+        format!("WINEPREFIX · {}", pc.runtime)
+    } else {
+        "Native Linux · sh".into()
+    };
+
+    let mut queue_col = col().w_full().gap(6.0);
+    if pc.queue.is_empty() {
+        queue_col = queue_col.child(
+            row()
+                .w_full()
+                .h(58.0)
+                .px(14.0)
+                .center()
+                .radius(8.0)
+                .fill(rgba(0, 0, 0, 70))
+                .border(1.0, palette::HAIRLINE_SOFT)
+                .child(
+                    text("Add a folder or select multiple .exe / .sh / .msi patch files (never renamed on disk).")
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT_MUTED)
+                        .wrap(),
+                ),
+        );
+    } else {
+        let len = pc.queue.len();
+        for (i, item) in pc.queue.iter().enumerate() {
+            let (status_label, status_color) = match &item.status {
+                crate::patch_chainer::PatchStepStatus::Pending => {
+                    ("Queued".to_string(), palette::TEXT_MUTED)
+                }
+                crate::patch_chainer::PatchStepStatus::Checking => {
+                    ("Checking…".to_string(), palette::UPDATE_AMBER)
+                }
+                crate::patch_chainer::PatchStepStatus::Running => {
+                    ("Running…".to_string(), gp.primary)
+                }
+                crate::patch_chainer::PatchStepStatus::Done { note, .. } => {
+                    (format!("OK · {note}"), palette::PLAYABLE_GREEN)
+                }
+                crate::patch_chainer::PatchStepStatus::WarningNoChanges(_) => {
+                    ("WARN · 0 files changed".to_string(), palette::UPDATE_AMBER)
+                }
+                crate::patch_chainer::PatchStepStatus::Failed(e) => {
+                    (format!("FAIL · {e}"), palette::DANGER_RED)
+                }
+            };
+            let integrity_note = match &item.integrity {
+                Some(crate::patch_chainer::IntegrityStatus::Passed(m)) => {
+                    Some((format!("✓ {m}"), palette::PLAYABLE_GREEN))
+                }
+                Some(crate::patch_chainer::IntegrityStatus::Skipped(m)) => {
+                    Some((m.clone(), palette::TEXT_MUTED))
+                }
+                Some(crate::patch_chainer::IntegrityStatus::Failed(m)) => {
+                    Some((format!("✗ {m}"), palette::DANGER_RED))
+                }
+                None => None,
+            };
+            let mut info_col = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(format!("{}. {}", i + 1, item.name))
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT)
+                        .truncate(),
+                )
+                .child(
+                    text(status_label)
+                        .font(typo::MONO_SM)
+                        .color(status_color)
+                        .truncate(),
+                );
+            if let Some((txt, colr)) = integrity_note {
+                info_col = info_col.child(text(txt).font(typo::MONO_SM).color(colr).truncate());
+            }
+
+            let mut row_el = row()
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
+                .fill(rgba(255, 255, 255, 8))
+                .border(1.0, palette::HAIRLINE_SOFT)
+                .child(info_col);
+
+            if !pc.running {
+                if i > 0 {
+                    row_el = row_el.child(
+                        row()
+                            .key(format!("pc-up-{i}"))
+                            .w(26.0)
+                            .h(26.0)
+                            .center()
+                            .radius(6.0)
+                            .fill(rgba(255, 255, 255, 10))
+                            .hover(palette::HOVER_WHITE)
+                            .on_press(move |s: &mut AppState| s.patch_chainer_move_up(i))
+                            .child(text("↑").font(typo::MONO_SM).color(palette::TEXT)),
+                    );
+                }
+                if i + 1 < len {
+                    row_el = row_el.child(
+                        row()
+                            .key(format!("pc-dn-{i}"))
+                            .w(26.0)
+                            .h(26.0)
+                            .center()
+                            .radius(6.0)
+                            .fill(rgba(255, 255, 255, 10))
+                            .hover(palette::HOVER_WHITE)
+                            .on_press(move |s: &mut AppState| s.patch_chainer_move_down(i))
+                            .child(text("↓").font(typo::MONO_SM).color(palette::TEXT)),
+                    );
+                }
+                row_el = row_el.child(
+                    row()
+                        .key(format!("pc-rm-{i}"))
+                        .w(26.0)
+                        .h(26.0)
+                        .center()
+                        .radius(6.0)
+                        .fill(rgba(255, 255, 255, 10))
+                        .hover(palette::DANGER_RED_BG)
+                        .on_press(move |s: &mut AppState| s.patch_chainer_remove(i))
+                        .child(svg(&icons::CLOSE, 10.0, palette::DANGER_RED)),
+                );
+            }
+            queue_col = queue_col.child(row_el);
+        }
+    }
+
+    let mut log_col = col().w_full().gap(2.0);
+    for line in pc.logs.iter().rev().take(4).rev() {
+        log_col = log_col.child(
+            text(line.clone())
+                .font(typo::MONO_SM)
+                .color(palette::TEXT_SECONDARY)
+                .truncate(),
+        );
+    }
+
+    let mut footer = row().w_full().gap(8.0).center_y();
+    if let Some(ref _snap) = pc.active_snapshot {
+        footer = footer
+            .child(
+                row()
+                    .key("btn-pc-rollback")
+                    .h(34.0)
+                    .px(12.0)
+                    .center()
+                    .radius(8.0)
+                    .fill(palette::DANGER_RED_BG)
+                    .border(1.0, palette::DANGER_RED.alpha(0.45))
+                    .hover(palette::HOVER_WHITE)
+                    .on_press(|s: &mut AppState| s.patch_chainer_rollback())
+                    .child(
+                        text("Rollback Snapshot")
+                            .font(typo::BUTTON)
+                            .color(palette::DANGER_RED),
+                    ),
+            )
+            .child(
+                row()
+                    .key("btn-pc-drop-snap")
+                    .h(34.0)
+                    .px(10.0)
+                    .center()
+                    .radius(8.0)
+                    .fill(rgba(255, 255, 255, 8))
+                    .border(1.0, palette::HAIRLINE_SOFT)
+                    .hover(palette::HOVER_WHITE)
+                    .on_press(|s: &mut AppState| s.patch_chainer_delete_snapshot())
+                    .child(text("Drop Backup").font(typo::MONO_SM).color(palette::TEXT_MUTED)),
+            );
+    }
+    if pc.finished || pc.baseline_info.is_some() {
+        footer = footer.child(
+            row()
+                .key("btn-pc-save-baseline")
+                .h(34.0)
+                .px(12.0)
+                .center()
+                .radius(8.0)
+                .fill(rgba(255, 255, 255, 10))
+                .border(1.0, palette::HAIRLINE_SOFT)
+                .hover(palette::HOVER_WHITE)
+                .on_press(|s: &mut AppState| s.patch_chainer_save_baseline())
+                .child(
+                    text(if let Some((_, count)) = pc.baseline_info {
+                        format!("Update Baseline ({count})")
+                    } else {
+                        "Save Baseline".into()
+                    })
+                    .font(typo::MONO_SM)
+                    .color(palette::TEXT),
+                ),
+        );
+    }
+    footer = footer.child(spacer()).child(
+        row()
+            .key("btn-pc-run")
+            .h(36.0)
+            .px(16.0)
+            .gap(7.0)
+            .center_y()
+            .radius(8.0)
+            .fill(if can_run {
+                gp.primary
+            } else {
+                rgba(255, 255, 255, 14)
+            })
+            .hover(if can_run {
+                gp.primary.alpha(0.88)
+            } else {
+                rgba(255, 255, 255, 14)
+            })
+            .on_press(|s: &mut AppState| s.patch_chainer_start())
+            .child(
+                text(if pc.running {
+                    "Running Chain…"
+                } else {
+                    "Run Patch Chain"
+                })
+                .font(typo::BUTTON)
+                .color(if can_run {
+                    gp.accent_ink
+                } else {
+                    palette::TEXT_MUTED
+                }),
+            ),
+    );
+
+    let modal = col()
+        .key("patch-chainer-modal-card")
+        .w(680.0)
+        .max_h(640.0)
+        .padding(20.0)
+        .gap(12.0)
+        .radius(16.0)
+        .fill(gp.glass_strong)
+        .border(1.0, gp.accent_border)
+        .backdrop_blur(22.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    col()
+                        .gap(2.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text(format!("SEQUENTIAL PATCH CHAINER — {}", pc.title))
+                                .font(typo::LABEL)
+                                .color(gp.primary)
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!(
+                                "Non-Steam only · {mode_badge} · Target: {}",
+                                pc.game_dir.display()
+                            ))
+                            .font(typo::MONO_SM)
+                            .color(palette::TEXT_MUTED)
+                            .truncate(),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("close-patch-chainer-modal")
+                        .padding(7.0)
+                        .radius(7.0)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.close_patch_chainer_modal())
+                        .child(svg(&icons::CLOSE, 13.0, palette::TEXT_SECONDARY)),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    row()
+                        .key("btn-pc-add-files")
+                        .h(32.0)
+                        .px(12.0)
+                        .center()
+                        .radius(7.0)
+                        .fill(gp.accent_soft)
+                        .border(1.0, gp.accent_border)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.patch_chainer_pick_files())
+                        .child(text("+ Add Patch Files").font(typo::MONO_SM).color(gp.primary)),
+                )
+                .child(
+                    row()
+                        .key("btn-pc-add-folder")
+                        .h(32.0)
+                        .px(12.0)
+                        .center()
+                        .radius(7.0)
+                        .fill(rgba(255, 255, 255, 10))
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.patch_chainer_pick_folder())
+                        .child(text("+ Add Folder").font(typo::MONO_SM).color(palette::TEXT)),
+                )
+                .child(
+                    row()
+                        .key("btn-pc-target-dir")
+                        .h(32.0)
+                        .px(10.0)
+                        .center()
+                        .radius(7.0)
+                        .fill(rgba(255, 255, 255, 10))
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.patch_chainer_pick_target_dir())
+                        .child(text("Target Dir").font(typo::MONO_SM).color(palette::TEXT)),
+                )
+                .child(spacer())
+                .child(
+                    row()
+                        .key("btn-pc-autosort")
+                        .h(32.0)
+                        .px(10.0)
+                        .center()
+                        .radius(7.0)
+                        .fill(rgba(255, 255, 255, 8))
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.patch_chainer_auto_sort())
+                        .child(text("Auto-Sort").font(typo::MONO_SM).color(palette::TEXT_SECONDARY)),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    row()
+                        .key("btn-pc-toggle-verify")
+                        .h(28.0)
+                        .px(10.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(if pc.verify_integrity {
+                            gp.accent_soft
+                        } else {
+                            rgba(255, 255, 255, 8)
+                        })
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .on_press(|s: &mut AppState| s.patch_chainer_toggle_verify())
+                        .child(
+                            text(if pc.verify_integrity {
+                                "✓ Pre-run integrity check"
+                            } else {
+                                "○ Pre-run integrity check"
+                            })
+                            .font(typo::MONO_SM)
+                            .color(palette::TEXT),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("btn-pc-toggle-snap")
+                        .h(28.0)
+                        .px(10.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(if pc.create_snapshot {
+                            gp.accent_soft
+                        } else {
+                            rgba(255, 255, 255, 8)
+                        })
+                        .border(1.0, palette::HAIRLINE_SOFT)
+                        .on_press(|s: &mut AppState| s.patch_chainer_toggle_snapshot())
+                        .child(
+                            text(if pc.create_snapshot {
+                                "✓ CoW snapshot rollback"
+                            } else {
+                                "○ CoW snapshot rollback"
+                            })
+                            .font(typo::MONO_SM)
+                            .color(palette::TEXT),
+                        ),
+                ),
+        )
+        .child(queue_col)
+        .child(
+            col()
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(rgba(0, 0, 0, 85))
+                .border(1.0, palette::HAIRLINE_SOFT)
+                .child(if pc.logs.is_empty() {
+                    text("Ready — pre/post manifest diff runs on each step to catch silent wrong-path installs.")
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT_MUTED)
+                        .truncate()
+                } else {
+                    log_col
+                }),
+        )
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        .child(footer);
+
+    el().key("patch-chainer-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(rgba(4, 6, 10, 198))
+        .center()
+        .child(modal)
+}
+
 /// Pre-install drive & Steam library location picker modal.
 /// Lists every existing Steam library + every mounted data disk without a Steam library yet
 /// (automatically creating `<mount>/SteamLibrary` + registering via Steam CDP if selected).
@@ -1675,9 +2112,17 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                                                     },
                                                 ))
                                                 .child(
-                                                    text("Keep Default (No override)")
-                                                        .font(typo::ROW_TITLE_ACTIVE)
-                                                        .color(palette::TEXT),
+                                                    text(match group {
+                                                        crate::launch_opts::ExclusiveGroup::DisplayBackend => {
+                                                            "Keep Default — XWayland (no override)"
+                                                        }
+                                                        crate::launch_opts::ExclusiveGroup::HdrMode => {
+                                                            "Keep Default — SDR Output (no HDR flag)"
+                                                        }
+                                                        _ => "Keep Default (No override)",
+                                                    })
+                                                    .font(typo::ROW_TITLE_ACTIVE)
+                                                    .color(palette::TEXT),
                                                 ),
                                         )
                                         .child(if recommended_idx.is_none() {
@@ -1696,10 +2141,20 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                                         }),
                                 )
                                 .child(
-                                    text("Let the game choose its default behavior without forcing conflicting flags.")
-                                        .font(typo::MONO_SM)
-                                        .color(palette::TEXT_MUTED)
-                                        .wrap(),
+                                    text(match group {
+                                        crate::launch_opts::ExclusiveGroup::DisplayBackend => {
+                                            "Runs Proton's default X11 compatibility layer (%command%). Best compatibility for multi-launcher games (Ubisoft/EA), anti-cheat, and Steam Overlay. Note: X.Org Server / XWayland 26.1 remain sRGB/SDR only (no native HDR) — choose Native Wayland or Gamescope for HDR."
+                                        }
+                                        crate::launch_opts::ExclusiveGroup::HdrMode => {
+                                            "Leaves HDR disabled (standard sRGB/SDR output). Note: on plain XWayland, DXVK_HDR=1 alone still won't output real HDR to your Wayland compositor without Native Wayland or Gamescope."
+                                        }
+                                        _ => {
+                                            "Let the game choose its default behavior without forcing conflicting flags."
+                                        }
+                                    })
+                                    .font(typo::MONO_SM)
+                                    .color(palette::TEXT_MUTED)
+                                    .wrap(),
                                 ),
                         );
 
@@ -2388,10 +2843,12 @@ fn launch_wizard_modal(s: &AppState, gp: GamePalette) -> El {
                         .font(typo::MONO_SM)
                         .color(palette::TEXT_MUTED)
                         .wrap(),
-                ),
+                )
+                .child(wizard_classifier_rung_strip(wiz, gp)),
         )
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
         .child(body)
+        .child(wizard_upscale_and_lsfg_section(s, wiz, gp))
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
         .child(preview_block)
         .child(
@@ -2698,12 +3155,362 @@ fn storage_hygiene_modal(s: &AppState, gp: GamePalette) -> El {
         .child(card)
 }
 
+fn wizard_classifier_rung_strip(wiz: &crate::model::LaunchWizardState, gp: GamePalette) -> El {
+    let mut pills = row().gap(5.0).center_y();
+    for r in 0u8..=3u8 {
+        let active = wiz.rung == r;
+        pills = pills.child(
+            row()
+                .key(format!("wiz-rung-{r}"))
+                .px(8.0)
+                .py(3.0)
+                .radius(6.0)
+                .fill(if active {
+                    gp.accent_soft
+                } else {
+                    rgba(255, 255, 255, 8)
+                })
+                .border(
+                    1.0,
+                    if active {
+                        gp.accent_border
+                    } else {
+                        palette::HAIRLINE_SOFT
+                    },
+                )
+                .hover(palette::HOVER_WHITE)
+                .on_press(move |s: &mut AppState| s.wizard_set_rung(r))
+                .child(
+                    text(format!("R{r}"))
+                        .font(typo::BADGE)
+                        .color(if active {
+                            gp.primary
+                        } else {
+                            palette::TEXT_MUTED
+                        }),
+                ),
+        );
+    }
+
+    let reason = wiz
+        .signal_reasons
+        .first()
+        .cloned()
+        .unwrap_or_else(|| format!("Predicted: {}", wiz.predicted_tier.label()));
+
+    col()
+        .w_full()
+        .mt(4.0)
+        .px(10.0)
+        .py(7.0)
+        .gap(4.0)
+        .radius(8.0)
+        .fill(rgba(0, 0, 0, 55))
+        .border(1.0, palette::HAIRLINE_SOFT)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    text(format!(
+                        "ROUTE: {}  ·  {}",
+                        wiz.predicted_tier.label(),
+                        crate::launch_classifier::rung_label(wiz.rung)
+                    ))
+                    .font(typo::BADGE)
+                    .color(gp.secondary)
+                    .truncate(),
+                )
+                .child(pills),
+        )
+        .child(
+            text(reason)
+                .font(typo::MONO_SM)
+                .color(palette::TEXT_MUTED)
+                .truncate(),
+        )
+}
+
+fn wizard_upscale_and_lsfg_section(s: &AppState, wiz: &crate::model::LaunchWizardState, gp: GamePalette) -> El {
+    use crate::launch_classifier::{UpscaleMode, compute_upscale_presets};
+    let sys = &s.sys_launch_profile;
+    let lsfg_ready = sys.has_lsfg_vk && sys.lossless_dll_path.is_some();
+    let header_arrow = if wiz.upscale_panel_open { "▾" } else { "▸" };
+    let active_tag = if wiz.upscale_mode != UpscaleMode::Off || wiz.lsfg.enabled {
+        format!(
+            "  ·  {}{}",
+            wiz.upscale_mode.label(),
+            if wiz.lsfg.enabled { " + lsfg-vk" } else { "" }
+        )
+    } else {
+        String::new()
+    };
+
+    let mut wrap = col().w_full().gap(6.0).child(
+        row()
+            .key("btn-wiz-upscale-toggle")
+            .w_full()
+            .px(10.0)
+            .py(7.0)
+            .center_y()
+            .justify_between()
+            .radius(8.0)
+            .fill(rgba(255, 255, 255, 7))
+            .border(1.0, palette::HAIRLINE_SOFT)
+            .hover(palette::HOVER_WHITE)
+            .on_press(|s: &mut AppState| s.wizard_toggle_upscale_panel())
+            .child(
+                text(format!(
+                    "{header_arrow} Upscaling & Frame Gen (Gamescope FSR/NIS · lsfg-vk){active_tag}"
+                ))
+                .font(typo::BADGE)
+                .color(if wiz.upscale_panel_open {
+                    gp.primary
+                } else {
+                    palette::TEXT_SECONDARY
+                }),
+            )
+            .child(
+                text(if wiz.upscale_panel_open {
+                    "Hide"
+                } else {
+                    "Expand"
+                })
+                .font(typo::MONO_SM)
+                .color(palette::TEXT_MUTED),
+            ),
+    );
+
+    if !wiz.upscale_panel_open {
+        return wrap;
+    }
+
+    let mut mode_row = row().w_full().gap(6.0).center_y().child(
+        text("SPATIAL UPSCALER")
+            .font(typo::BADGE)
+            .color(palette::TEXT_MUTED),
+    );
+    for m in [UpscaleMode::Off, UpscaleMode::Fsr, UpscaleMode::Nis] {
+        let on = wiz.upscale_mode == m;
+        mode_row = mode_row.child(
+            row()
+                .key(format!("wiz-upscale-mode-{m:?}"))
+                .px(9.0)
+                .py(4.0)
+                .radius(6.0)
+                .fill(if on {
+                    gp.primary
+                } else {
+                    rgba(255, 255, 255, 10)
+                })
+                .border(1.0, palette::HAIRLINE_SOFT)
+                .on_press(move |s: &mut AppState| s.wizard_set_upscale_mode(m))
+                .child(text(m.label()).font(typo::BADGE).color(if on {
+                    gp.accent_ink
+                } else {
+                    palette::TEXT_SECONDARY
+                })),
+        );
+    }
+    if wiz.upscale_mode == UpscaleMode::Fsr {
+        mode_row = mode_row.child(
+            row()
+                .key("wiz-fsr-sharpness")
+                .px(8.0)
+                .py(4.0)
+                .radius(6.0)
+                .fill(rgba(255, 255, 255, 10))
+                .border(1.0, palette::HAIRLINE_SOFT)
+                .on_press(|s: &mut AppState| s.wizard_cycle_upscale_sharpness())
+                .child(
+                    text(format!("Sharpness: {}", wiz.upscale_sharpness))
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT),
+                ),
+        );
+    }
+
+    let presets = compute_upscale_presets(sys.monitor_w, sys.monitor_h);
+    let mut preset_row = row().w_full().gap(5.0).center_y();
+    for (pi, p) in presets.iter().enumerate() {
+        let on = wiz.upscale_mode != UpscaleMode::Off && wiz.upscale_preset_idx == pi;
+        preset_row = preset_row.child(
+            row()
+                .key(format!("wiz-upscale-preset-{pi}"))
+                .px(8.0)
+                .py(4.0)
+                .radius(6.0)
+                .fill(if on {
+                    gp.accent_soft
+                } else {
+                    rgba(255, 255, 255, 8)
+                })
+                .border(
+                    1.0,
+                    if on {
+                        gp.accent_border
+                    } else {
+                        palette::HAIRLINE_SOFT
+                    },
+                )
+                .on_press(move |s: &mut AppState| s.wizard_set_upscale_preset(pi))
+                .child(
+                    text(format!("{}×{}", p.width, p.height))
+                        .font(typo::MONO_SM)
+                        .color(if on { gp.primary } else { palette::TEXT_MUTED }),
+                ),
+        );
+    }
+
+    let status_text = format!(
+        "Layer: {}  ·  Lossless.dll: {}",
+        if sys.has_lsfg_vk { "OK" } else { "Missing" },
+        if sys.lossless_dll_path.is_some() {
+            "OK"
+        } else {
+            "Missing"
+        }
+    );
+    let mut lsfg_row = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(
+            text("LSFG-VK FRAME GEN")
+                .font(typo::BADGE)
+                .color(palette::TEXT_MUTED),
+        )
+        .child(
+            text(status_text)
+                .font(typo::MONO_SM)
+                .color(if lsfg_ready {
+                    palette::PLAYABLE_GREEN
+                } else {
+                    palette::UPDATE_AMBER
+                }),
+        );
+    if lsfg_ready {
+        lsfg_row = lsfg_row
+            .child(
+                row()
+                    .key("wiz-lsfg-toggle")
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(6.0)
+                    .fill(if wiz.lsfg.enabled {
+                        gp.primary
+                    } else {
+                        rgba(255, 255, 255, 10)
+                    })
+                    .on_press(|s: &mut AppState| s.wizard_toggle_lsfg())
+                    .child(
+                        text(if wiz.lsfg.enabled { "Enabled" } else { "Off" })
+                            .font(typo::BADGE)
+                            .color(if wiz.lsfg.enabled {
+                                gp.accent_ink
+                            } else {
+                                palette::TEXT
+                            }),
+                    ),
+            )
+            .child(
+                row()
+                    .key("wiz-lsfg-mult")
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(6.0)
+                    .fill(rgba(255, 255, 255, 10))
+                    .on_press(|s: &mut AppState| s.wizard_cycle_lsfg_mult())
+                    .child(
+                        text(format!("{}x", wiz.lsfg.multiplier))
+                            .font(typo::MONO_SM)
+                            .color(palette::TEXT),
+                    ),
+            )
+            .child(
+                row()
+                    .key("wiz-lsfg-flow")
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(6.0)
+                    .fill(rgba(255, 255, 255, 10))
+                    .on_press(|s: &mut AppState| s.wizard_cycle_lsfg_flow())
+                    .child(
+                        text(format!("Flow {}%", wiz.lsfg.flow_scale))
+                            .font(typo::MONO_SM)
+                            .color(palette::TEXT),
+                    ),
+            )
+            .child(
+                row()
+                    .key("wiz-lsfg-perf")
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(6.0)
+                    .fill(if wiz.lsfg.perf_mode {
+                        gp.accent_soft
+                    } else {
+                        rgba(255, 255, 255, 10)
+                    })
+                    .on_press(|s: &mut AppState| s.wizard_toggle_lsfg_perf())
+                    .child(
+                        text("Perf Mode")
+                            .font(typo::MONO_SM)
+                            .color(palette::TEXT),
+                    ),
+            )
+            .child(
+                row()
+                    .key("wiz-lsfg-cap")
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(6.0)
+                    .fill(rgba(255, 255, 255, 10))
+                    .on_press(|s: &mut AppState| s.wizard_cycle_lsfg_cap())
+                    .child(
+                        text(if wiz.lsfg.fps_cap > 0 {
+                            format!("Cap {} FPS", wiz.lsfg.fps_cap)
+                        } else {
+                            "No Cap".into()
+                        })
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT),
+                    ),
+            );
+    }
+
+    let mut panel = col()
+        .w_full()
+        .padding(10.0)
+        .gap(7.0)
+        .radius(8.0)
+        .fill(rgba(0, 0, 0, 62))
+        .border(1.0, palette::HAIRLINE_SOFT)
+        .child(mode_row)
+        .child(preset_row)
+        .child(lsfg_row);
+    if !lsfg_ready {
+        panel = panel.child(
+            text("Install the lsfg-vk Vulkan layer (e.g. lsfg-vk-git) + Steam Lossless Scaling to auto-inject ENABLE_LSFG/LSFGVK_ENV vars.")
+                .font(typo::MONO_SM)
+                .color(palette::TEXT_MUTED)
+                .wrap(),
+        );
+    }
+    wrap = wrap.child(panel);
+    wrap
+}
+
 /// 10-Second Crash Autopsy modal: pops automatically if a launched game dies within 20s with stderr/Proton logs.
 fn crash_autopsy_modal(s: &AppState, gp: GamePalette) -> El {
     let Some((appid, title, tail)) = &s.crash_autopsy else {
         return el();
     };
-    let card = col()
+    let aid = *appid;
+    let bumped = s.last_auto_bumped_rung.filter(|(id, _, _)| *id == aid);
+    let mut card = col()
         .key("crash-autopsy-card")
         .w(700.0)
         .padding(22.0)
@@ -2753,6 +3560,62 @@ fn crash_autopsy_modal(s: &AppState, gp: GamePalette) -> El {
                         .wrap(),
                 ),
         );
+
+    if let Some((_, old_r, new_r)) = bumped {
+        card = card.child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .radius(8.0)
+                .fill(palette::UPDATE_AMBER_BG)
+                .border(1.0, palette::UPDATE_AMBER.alpha(0.5))
+                .child(
+                    text(format!(
+                        "Auto-escalated display route: Rung {old_r} → Rung {new_r} for next launch"
+                    ))
+                    .font(typo::MONO_SM)
+                    .color(palette::UPDATE_AMBER),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .child(
+                            row()
+                                .key("btn-crash-undo-rung")
+                                .px(9.0)
+                                .py(4.0)
+                                .radius(6.0)
+                                .fill(rgba(255, 255, 255, 12))
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(|s: &mut AppState| s.undo_auto_bumped_rung())
+                                .child(
+                                    text("Undo")
+                                        .font(typo::BADGE)
+                                        .color(palette::TEXT),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .key("btn-crash-reset-rung")
+                                .px(9.0)
+                                .py(4.0)
+                                .radius(6.0)
+                                .fill(rgba(255, 255, 255, 12))
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(move |s: &mut AppState| s.reset_game_display_rung(aid))
+                                .child(
+                                    text("Reset R0")
+                                        .font(typo::BADGE)
+                                        .color(palette::TEXT),
+                                ),
+                        ),
+                ),
+        );
+    }
 
     el().key("crash-autopsy-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

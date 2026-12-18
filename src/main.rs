@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod art;
 mod icons;
+mod launch_classifier;
 mod launch_opts;
 mod mod_manager;
 mod model;
+mod patch_chainer;
 mod perf_est;
 mod steam;
 mod store;
@@ -593,6 +595,7 @@ fn main() {
                 ],
                 native_hdr_confirmed: true,
                 recommended_proton: None,
+                classification: None,
             };
             if let Some(wiz) = &mut s.launch_wizard {
                 // Prevent async Sekiro fetch from clobbering this synthetic Unreal Choice snapshot
@@ -889,6 +892,14 @@ mod tests {
 
         let add_mode = steam::patch_loginusers_most_recent(loginusers, None);
         assert!(!add_mode.contains("\"MostRecent\"\t\t\"1\""));
+
+        let offline_on = steam::patch_loginusers_offline_mode(loginusers, true);
+        assert!(offline_on.contains("\"WantsOfflineMode\"\t\t\"1\""));
+        assert!(offline_on.contains("\"SkipOfflineModeWarning\"\t\t\"1\""));
+        let offline_off = steam::patch_loginusers_offline_mode(&offline_on, false);
+        assert!(offline_off.contains("\"WantsOfflineMode\"\t\t\"0\""));
+        assert!(offline_off.contains("\"SkipOfflineModeWarning\"\t\t\"0\""));
+        assert!(!offline_off.contains("\"WantsOfflineMode\"\t\t\"1\""));
 
         // Verify per-account array JSON format parses S.T.A.L.K.E.R. 2 cleanly (no schema mismatch!)
         let arr_json = "[\n  {\"appid\":1643320,\"name\":\"S.T.A.L.K.E.R. 2: Heart of Chornobyl\",\"playtime_forever\":1356}\n]";
@@ -1281,6 +1292,9 @@ mod tests {
             has_taskset: true,
             pcore_mask: Some("0-15".into()),
             vulkan_layers: launch_opts::discover_vulkan_layers(),
+            monitor_scale: 1.0,
+            has_lsfg_vk: false,
+            lossless_dll_path: None,
         };
         let wiki = "|engine = Unreal Engine 5\n|hdr = true\n|direct3d versions = 11, 12\n|vulkan versions = false\n===Launch===\n* {{code|--skip-launcher}} skips launcher.\n* <code>SDL_VIDEODRIVER=wayland %command%</code> uses native Wayland.\n";
         let (pcgw, caps) = launch_opts::parse_pcgw_wikitext_full(wiki, &sys, false);
@@ -1319,6 +1333,9 @@ mod tests {
             has_taskset: false,
             pcore_mask: None,
             vulkan_layers: Vec::new(),
+            monitor_scale: 1.0,
+            has_lsfg_vk: false,
+            lossless_dll_path: None,
         };
         let wiki = "|engine = Unreal Engine 5\n|hdr = true\n|direct3d versions = 11, 12\n===Launch===\n* {{code|-dx11}} uses DX11.\n* {{code|-dx12}} uses DX12.\n* {{code|-novid}} skips intro.\n";
         let (sugs, _caps) = launch_opts::parse_pcgw_wikitext_full(wiki, &sys, false);
@@ -2104,6 +2121,9 @@ mod tests {
                 env_val: "1".into(),
                 description: "Legacy layer".into(),
             }],
+            monitor_scale: 1.0,
+            has_lsfg_vk: false,
+            lossless_dll_path: None,
         };
 
         // 2. Native Wayland choice -> Step 1 is DisplayBackend, Step 2 offers PROTON_ENABLE_HDR (no ENABLE_HDR_WSI)

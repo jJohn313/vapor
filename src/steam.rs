@@ -226,7 +226,7 @@ pub struct SystemReadiness {
     pub cgroup_reclaim_ok: bool,
 }
 
-fn has_cli_on_path(bin: &str) -> bool {
+pub(crate) fn has_cli_on_path(bin: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
         .unwrap_or(false)
@@ -553,6 +553,110 @@ pub fn account_switch_required(
         }
         None => true,
     }
+}
+
+/// Pure transform: update `"WantsOfflineMode"` and `"SkipOfflineModeWarning"` inside
+/// `config/loginusers.vdf` so Steam genuinely stays offline (or reconnects online) on boot.
+pub fn patch_loginusers_offline_mode(raw: &str, offline: bool) -> String {
+    let val = if offline { "1" } else { "0" };
+    let mut out = String::with_capacity(raw.len() + 128);
+    let mut depth = 0i32;
+    let mut in_user = false;
+    let mut saw_wants = false;
+    let mut saw_skip = false;
+    let mut field_indent = "\t\t".to_string();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "{" {
+            depth += 1;
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if trimmed == "}" {
+            if depth == 2 && in_user {
+                if !saw_wants {
+                    out.push_str(&format!("{field_indent}\"WantsOfflineMode\"\t\t\"{val}\"\n"));
+                }
+                if !saw_skip {
+                    out.push_str(&format!(
+                        "{field_indent}\"SkipOfflineModeWarning\"\t\t\"{val}\"\n"
+                    ));
+                }
+                in_user = false;
+                saw_wants = false;
+                saw_skip = false;
+            }
+            depth -= 1;
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+
+        let tokens = parse_vdf_quoted_tokens(trimmed);
+        if depth == 1 && tokens.len() == 1 {
+            if let Ok(sid) = tokens[0].parse::<u64>() {
+                if sid > 76_561_197_960_000_000 {
+                    in_user = true;
+                    saw_wants = false;
+                    saw_skip = false;
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+        } else if depth == 2 && in_user && tokens.len() >= 2 {
+            let indent_len = line.len() - line.trim_start().len();
+            field_indent = line[..indent_len].to_string();
+            let key = tokens[0].as_str();
+            if key.eq_ignore_ascii_case("WantsOfflineMode") {
+                saw_wants = true;
+                out.push_str(&format!("{field_indent}\"WantsOfflineMode\"\t\t\"{val}\"\n"));
+            } else if key.eq_ignore_ascii_case("SkipOfflineModeWarning") {
+                saw_skip = true;
+                out.push_str(&format!(
+                    "{field_indent}\"SkipOfflineModeWarning\"\t\t\"{val}\"\n"
+                ));
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Persist `WantsOfflineMode` and `SkipOfflineModeWarning` in `config/loginusers.vdf`.
+pub fn set_loginusers_offline_mode(offline: bool) -> Result<(), String> {
+    let login_path = steam_root().join("config/loginusers.vdf");
+    let raw = fs::read_to_string(&login_path)
+        .map_err(|e| format!("loginusers.vdf read failed: {e}"))?;
+    let patched = patch_loginusers_offline_mode(&raw, offline);
+    if patched != raw {
+        fs::write(&login_path, patched)
+            .map_err(|e| format!("loginusers.vdf write failed: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Inspect running `steam` processes via `/proc/<pid>/cmdline`: returns `Some(true)` if started
+/// with `-offline`, `Some(false)` if running online, or `None` if Steam is not running.
+pub fn running_steam_is_offline() -> Option<bool> {
+    let pids = find_pids_by_comm("steam");
+    if pids.is_empty() {
+        return None;
+    }
+    for pid in pids {
+        if let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) {
+            if raw.split(|&b| b == 0).any(|arg| arg == b"-offline") {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
 }
 
 /// Atomically switch Linux Steam's auto-login target (`~/.steam/registry.vdf` + `config/loginusers.vdf`).
@@ -3442,13 +3546,15 @@ pub fn ensure_headless_steam_ready(offline: bool) -> bool {
         .map(|s| s.success())
         .unwrap_or(false);
 
-    // If an older Steam instance is running WITHOUT CDP debugging on :8080, restart it cleanly
+    // If an older Steam instance is running WITHOUT CDP debugging on :8080 or in the opposite
+    // offline/online mode, restart it cleanly
     let debug_ready = curl_get("http://127.0.0.1:8080/json").is_some();
-    if already_up && !debug_ready {
+    let mode_mismatch = running_steam_is_offline() == Some(!offline);
+    if already_up && (!debug_ready || mode_mismatch) {
         shutdown_steam_reclaim_vram();
     }
 
-    if !already_up || !debug_ready {
+    if !already_up || !debug_ready || mode_mismatch {
         spawn_headless_steam_in_cgroup(offline);
     }
 
@@ -3554,6 +3660,7 @@ fn find_steam_delegated_cgroup_root(steam_pids: &[u32]) -> Option<PathBuf> {
 /// Falls back cleanly to direct `/usr/bin/steam` spawn on non-systemd hosts.
 pub fn spawn_headless_steam_in_cgroup(offline: bool) {
     let _ = fs::remove_file(home_dir().join(".steampid"));
+    let _ = set_loginusers_offline_mode(offline);
     let mut steam_args = vec![
         "-silent",
         "-nofriendsui",
@@ -4599,6 +4706,9 @@ pub fn dispatch_real_game_launch(ctx: &LaunchContext) -> Result<(u32, bool), Str
         // Must shut down any running Steam session before swapping AutoLoginUser + MostRecent
         shutdown_steam_reclaim_vram();
         let _ = switch_steam_autologin_on_disk(&ctx.steam_account_name, ctx.steamid64);
+    } else if running_steam_is_offline() == Some(!offline) {
+        // Restart Steam cleanly if it is currently running in the opposite Online/Offline mode
+        shutdown_steam_reclaim_vram();
     }
     let already_up = Command::new("pgrep")
         .args(["-x", "steam"])
@@ -4615,7 +4725,7 @@ pub fn dispatch_real_game_launch(ctx: &LaunchContext) -> Result<(u32, bool), Str
     let child = Command::new("/bin/sh")
         .arg("-c")
         .arg(format!(
-            "for i in $(seq 1 30); do curl -fsL http://127.0.0.1:8080/json >/dev/null 2>&1 && break; sleep 0.5; done; \
+            "for i in $(seq 1 90); do curl -fsL http://127.0.0.1:8080/json >/dev/null 2>&1 && break; sleep 0.5; done; \
              exec '{steam_bin}' -silent {} -applaunch {appid}",
             if offline { "-offline" } else { "" },
         ))
@@ -4625,10 +4735,14 @@ pub fn dispatch_real_game_launch(ctx: &LaunchContext) -> Result<(u32, bool), Str
         .spawn()
         .map_err(|e| e.to_string())?;
 
-    // Early isolation while Steam boots + one-shot proactive reclaim of `webhelper/` after launch
-    std::thread::spawn(|| {
-        for _ in 0..16 {
+    // Early isolation while Steam boots, auto-dismiss headless launch interstitials,
+    // and one-shot proactive reclaim of `webhelper/` after launch
+    std::thread::spawn(move || {
+        for tick in 0..30 {
             let _ = isolate_steamwebhelper_pids();
+            if tick >= 4 && tick % 3 == 0 {
+                let _ = acknowledge_steam_interstitials_and_check_active(appid);
+            }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
         std::thread::sleep(std::time::Duration::from_secs(4));
@@ -4645,7 +4759,7 @@ fn find_shim_dir() -> Option<PathBuf> {
     None
 }
 
-fn find_proton_binary(runtime: &str) -> Option<PathBuf> {
+pub(crate) fn find_proton_binary(runtime: &str) -> Option<PathBuf> {
     let candidates = [
         steam_root().join("compatibilitytools.d").join(runtime).join("proton"),
         PathBuf::from("/usr/share/steam/compatibilitytools.d")
@@ -5205,6 +5319,65 @@ pub fn is_game_or_launcher_alive(child_pid: u32, appid: u32, install_dir_name: &
     false
 }
 
+/// Auto-accept EULAs and advance pending headless `LaunchApp` interstitials (`ShowInterstitials`,
+/// `ShowEula`, etc.) via Steam's `SharedJSContext`, returning `true` if Steam still has an active
+/// launch action, install script evaluator, or background shader compilation in progress.
+pub fn acknowledge_steam_interstitials_and_check_active(appid: u32) -> bool {
+    let js = format!(
+        "(async () => {{ \
+            const prompts = ['ShowInterstitials', 'ShowEula', 'IgnoreInstallError', 'KickOtherSession', 'CreatingProcess', '', '0', '1']; \
+            let active = 0; \
+            try {{ \
+                if (typeof SteamClient !== 'undefined' && SteamClient.Apps) {{ \
+                    if (SteamClient.Apps.LoadEula && SteamClient.Apps.MarkEulaAccepted) {{ \
+                        try {{ \
+                            const eulas = await SteamClient.Apps.LoadEula({appid}); \
+                            if (Array.isArray(eulas)) {{ \
+                                for (const eu of eulas) {{ \
+                                    try {{ SteamClient.Apps.MarkEulaAccepted({appid}, eu.id, eu.version); }} catch(_) {{}} \
+                                }} \
+                            }} \
+                        }} catch(_) {{}} \
+                    }} \
+                    if (SteamClient.Apps.GetActiveGameActions && SteamClient.Apps.ContinueGameAction) {{ \
+                        const acts = await SteamClient.Apps.GetActiveGameActions(); \
+                        if (Array.isArray(acts)) {{ \
+                            for (const a of acts) {{ \
+                                const aid = a.nAppID || a.unAppID || a.appid || 0; \
+                                if (aid && aid !== {appid}) continue; \
+                                active++; \
+                                const id = a.nGameActionID; \
+                                for (const p of prompts) {{ \
+                                    try {{ SteamClient.Apps.ContinueGameAction(id, p); }} catch(_) {{}} \
+                                }} \
+                            }} \
+                        }} \
+                    }} \
+                }} \
+            }} catch(_) {{}} \
+            return active > 0 ? 'active' : 'idle'; \
+        }})()"
+    );
+    if let Some(raw) = cdp_eval_shared(&js) {
+        if extract_json_str(&raw, "\"value\":\"").as_deref() == Some("active") {
+            return true;
+        }
+    }
+    for proc_pat in ["fossilize_replay", "iscriptevaluator"] {
+        if Command::new("pgrep")
+            .args(["-f", proc_pat])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Query real GPU VRAM usage (MB) from AMD/Intel DRM sysfs or `nvidia-smi` (non-failing).
 pub fn query_gpu_vram_mb() -> u32 {
     // AMD (`amdgpu`) / Intel (`xe`) DRM sysfs
@@ -5541,24 +5714,26 @@ pub fn poll_live_download_telemetry(appid: u32) -> LiveDownloadTelemetry {
                 setTimeout(() => { if (!done) { done = true; try { u.unregister(); } catch(e) {} res(null); } }, 800);
             });
             if (!ov) return '';
-            let dl_b = 0, dl_tot = 0, stg_b = 0, stg_tot = 0;
-            if (Array.isArray(ov.progress)) {
-                for (const p of ov.progress) {
-                    if (p && p.bytes_total > 0) {
-                        if (dl_tot === 0) { dl_b = p.bytes_in_progress || 0; dl_tot = p.bytes_total || 0; }
-                        else if (stg_tot === 0) { stg_b = p.bytes_in_progress || 0; stg_tot = p.bytes_total || 0; }
-                    }
-                }
-            }
+            const arr = Array.isArray(ov.progress) ? ov.progress : [];
+            const st = ov.update_state || '';
+            const net = ov.update_network_bytes_per_second || 0;
+            const at = i => (arr[i] && arr[i].bytes_total > 0) ? arr[i] : null;
+            const dl = at(2), stg = at(3), pre = at(1), ver = at(4) || at(0);
+            let picked = null;
+            if (st === 'Preallocating' && pre) picked = pre;
+            else if ((st === 'Verifying' || st === 'Validating') && ver) picked = ver;
+            else if (dl && (st === 'Downloading' || net > 0 || (dl.bytes_in_progress || 0) < dl.bytes_total)) picked = dl;
+            else if (stg && (st === 'Staging' || st === 'Unpacking' || st === 'Committing' || (stg.bytes_in_progress || 0) < stg.bytes_total)) picked = stg;
+            else picked = dl || stg || ver || pre || arr.find(p => p && p.bytes_total > 0) || null;
             return JSON.stringify({
                 appid: ov.update_appid || 0,
-                state: ov.update_state || '',
-                net: ov.update_network_bytes_per_second || 0,
+                state: st,
+                net,
                 disc: ov.update_disc_bytes_per_second || 0,
                 pct: ov.overall_percent_complete || 0,
                 eta: ov.overall_estimated_time_remaining_sec || -1,
-                b_in: dl_b || stg_b,
-                b_tot: dl_tot || stg_tot
+                b_in: picked ? (picked.bytes_in_progress || 0) : 0,
+                b_tot: picked ? (picked.bytes_total || 0) : 0
             });
         } catch(e) { return ''; }
     })()"#;

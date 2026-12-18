@@ -17,6 +17,11 @@ use crate::store::{
     read_cached_store_image, save_local_watchlist, search_store_items,
     stream_store_dossier_telemetry,
 };
+use crate::launch_classifier::{
+    LsfgSettings, PredictedDisplayTier, UpscaleMode, apply_upscale_and_lsfg_to_draft,
+    bump_launch_rung, compose_rung_command, compute_upscale_presets, get_launch_rung,
+    rung_label, save_launch_rung,
+};
 use crate::launch_opts::{
     DeckCompatReport, ExclusiveGroup, GameLaunchIntel, GuideGoal, LaunchSuggestion, LaunchToggle,
     ProtonRecommendation, SystemLaunchProfile, TokenKind, WizardStep,
@@ -34,12 +39,17 @@ use crate::mod_manager::{
     resolve_game_mod_layout, save_bisect_session, save_custom_mod_roots, scan_game_local_mods,
     toggle_managed_local_mod,
 };
+use crate::patch_chainer::{
+    PatchChainerState, PatchStepStatus, PatchWorkerEvent, collect_patches_in_dir,
+    delete_snapshot, pick_patch_files_dialog, pick_patch_folder_dialog, rollback_snapshot,
+    run_patch_chain, save_baseline_manifest,
+};
 use crate::steam::{
     CachedStoreMeta, CloudStateRaw, CloudSyncReport, DOWNLOAD_REGIONS, GameDlcEntry,
     InstallDriveOption, LaunchContext, LiveDownloadTelemetry, LocalModEntry, NonSteamGame,
     OrphanBloatEntry, OwnedGameStub, ProtonInstallOutcome, ProtonReleaseInfo, ShortcutSyncOutcome,
     SteamAccount, SystemReadiness, UserGameOverride, WorkshopSyncEvent,
-    any_account_owned_cache_stale, app_data_dir,
+    acknowledge_steam_interstitials_and_check_active, any_account_owned_cache_stale, app_data_dir,
     apply_download_region_live_cdp, delete_orphan_dir, detect_system_readiness,
     discover_install_drives, discover_proton_runtimes, dispatch_real_download,
     dispatch_real_game_launch, dispatch_real_uninstall, dispatch_toggle_dlc, download_region_name,
@@ -57,9 +67,10 @@ use crate::steam::{
     log_indicates_shim_drm_failure, measure_game_linux_disk_bloat, open_path_or_url,
     pause_or_stop_download_on_steam, pick_executable_dialog, poll_live_download_telemetry,
     query_gpu_vram_mb, read_cached_drm_meta, read_config_key, read_disabled_dlcs_for_app,
-    read_game_crash_log_tail, save_config_keys, save_custom_non_steam_games,
-    save_download_region_cell_id, save_primary_steamid64, save_user_overrides,
-    scan_installed_manifests, scan_orphaned_linux_bloat, shutdown_steam_reclaim_vram,
+    read_game_crash_log_tail, running_steam_is_offline, save_config_keys,
+    save_custom_non_steam_games, save_download_region_cell_id, save_primary_steamid64,
+    save_user_overrides, scan_installed_manifests, scan_orphaned_linux_bloat,
+    set_loginusers_offline_mode, shutdown_steam_reclaim_vram,
     snapshot_active_steam_account_catalog, snapshot_save_directory, steam_root,
     stop_active_session_and_reclaim, store_meta_shim_block_reason, switch_steam_autologin_on_disk,
     sync_awacy_if_stale, sync_non_steam_to_shortcuts_vdf, sync_workshop_subscriptions_headless,
@@ -388,6 +399,9 @@ enum ExeBrowseResult {
     AddGameExe(PathBuf),
     RunInPrefix { appid: u32, exe: PathBuf },
     ModArchiveCustomDir(PathBuf),
+    PatchFiles(Vec<PathBuf>),
+    PatchFolder(PathBuf),
+    PatchTargetDir(PathBuf),
 }
 
 /// Interactive Mod Archive Installer modal state (selective file/folder extraction + destination picker).
@@ -441,6 +455,8 @@ enum ProbeIoJob {
         pid: u32,
         appid: u32,
         dir_name: String,
+        ran_with_shim: bool,
+        elapsed_secs: f64,
     },
     Download {
         appid: u32,
@@ -479,6 +495,14 @@ pub struct LaunchWizardState {
     pub utilities: Vec<LaunchSuggestion>,
     pub gamescope_input: TextEdit,
     pub draft_toggles: Vec<LaunchToggle>,
+    pub rung: u8,
+    pub predicted_tier: PredictedDisplayTier,
+    pub signal_reasons: Vec<String>,
+    pub upscale_panel_open: bool,
+    pub upscale_mode: UpscaleMode,
+    pub upscale_preset_idx: usize,
+    pub upscale_sharpness: u8,
+    pub lsfg: LsfgSettings,
 }
 
 #[derive(Clone, Debug)]
@@ -886,6 +910,7 @@ pub struct AppState {
     pub install_prompt: Option<InstallPrompt>,
     pub launch_wizard: Option<LaunchWizardState>,
     pub mod_archive_modal: Option<ModArchiveModalState>,
+    pub patch_chainer: Option<PatchChainerState>,
     pub mod_bisector_open: bool,
     pub mod_bisector_search: TextEdit,
     pub last_bisector_search_text: String,
@@ -955,6 +980,7 @@ pub struct AppState {
     pub storage_hygiene_open: bool,
     pub orphan_bloat: Vec<OrphanBloatEntry>,
     pub crash_autopsy: Option<(u32, String, String)>,
+    pub last_auto_bumped_rung: Option<(u32, u8, u8)>,
     pub shim_cloud_push_appid: Option<(u32, String)>,
     pub status_toast: Option<(String, f64)>,
     pub last_poll_t: f64,
@@ -984,6 +1010,8 @@ pub struct AppState {
     workshop_sync_rx: Receiver<WorkshopSyncEvent>,
     exe_browse_tx: Sender<ExeBrowseResult>,
     exe_browse_rx: Receiver<ExeBrowseResult>,
+    patch_tx: Sender<PatchWorkerEvent>,
+    patch_rx: Receiver<PatchWorkerEvent>,
     proton_update_tx: Sender<ProtonUpdateMsg>,
     proton_update_rx: Receiver<ProtonUpdateMsg>,
     net_io_tx: Sender<NetIoJob>,
@@ -1113,6 +1141,7 @@ impl AppState {
         let (mod_preview_tx, mod_preview_rx) = channel();
         let (workshop_sync_tx, workshop_sync_rx) = channel();
         let (exe_browse_tx, exe_browse_rx) = channel();
+        let (patch_tx, patch_rx) = channel();
         let (proton_update_tx, proton_update_rx) = channel();
 
         // Single persistent background worker for hero art, neighbor prefetch, fast JPEG warming,
@@ -1194,6 +1223,7 @@ impl AppState {
             install_prompt: None,
             launch_wizard: None,
             mod_archive_modal: None,
+            patch_chainer: None,
             mod_bisector_open: false,
             mod_bisector_search: TextEdit::new(""),
             last_bisector_search_text: String::new(),
@@ -1260,6 +1290,7 @@ impl AppState {
             storage_hygiene_open: false,
             orphan_bloat: Vec::new(),
             crash_autopsy: None,
+            last_auto_bumped_rung: None,
             shim_cloud_push_appid: None,
             status_toast: None,
             last_poll_t: 0.0,
@@ -1287,6 +1318,8 @@ impl AppState {
             workshop_sync_rx,
             exe_browse_tx,
             exe_browse_rx,
+            patch_tx,
+            patch_rx,
             proton_update_tx,
             proton_update_rx,
             net_io_tx,
@@ -3196,6 +3229,27 @@ impl AppState {
         self.toast(msg.into());
     }
 
+    /// Toggle global Offline/Online mode, persist `WantsOfflineMode` in Steam's `loginusers.vdf`,
+    /// and stop an idle headless Steam daemon running in the opposite mode.
+    pub fn toggle_offline_mode(&mut self) {
+        self.offline_mode = !self.offline_mode;
+        let offline = self.offline_mode;
+        if !cfg!(test) {
+            let _ = set_loginusers_offline_mode(offline);
+            if self.active_session.is_none()
+                && self.download_queue.is_empty()
+                && running_steam_is_offline() == Some(!offline)
+            {
+                std::thread::spawn(shutdown_steam_reclaim_vram);
+            }
+        }
+        self.toast(if offline {
+            "Offline mode enabled".into()
+        } else {
+            "Online mode active".into()
+        });
+    }
+
     pub fn cancel_current_download(&mut self) {
         if let Some(job) = self.download_queue.pop_front() {
             let empty_now = self.download_queue.is_empty();
@@ -3446,7 +3500,7 @@ impl AppState {
             pid,
             elapsed_secs: 0.0,
             vram_mb: 0,
-            grace_until_t: now + 14.0,
+            grace_until_t: now + if ran_with_shim { 14.0 } else { 35.0 },
             last_probe_t: now,
             probe_in_flight: false,
             switched_from_primary: !ran_with_shim && is_alt_launch,
@@ -4840,6 +4894,14 @@ impl AppState {
             utilities,
             gamescope_input: TextEdit::new(&existing_gs),
             draft_toggles,
+            rung: get_launch_rung(appid),
+            predicted_tier: PredictedDisplayTier::XWaylandDefault,
+            signal_reasons: Vec::new(),
+            upscale_panel_open: false,
+            upscale_mode: UpscaleMode::Off,
+            upscale_preset_idx: 0,
+            upscale_sharpness: 5,
+            lsfg: LsfgSettings::default(),
         });
 
         let sys = self.sys_launch_profile.clone();
@@ -4898,6 +4960,11 @@ impl AppState {
             wiz.detected_mod_loaders = intel.detected_mod_loaders;
             wiz.advisories = intel.advisories;
             wiz.raw_suggestions = intel.suggestions;
+            if let Some(cls) = intel.classification {
+                wiz.predicted_tier = cls.predicted_tier;
+                wiz.signal_reasons = cls.reasons;
+            }
+            wiz.rung = get_launch_rung(wiz.appid);
             Self::rebuild_wizard_dependent_flow(wiz, &sys);
             wiz.step_idx = 0;
             if !wiz.steps.is_empty() {
@@ -5388,12 +5455,206 @@ impl AppState {
             game.launch_options = composed.clone();
             self.overrides.entry(wiz.appid).or_default().launch_options = Some(composed.clone());
             save_user_overrides(&self.overrides);
+            save_launch_rung(wiz.appid, wiz.rung);
             if !cfg!(test) {
                 write_steam_launch_options(uid, wiz.appid, &composed);
             }
         }
         self.launch_opts_input = TextEdit::new(&composed);
-        self.toast("Applied guided launch options (synced to Steam)".into());
+        self.toast(format!("Applied guided launch options ({})", rung_label(wiz.rung)));
+    }
+
+    /// Re-apply the active rung command onto the Guided Setup draft toggles.
+    pub fn wizard_set_rung(&mut self, rung: u8) {
+        let sys = self.sys_launch_profile.clone();
+        let mut toast_msg: Option<String> = None;
+        if let Some(ref mut wiz) = self.launch_wizard {
+            wiz.rung = rung.min(3);
+            let cmd = compose_rung_command(wiz.predicted_tier, wiz.rung, &sys);
+            wiz.draft_toggles = parse_launch_tokens(&cmd);
+            if wiz.upscale_mode != UpscaleMode::Off || wiz.lsfg.enabled {
+                let presets = compute_upscale_presets(sys.monitor_w, sys.monitor_h);
+                let p = presets
+                    .get(wiz.upscale_preset_idx.min(presets.len() - 1))
+                    .unwrap_or(&presets[0]);
+                apply_upscale_and_lsfg_to_draft(
+                    &mut wiz.draft_toggles,
+                    &sys,
+                    wiz.upscale_mode,
+                    p.width,
+                    p.height,
+                    wiz.upscale_sharpness,
+                    &wiz.lsfg,
+                );
+            }
+            Self::rebuild_wizard_dependent_flow(wiz, &sys);
+            toast_msg = Some(format!("Previewing {}", rung_label(wiz.rung)));
+        }
+        if let Some(msg) = toast_msg {
+            self.toast(msg);
+        }
+    }
+
+    fn sync_wizard_upscale_and_lsfg(&mut self) {
+        let sys = self.sys_launch_profile.clone();
+        if let Some(ref mut wiz) = self.launch_wizard {
+            let presets = compute_upscale_presets(sys.monitor_w, sys.monitor_h);
+            let p = presets
+                .get(wiz.upscale_preset_idx.min(presets.len() - 1))
+                .unwrap_or(&presets[0]);
+            apply_upscale_and_lsfg_to_draft(
+                &mut wiz.draft_toggles,
+                &sys,
+                wiz.upscale_mode,
+                p.width,
+                p.height,
+                wiz.upscale_sharpness,
+                &wiz.lsfg,
+            );
+            if let Some(gs) = wiz.draft_toggles.iter().find(|t| t.id == "wrap:gamescope" && t.enabled) {
+                wiz.gamescope_input = TextEdit::new(&gs.raw_token);
+            }
+        }
+    }
+
+    pub fn wizard_toggle_upscale_panel(&mut self) {
+        if let Some(ref mut wiz) = self.launch_wizard {
+            wiz.upscale_panel_open = !wiz.upscale_panel_open;
+        }
+    }
+
+    pub fn wizard_set_upscale_mode(&mut self, mode: UpscaleMode) {
+        if let Some(ref mut wiz) = self.launch_wizard {
+            wiz.upscale_mode = mode;
+        }
+        self.sync_wizard_upscale_and_lsfg();
+    }
+
+    pub fn wizard_set_upscale_preset(&mut self, idx: usize) {
+        if let Some(ref mut wiz) = self.launch_wizard {
+            wiz.upscale_preset_idx = idx;
+            if wiz.upscale_mode == UpscaleMode::Off {
+                wiz.upscale_mode = UpscaleMode::Fsr;
+            }
+        }
+        self.sync_wizard_upscale_and_lsfg();
+    }
+
+    pub fn wizard_cycle_upscale_sharpness(&mut self) {
+        if let Some(ref mut wiz) = self.launch_wizard {
+            wiz.upscale_sharpness = match wiz.upscale_sharpness {
+                0..=2 => 5,
+                3..=6 => 10,
+                7..=12 => 15,
+                _ => 2,
+            };
+        }
+        self.sync_wizard_upscale_and_lsfg();
+    }
+
+    pub fn wizard_toggle_lsfg(&mut self) {
+        if let Some(ref mut wiz) = self.launch_wizard {
+            wiz.lsfg.enabled = !wiz.lsfg.enabled;
+        }
+        self.sync_wizard_upscale_and_lsfg();
+    }
+
+    pub fn wizard_cycle_lsfg_mult(&mut self) {
+        if let Some(ref mut wiz) = self.launch_wizard {
+            wiz.lsfg.multiplier = match wiz.lsfg.multiplier {
+                2 => 3,
+                3 => 4,
+                _ => 2,
+            };
+        }
+        self.sync_wizard_upscale_and_lsfg();
+    }
+
+    pub fn wizard_cycle_lsfg_flow(&mut self) {
+        if let Some(ref mut wiz) = self.launch_wizard {
+            wiz.lsfg.flow_scale = match wiz.lsfg.flow_scale {
+                100 => 75,
+                75 => 50,
+                _ => 100,
+            };
+        }
+        self.sync_wizard_upscale_and_lsfg();
+    }
+
+    pub fn wizard_toggle_lsfg_perf(&mut self) {
+        if let Some(ref mut wiz) = self.launch_wizard {
+            wiz.lsfg.perf_mode = !wiz.lsfg.perf_mode;
+        }
+        self.sync_wizard_upscale_and_lsfg();
+    }
+
+    pub fn wizard_cycle_lsfg_cap(&mut self) {
+        let hz = self.sys_launch_profile.refresh_hz.max(60);
+        if let Some(ref mut wiz) = self.launch_wizard {
+            wiz.lsfg.fps_cap = match wiz.lsfg.fps_cap {
+                0 => 60,
+                60 => hz / 2,
+                v if v == hz / 2 => hz,
+                _ => 0,
+            };
+        }
+        self.sync_wizard_upscale_and_lsfg();
+    }
+
+    /// Manually advance the selected game's display/HDR rung (`"Display / HDR issue?"` button).
+    pub fn report_display_hdr_issue(&mut self) {
+        let Some(game) = self.games.get(self.selected_idx) else {
+            return;
+        };
+        let appid = game.appid;
+        let title = game.title.clone();
+        let (old, new) = bump_launch_rung(appid);
+        if new == old {
+            self.toast(format!("{title} is already at Rung 3 (Clean XWayland fallback)"));
+            return;
+        }
+        let sys = self.sys_launch_profile.clone();
+        let predicted = if game.launch_options.contains("PROTON_ENABLE_HDR=1") {
+            PredictedDisplayTier::WineWaylandHdr
+        } else if game.launch_options.contains("--hdr-enabled") {
+            PredictedDisplayTier::GamescopeHdr
+        } else if game.launch_options.contains("gamescope") {
+            PredictedDisplayTier::GamescopeLegacy
+        } else {
+            PredictedDisplayTier::XWaylandDefault
+        };
+        let next_cmd = compose_rung_command(predicted, new, &sys);
+        let uid = self.active_account().map(|a| a.account_id32);
+        if let Some(g) = self.games.get_mut(self.selected_idx) {
+            g.launch_options = next_cmd.clone();
+            g.launch_toggles = parse_launch_tokens(&next_cmd);
+            self.overrides.entry(appid).or_default().launch_options = Some(next_cmd.clone());
+            save_user_overrides(&self.overrides);
+            if !cfg!(test) {
+                write_steam_launch_options(uid, appid, &next_cmd);
+            }
+        }
+        self.launch_opts_input = TextEdit::new(&next_cmd);
+        self.toast(format!(
+            "Display/HDR escalated for {title}: Rung {old} → Rung {new} ({})",
+            rung_label(new)
+        ));
+    }
+
+    pub fn undo_auto_bumped_rung(&mut self) {
+        let Some((appid, old, _new)) = self.last_auto_bumped_rung.take() else {
+            return;
+        };
+        save_launch_rung(appid, old);
+        self.toast(format!("Reverted display escalation back to {}", rung_label(old)));
+    }
+
+    pub fn reset_game_display_rung(&mut self, appid: u32) {
+        save_launch_rung(appid, 0);
+        if self.last_auto_bumped_rung.is_some_and(|(id, _, _)| id == appid) {
+            self.last_auto_bumped_rung = None;
+        }
+        self.toast("Reset game to Rung 0 (Predicted Optimal)".into());
     }
 
     /// Post-install event: re-scan Steam manifests to populate real install path, prefix,
@@ -5785,6 +6046,257 @@ impl AppState {
         self.tier = ViewTier::Tier1;
         self.select_game(next_idx);
         self.toast(format!("Removed '{title}' from library (game files untouched)"));
+    }
+
+    /// Open the Sequential Patch Chainer wizard (STRICTLY Non-Steam / manual games only).
+    pub fn open_patch_chainer_modal(&mut self) {
+        let g = self.selected_game().clone();
+        if !g.is_non_steam {
+            self.toast("Patch Chainer is only available for manual / Non-Steam games".into());
+            return;
+        }
+        let exe_path = g.non_steam_exe.as_deref().map(expand_tilde);
+        let game_dir = exe_path
+            .as_ref()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| expand_tilde(&g.game_path));
+        let compat_data_path = if g.saves_path.ends_with("/pfx") {
+            expand_tilde(g.saves_path.trim_end_matches("/pfx"))
+        } else {
+            steam_root()
+                .join("steamapps/compatdata")
+                .join(g.appid.to_string())
+        };
+        let is_windows = exe_path
+            .as_ref()
+            .and_then(|p| p.extension().and_then(|e| e.to_str()))
+            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "exe" | "msi" | "bat"))
+            .unwrap_or(!g.runtime.eq_ignore_ascii_case("Native Linux"));
+        let runtime = if g.runtime.eq_ignore_ascii_case("Native Linux") && is_windows {
+            self.available_runtimes
+                .first()
+                .cloned()
+                .unwrap_or_else(|| g.runtime.clone())
+        } else {
+            g.runtime.clone()
+        };
+        self.patch_chainer = Some(PatchChainerState::new(
+            g.appid,
+            g.title,
+            game_dir,
+            compat_data_path,
+            runtime,
+            is_windows,
+        ));
+    }
+
+    pub fn close_patch_chainer_modal(&mut self) {
+        if self.patch_chainer.as_ref().is_some_and(|p| p.running) {
+            self.toast("Patch chain is currently running — wait for the active step to exit".into());
+            return;
+        }
+        self.patch_chainer = None;
+    }
+
+    pub fn patch_chainer_pick_files(&mut self) {
+        let tx = self.exe_browse_tx.clone();
+        let waker = self.worker_waker.clone();
+        std::thread::spawn(move || {
+            let files = pick_patch_files_dialog("Select Patch Files (.exe / .sh / .msi)");
+            if !files.is_empty() {
+                let _ = tx.send(ExeBrowseResult::PatchFiles(files));
+                if let Ok(guard) = waker.lock() {
+                    if let Some(w) = guard.as_ref() {
+                        w();
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn patch_chainer_pick_folder(&mut self) {
+        let tx = self.exe_browse_tx.clone();
+        let waker = self.worker_waker.clone();
+        std::thread::spawn(move || {
+            if let Some(dir) = pick_patch_folder_dialog("Select Folder Containing Patches") {
+                let _ = tx.send(ExeBrowseResult::PatchFolder(dir));
+                if let Ok(guard) = waker.lock() {
+                    if let Some(w) = guard.as_ref() {
+                        w();
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn patch_chainer_pick_target_dir(&mut self) {
+        let tx = self.exe_browse_tx.clone();
+        let waker = self.worker_waker.clone();
+        std::thread::spawn(move || {
+            if let Some(dir) = pick_patch_folder_dialog("Select Target Game Directory") {
+                let _ = tx.send(ExeBrowseResult::PatchTargetDir(dir));
+                if let Ok(guard) = waker.lock() {
+                    if let Some(w) = guard.as_ref() {
+                        w();
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn patch_chainer_move_up(&mut self, idx: usize) {
+        if let Some(ref mut p) = self.patch_chainer {
+            p.move_up(idx);
+        }
+    }
+
+    pub fn patch_chainer_move_down(&mut self, idx: usize) {
+        if let Some(ref mut p) = self.patch_chainer {
+            p.move_down(idx);
+        }
+    }
+
+    pub fn patch_chainer_remove(&mut self, idx: usize) {
+        if let Some(ref mut p) = self.patch_chainer {
+            p.remove_at(idx);
+        }
+    }
+
+    pub fn patch_chainer_auto_sort(&mut self) {
+        if let Some(ref mut p) = self.patch_chainer {
+            if !p.running {
+                p.auto_sort_queue();
+                p.push_log("Queue reset to Natural/SemVer + GOG from_X_to_Y order.".into());
+            }
+        }
+    }
+
+    pub fn patch_chainer_toggle_verify(&mut self) {
+        if let Some(ref mut p) = self.patch_chainer {
+            if !p.running {
+                p.verify_integrity = !p.verify_integrity;
+            }
+        }
+    }
+
+    pub fn patch_chainer_toggle_snapshot(&mut self) {
+        if let Some(ref mut p) = self.patch_chainer {
+            if !p.running {
+                p.create_snapshot = !p.create_snapshot;
+            }
+        }
+    }
+
+    pub fn patch_chainer_start(&mut self) {
+        let Some(ref mut p) = self.patch_chainer else {
+            return;
+        };
+        if p.running || p.queue.is_empty() {
+            return;
+        }
+        if !self.games.iter().any(|g| g.appid == p.appid && g.is_non_steam) {
+            self.toast("Refused: Patch Chainer is strictly for Non-Steam games".into());
+            return;
+        }
+        if !p.game_dir.is_dir() {
+            p.push_log(format!("Target dir missing: {}", p.game_dir.display()));
+            return;
+        }
+        p.running = true;
+        p.finished = false;
+        p.halted_on_error = false;
+        for q in &mut p.queue {
+            q.status = PatchStepStatus::Pending;
+            q.integrity = None;
+        }
+        let appid = p.appid;
+        let game_dir = p.game_dir.clone();
+        let compat_data_path = p.compat_data_path.clone();
+        let runtime = p.runtime.clone();
+        let patches: Vec<PathBuf> = p.queue.iter().map(|q| q.path.clone()).collect();
+        let verify_integrity = p.verify_integrity;
+        let create_snapshot = p.create_snapshot;
+        let tx = self.patch_tx.clone();
+        let waker = self.worker_waker.clone();
+        std::thread::spawn(move || {
+            run_patch_chain(
+                appid,
+                game_dir,
+                compat_data_path,
+                runtime,
+                patches,
+                verify_integrity,
+                create_snapshot,
+                |ev| {
+                    let _ = tx.send(ev);
+                    if let Ok(guard) = waker.lock() {
+                        if let Some(w) = guard.as_ref() {
+                            w();
+                        }
+                    }
+                },
+            );
+        });
+    }
+
+    pub fn patch_chainer_rollback(&mut self) {
+        let Some(ref mut p) = self.patch_chainer else {
+            return;
+        };
+        if p.running {
+            return;
+        }
+        let Some(rec) = p.active_snapshot.clone() else {
+            return;
+        };
+        match rollback_snapshot(&rec) {
+            Ok(()) => {
+                p.active_snapshot = None;
+                p.push_log("Rolled back game directory to pre-chain snapshot.".into());
+                self.toast("Rollback complete — restored pre-chain snapshot".into());
+            }
+            Err(e) => {
+                p.push_log(format!("Rollback failed: {e}"));
+                self.toast(format!("Rollback failed: {e}"));
+            }
+        }
+    }
+
+    pub fn patch_chainer_delete_snapshot(&mut self) {
+        let Some(ref mut p) = self.patch_chainer else {
+            return;
+        };
+        if p.running {
+            return;
+        }
+        let Some(rec) = p.active_snapshot.clone() else {
+            return;
+        };
+        match delete_snapshot(&rec) {
+            Ok(()) => {
+                p.active_snapshot = None;
+                p.push_log("Deleted backup snapshot.".into());
+            }
+            Err(e) => p.push_log(format!("Delete backup failed: {e}")),
+        }
+    }
+
+    pub fn patch_chainer_save_baseline(&mut self) {
+        let Some(ref mut p) = self.patch_chainer else {
+            return;
+        };
+        if p.running {
+            return;
+        }
+        match save_baseline_manifest(p.appid, &p.game_dir) {
+            Ok(info) => {
+                p.baseline_info = Some(info);
+                p.push_log(format!("Saved post-boot baseline ({} files).", info.1));
+                self.toast(format!("Saved baseline manifest ({} files)", info.1));
+            }
+            Err(e) => p.push_log(format!("Baseline capture failed: {e}")),
+        }
     }
 
     pub fn trigger_steam_sign_in(&mut self) {
@@ -6525,7 +7037,22 @@ impl AppState {
                     self.crash_autopsy = Some((appid, title.clone(), tail));
                 }
 
-                let toast_msg = if shim_auto_blocked {
+                // Idea #26: auto-increment escalation rung if a game crashes/exits within ~15s
+                let mut rung_bumped_msg: Option<String> = None;
+                if elapsed_secs < 15.0 && !cfg!(test) {
+                    let (old_r, new_r) = bump_launch_rung(appid);
+                    if new_r != old_r {
+                        self.last_auto_bumped_rung = Some((appid, old_r, new_r));
+                        rung_bumped_msg = Some(format!(
+                            "{title} exited in {:.0}s — auto-escalated display Rung {old_r} → {new_r}",
+                            elapsed_secs.max(0.0)
+                        ));
+                    }
+                }
+
+                let toast_msg = if let Some(rb) = rung_bumped_msg {
+                    rb
+                } else if shim_auto_blocked {
                     format!("{title} failed under 0 MB Shim — default switched to Play (Steam)")
                 } else {
                     format!("{title} exited — Steam closed & VRAM reclaimed")
@@ -6773,6 +7300,53 @@ impl AppState {
             }
         }
 
+        // 1g-bis. Drain Sequential Patch Chainer worker events
+        let mut patch_toast: Option<String> = None;
+        while let Ok(ev) = self.patch_rx.try_recv() {
+            if let Some(ref mut p) = self.patch_chainer {
+                match ev {
+                    PatchWorkerEvent::SnapshotReady(rec) => {
+                        p.active_snapshot = Some(rec);
+                    }
+                    PatchWorkerEvent::SnapshotFailed(err) => {
+                        patch_toast = Some(format!("Snapshot failed: {err}"));
+                    }
+                    PatchWorkerEvent::StepIntegrity { idx, status } => {
+                        if let Some(step) = p.queue.get_mut(idx) {
+                            step.integrity = Some(status);
+                        }
+                    }
+                    PatchWorkerEvent::StepStatus { idx, status } => {
+                        if let Some(step) = p.queue.get_mut(idx) {
+                            step.status = status;
+                        }
+                    }
+                    PatchWorkerEvent::Log(line) => p.push_log(line),
+                    PatchWorkerEvent::ChainFinished {
+                        completed,
+                        total,
+                        halted_on_error,
+                        had_no_change_warning,
+                    } => {
+                        p.running = false;
+                        p.finished = true;
+                        p.halted_on_error = halted_on_error;
+                        patch_toast = Some(if halted_on_error {
+                            format!("Patch chain halted ({completed}/{total} done)")
+                        } else if had_no_change_warning {
+                            format!("Patch chain finished ({completed}/{total}) — check 0-change warning")
+                        } else {
+                            format!("Patch chain complete ({completed}/{total} applied)")
+                        });
+                    }
+                }
+            }
+            changed = true;
+        }
+        if let Some(msg) = patch_toast {
+            self.toast(msg);
+        }
+
         // 1h. Drain async native executable picker (Add Non-Steam Game OR Run EXE in Prefix)
         while let Ok(res) = self.exe_browse_rx.try_recv() {
             match res {
@@ -6780,6 +7354,35 @@ impl AppState {
                     if let Some(ref mut m) = self.mod_archive_modal {
                         m.custom_dir = TextEdit::new(dir.to_string_lossy().into_owned());
                         m.target_key = "__custom__".into();
+                    }
+                    changed = true;
+                }
+                ExeBrowseResult::PatchFiles(files) => {
+                    if let Some(ref mut p) = self.patch_chainer {
+                        p.add_paths(files);
+                    }
+                    changed = true;
+                }
+                ExeBrowseResult::PatchFolder(dir) => {
+                    if let Some(ref mut p) = self.patch_chainer {
+                        let found = collect_patches_in_dir(&dir);
+                        if found.is_empty() {
+                            p.push_log(format!(
+                                "No .exe/.sh/.msi patch files found in {}",
+                                dir.display()
+                            ));
+                        } else {
+                            p.add_paths(found);
+                        }
+                    }
+                    changed = true;
+                }
+                ExeBrowseResult::PatchTargetDir(dir) => {
+                    if let Some(ref mut p) = self.patch_chainer {
+                        if !p.running {
+                            p.game_dir = dir;
+                            p.push_log(format!("Target dir set to {}", p.game_dir.display()));
+                        }
                     }
                     changed = true;
                 }
@@ -6942,6 +7545,8 @@ impl AppState {
                     pid: sess.pid,
                     appid: sess.appid,
                     dir_name: sess.install_dir_name.clone(),
+                    ran_with_shim: sess.ran_with_shim,
+                    elapsed_secs: sess.elapsed_secs,
                 });
             }
         }
@@ -8630,8 +9235,13 @@ fn spawn_probe_io_worker(
                         pid,
                         appid,
                         dir_name,
+                        ran_with_shim,
+                        elapsed_secs,
                     } => {
-                        let alive = is_game_or_launcher_alive(pid, appid, &dir_name);
+                        let mut alive = is_game_or_launcher_alive(pid, appid, &dir_name);
+                        if !alive && !ran_with_shim && elapsed_secs < 120.0 {
+                            alive = acknowledge_steam_interstitials_and_check_active(appid);
+                        }
                         let vram_mb = if alive { query_gpu_vram_mb() } else { 0 };
                         let _ = session_tx.send(SessionProbeResult {
                             pid,
