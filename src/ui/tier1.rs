@@ -751,7 +751,11 @@ fn right_hero_stage(s: &AppState, gp: GamePalette) -> El {
         (_, Some(n)) => format!("Queued #{n}"),
         (InstallState::Playable, None) => "Ready to Play".to_string(),
         (InstallState::UpdateRequired { update_mb }, None) => {
-            format!("Update ({:.1} GB)", update_mb as f32 / 1024.0)
+            if update_mb > 0 {
+                format!("Update ({:.1} GB)", update_mb as f32 / 1024.0)
+            } else {
+                "Update Available".to_string()
+            }
         }
         (InstallState::Uninstalled { install_mb }, None) => {
             if install_mb > 0 {

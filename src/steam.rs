@@ -41,6 +41,9 @@ pub struct InstalledManifest {
     pub state_flags: u32,
     pub bytes_to_download: u64,
     pub bytes_downloaded: u64,
+    pub build_id: u64,
+    pub target_build_id: u64,
+    pub beta_key: String,
     pub last_owner_sid64: Option<u64>,
 }
 
@@ -132,12 +135,17 @@ pub struct ManifestProgress {
     pub bytes_downloaded: u64,
     pub bytes_to_download: u64,
     pub state_flags: u32,
+    pub build_id: u64,
+    pub target_build_id: u64,
     pub installed_on_disk: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct LiveDownloadTelemetry {
     pub appid: u32,
+    pub active_appid: u32,
+    pub active_is_install: bool,
+    pub active_paused: bool,
     pub manifest: ManifestProgress,
     pub cdp_active_for_app: bool,
     pub bytes_in_progress: u64,
@@ -931,6 +939,9 @@ pub fn scan_installed_manifests() -> Vec<InstalledManifest> {
             let mut state_flags = 4u32;
             let mut to_dl = 0u64;
             let mut dl = 0u64;
+            let mut build_id = 0u64;
+            let mut target_build_id = 0u64;
+            let mut beta_key = String::new();
             let mut last_owner_sid64: Option<u64> = None;
 
             for line in raw.lines() {
@@ -945,6 +956,13 @@ pub fn scan_installed_manifests() -> Vec<InstalledManifest> {
                         "StateFlags" => state_flags = t[1].parse().unwrap_or(4),
                         "BytesToDownload" => to_dl = t[1].parse().unwrap_or(0),
                         "BytesDownloaded" => dl = t[1].parse().unwrap_or(0),
+                        "buildid" => build_id = t[1].parse().unwrap_or(0),
+                        "TargetBuildID" => target_build_id = t[1].parse().unwrap_or(0),
+                        "BetaKey" => {
+                            if beta_key.is_empty() {
+                                beta_key = t[1].clone();
+                            }
+                        }
                         "LastOwner" => {
                             last_owner_sid64 = t[1]
                                 .parse::<u64>()
@@ -972,6 +990,9 @@ pub fn scan_installed_manifests() -> Vec<InstalledManifest> {
                 state_flags,
                 bytes_to_download: to_dl,
                 bytes_downloaded: dl,
+                build_id,
+                target_build_id,
+                beta_key,
                 last_owner_sid64,
             });
         }
@@ -3000,7 +3021,13 @@ pub fn write_steam_launch_options(account_id32: Option<u32>, appid: u32, launch_
 
     if replaced {
         let _ = fs::copy(&vdf_path, vdf_path.with_extension("vdf.bak"));
-        let _ = fs::write(&vdf_path, out.join("\n") + "\n");
+        let tmp_path = vdf_path.with_extension("vdf.tmp");
+        if fs::write(&tmp_path, out.join("\n") + "\n").is_ok() {
+            let _ = fs::rename(&tmp_path, &vdf_path);
+        }
+        if is_steam_client_running() {
+            mark_steam_launch_config_dirty(appid);
+        }
     }
 }
 
@@ -3014,8 +3041,12 @@ pub fn patch_compat_tool_vdf(raw: &str, appid: u32, tool_id: &str) -> Option<Str
     let mut out: Vec<String> = Vec::with_capacity(lines.len() + 8);
 
     let mut in_mapping = false;
+    let mut saw_mapping = false;
     let mut map_depth = 0i32;
+    let mut in_steam = false;
+    let mut steam_depth = 0i32;
     let mut in_target = false;
+    let mut target_wrote_name = false;
     let mut skipping_target = false;
     let mut target_depth = 0i32;
     let mut changed = false;
@@ -3055,11 +3086,16 @@ pub fn patch_compat_tool_vdf(raw: &str, appid: u32, tool_id: &str) -> Option<Str
 
         if t == "{" {
             depth += 1;
-            if pending_key == "CompatToolMapping" && !in_mapping {
+            if pending_key == "Steam" && !in_steam && depth == 4 {
+                in_steam = true;
+                steam_depth = depth;
+            } else if pending_key == "CompatToolMapping" && !in_mapping {
                 in_mapping = true;
+                saw_mapping = true;
                 map_depth = depth;
             } else if in_mapping && depth == map_depth + 1 && pending_key == appid_str {
                 in_target = true;
+                target_wrote_name = false;
                 target_depth = depth;
             }
             pending_key.clear();
@@ -3068,6 +3104,11 @@ pub fn patch_compat_tool_vdf(raw: &str, appid: u32, tool_id: &str) -> Option<Str
         }
         if t == "}" {
             if in_target && depth == target_depth {
+                if !target_wrote_name && !tool_id.is_empty() {
+                    out.push(format!("\t\t\t\t\t\t\"name\"\t\t\"{tool_id}\""));
+                    target_wrote_name = true;
+                    changed = true;
+                }
                 in_target = false;
             }
             if in_mapping && depth == map_depth {
@@ -3082,6 +3123,22 @@ pub fn patch_compat_tool_vdf(raw: &str, appid: u32, tool_id: &str) -> Option<Str
                 }
                 in_mapping = false;
             }
+            if in_steam && depth == steam_depth {
+                if !saw_mapping && !changed && !tool_id.is_empty() {
+                    out.push("\t\t\t\t\"CompatToolMapping\"".to_string());
+                    out.push("\t\t\t\t{".to_string());
+                    out.push(format!("\t\t\t\t\t\"{appid_str}\""));
+                    out.push("\t\t\t\t\t{".to_string());
+                    out.push(format!("\t\t\t\t\t\t\"name\"\t\t\"{tool_id}\""));
+                    out.push("\t\t\t\t\t\t\"config\"\t\t\"\"".to_string());
+                    out.push("\t\t\t\t\t\t\"priority\"\t\t\"250\"".to_string());
+                    out.push("\t\t\t\t\t}".to_string());
+                    out.push("\t\t\t\t}".to_string());
+                    saw_mapping = true;
+                    changed = true;
+                }
+                in_steam = false;
+            }
             depth -= 1;
             out.push((*line).to_string());
             continue;
@@ -3095,6 +3152,7 @@ pub fn patch_compat_tool_vdf(raw: &str, appid: u32, tool_id: &str) -> Option<Str
         } else if in_target && depth == target_depth && toks.len() >= 2 && toks[0] == "name" {
             let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
             out.push(format!("{indent}\"name\"\t\t\"{tool_id}\""));
+            target_wrote_name = true;
             changed = true;
             continue;
         }
@@ -3120,7 +3178,13 @@ pub fn write_steam_compat_tool(appid: u32, runtime_display: &str) {
     let tool_id = map_runtime_display_to_vdf_name(runtime_display);
     if let Some(patched) = patch_compat_tool_vdf(&raw, appid, &tool_id) {
         let _ = fs::copy(&vdf_path, vdf_path.with_extension("vdf.bak"));
-        let _ = fs::write(&vdf_path, patched);
+        let tmp_path = vdf_path.with_extension("vdf.tmp");
+        if fs::write(&tmp_path, patched).is_ok() {
+            let _ = fs::rename(&tmp_path, &vdf_path);
+        }
+        if is_steam_client_running() {
+            mark_steam_launch_config_dirty(appid);
+        }
     }
 }
 
@@ -3289,6 +3353,50 @@ pub fn shutdown_steam_reclaim_vram() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+    clear_steam_launch_config_dirty();
+}
+
+/// Returns the AppID Steam is actively downloading/updating right now (if any and not paused).
+pub fn active_steam_download_appid() -> Option<u32> {
+    let targets = curl_get("http://127.0.0.1:8080/json")?;
+    if !targets.contains("SharedJSContext") {
+        return None;
+    }
+    let js = r#"(async () => {
+        try {
+            if (typeof SteamClient === 'undefined' || !SteamClient.Downloads) return '';
+            const ov = await new Promise(res => {
+                let done = false;
+                const u = SteamClient.Downloads.RegisterForDownloadOverview(d => {
+                    if (!done) { done = true; try { u.unregister(); } catch(e) {} res(d); }
+                });
+                setTimeout(() => { if (!done) { done = true; try { u.unregister(); } catch(e) {} res(null); } }, 400);
+            });
+            if (!ov) return '';
+            return JSON.stringify({
+                appid: ov.update_appid || 0,
+                state: ov.update_state || '',
+                paused: !!ov.paused
+            });
+        } catch(e) { return ''; }
+    })()"#;
+    let raw = cdp_eval_shared(js)?;
+    let parsed = parse_cdp_active_download(&raw)?;
+    if parsed.active_paused {
+        None
+    } else {
+        Some(parsed.active_appid)
+    }
+}
+
+/// Shut down Steam only when it is not actively downloading/updating an app (including auto-updates).
+/// Returns `true` if Steam was shut down, or `false` if kept alive for an active download.
+pub fn shutdown_steam_if_idle() -> bool {
+    if active_steam_download_appid().is_some() {
+        return false;
+    }
+    shutdown_steam_reclaim_vram();
+    true
 }
 
 /// Execute a JavaScript expression inside Steam's `SharedJSContext` over local CDP
@@ -4681,11 +4789,61 @@ pub fn launch_non_steam_game(
 }
 
 /// 100% standalone native Rust game dispatcher:
+fn steam_dirty_launch_apps() -> &'static std::sync::Mutex<HashSet<u32>> {
+    static DIRTY: std::sync::OnceLock<std::sync::Mutex<HashSet<u32>>> =
+        std::sync::OnceLock::new();
+    DIRTY.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn mark_steam_launch_config_dirty(appid: u32) {
+    if let Ok(mut set) = steam_dirty_launch_apps().lock() {
+        set.insert(appid);
+    }
+}
+
+fn take_steam_launch_config_dirty(appid: u32) -> bool {
+    steam_dirty_launch_apps()
+        .lock()
+        .map(|mut set| set.remove(&appid))
+        .unwrap_or(false)
+}
+
+fn clear_steam_launch_config_dirty() {
+    if let Ok(mut set) = steam_dirty_launch_apps().lock() {
+        set.clear();
+    }
+}
+
+/// Returns `(launch_options_mismatch, compat_tool_mismatch)` comparing Vapor's `LaunchContext`
+/// against what is currently persisted in Steam's `localconfig.vdf` and `config.vdf`.
+pub fn steam_launch_config_mismatch(ctx: &LaunchContext) -> (bool, bool) {
+    let acct = (ctx.account_id32 != 0).then_some(ctx.account_id32);
+    let configs = load_local_app_configs(acct);
+    let cfg = configs.get(&ctx.appid);
+
+    let desired_opts = ctx.launch_options.trim();
+    let disk_opts = cfg.map(|c| c.launch_options.trim()).unwrap_or("");
+    // Only compare localconfig.vdf LaunchOptions for real Steam apps (< 0x80000000);
+    // non-Steam shortcuts live in shortcuts.vdf.
+    let opts_mismatch = ctx.appid < 0x8000_0000 && disk_opts != desired_opts;
+
+    let desired_tool = map_runtime_display_to_vdf_name(&ctx.runtime);
+    let disk_tool = cfg
+        .and_then(|c| c.compat_tool.as_deref())
+        .map(map_runtime_display_to_vdf_name)
+        .unwrap_or_default();
+    let compat_mismatch = disk_tool != desired_tool;
+
+    (opts_mismatch, compat_mismatch)
+}
+
 /// - `use_shim == true`: Launches directly via 0 MB Goldberg Shim + Proton/Native ELF
 ///   (skipping `start_protected_game.exe` / EAC launchers for safe offline single-player).
 ///   Falls back cleanly to native headless Steam if Goldberg DLLs are not yet installed.
-/// - `use_shim == false`: Starts minimal headless Steam (auto-switching accounts first if owned by a linked alt)
-///   and invokes `-applaunch <appid>`.
+/// - `use_shim == false`: Ensures Steam's `localconfig.vdf` (`LaunchOptions`) and
+///   `config.vdf` (`CompatToolMapping`) match Vapor's selection — restarting Steam
+///   before writing if needed so Steam cannot ignore or overwrite them — then invokes
+///   `-applaunch <appid>`.
 pub fn dispatch_real_game_launch(ctx: &LaunchContext) -> Result<(u32, bool), String> {
     if ctx.use_shim {
         if let Ok(pid) = launch_via_native_shim(ctx) {
@@ -4702,22 +4860,34 @@ pub fn dispatch_real_game_launch(ctx: &LaunchContext) -> Result<(u32, bool), Str
     // `steamwebhelper` gets one-shot proactive memory.reclaim into zram0 after game boot)
     let appid = ctx.appid;
     let offline = ctx.offline;
+    let acct = (ctx.account_id32 != 0).then_some(ctx.account_id32);
+    let (opts_mismatch, compat_mismatch) = steam_launch_config_mismatch(ctx);
+    let dirty = take_steam_launch_config_dirty(appid);
+    let already_up = is_steam_client_running();
+
     if ctx.needs_account_switch && !ctx.steam_account_name.is_empty() && ctx.steamid64 != 0 {
         // Must shut down any running Steam session before swapping AutoLoginUser + MostRecent
         shutdown_steam_reclaim_vram();
         let _ = switch_steam_autologin_on_disk(&ctx.steam_account_name, ctx.steamid64);
-    } else if running_steam_is_offline() == Some(!offline) {
-        // Restart Steam cleanly if it is currently running in the opposite Online/Offline mode
+    } else if running_steam_is_offline() == Some(!offline)
+        || (already_up && (opts_mismatch || compat_mismatch || dirty))
+    {
+        // Restart Steam cleanly if it is in the wrong Online/Offline mode OR if Vapor's
+        // LaunchOptions / CompatToolMapping differ from (or were edited after) Steam startup.
+        // Shutting down BEFORE writing ensures Steam cannot clobber localconfig.vdf on exit.
         shutdown_steam_reclaim_vram();
     }
-    let already_up = Command::new("pgrep")
-        .args(["-x", "steam"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !already_up {
+
+    // Re-check on disk after any shutdown so Steam's selection is guaranteed authoritative
+    let (post_opts_mismatch, post_compat_mismatch) = steam_launch_config_mismatch(ctx);
+    if post_opts_mismatch {
+        write_steam_launch_options(acct, appid, &ctx.launch_options);
+    }
+    if post_compat_mismatch {
+        write_steam_compat_tool(appid, &ctx.runtime);
+    }
+
+    if !is_steam_client_running() {
         spawn_headless_steam_in_cgroup(offline);
     }
 
@@ -5455,9 +5625,10 @@ pub fn stop_active_session_and_reclaim(
             .status();
 
         if !has_active_downloads {
-            shutdown_steam_reclaim_vram();
-            if let Some((acc_name, sid64)) = restore_primary {
-                let _ = switch_steam_autologin_on_disk(&acc_name, sid64);
+            if shutdown_steam_if_idle() {
+                if let Some((acc_name, sid64)) = restore_primary {
+                    let _ = switch_steam_autologin_on_disk(&acc_name, sid64);
+                }
             }
         }
     });
@@ -5545,19 +5716,21 @@ pub fn dispatch_real_download_sync(
                         }}
                     }}
 
-                    let req;
-                    window.webpackChunksteamui.push([[Symbol()], {{}}, (r) => {{ req = r; }}]);
-                    for (const id of Object.keys(req.c || {{}})) {{
-                        const exp = req.c[id] && req.c[id].exports;
-                        if (!exp || typeof exp !== 'object') continue;
-                        for (const k of Object.keys(exp)) {{
-                            const v = exp[k];
-                            if (v && typeof v === 'object' && typeof v.InstallApp === 'function' && typeof v.StartRequestedInstall === 'function') {{
-                                manager = v;
-                                break;
+                    if (window.webpackChunksteamui && typeof window.webpackChunksteamui.push === 'function') {{
+                        let req;
+                        window.webpackChunksteamui.push([[Symbol()], {{}}, (r) => {{ req = r; }}]);
+                        for (const id of Object.keys((req && req.c) || {{}})) {{
+                            const exp = req.c[id] && req.c[id].exports;
+                            if (!exp || typeof exp !== 'object') continue;
+                            for (const k of Object.keys(exp)) {{
+                                const v = exp[k];
+                                if (v && typeof v === 'object' && typeof v.InstallApp === 'function' && typeof v.StartRequestedInstall === 'function') {{
+                                    manager = v;
+                                    break;
+                                }}
                             }}
+                            if (manager) break;
                         }}
-                        if (manager) break;
                     }}
 
                     let started = false;
@@ -5617,7 +5790,7 @@ pub fn dispatch_real_download_sync(
                                         }} catch(e) {{}}
                                         await SteamClient.Installs.ContinueInstall();
                                         started = true;
-                                    }} else if (st === 9 || (st === 0 && started)) {{
+                                    }} else if (st === 9 || st === 14 || (st === 0 && started)) {{
                                         finished = true;
                                         resolve('ok-silent:' + st);
                                     }}
@@ -5664,18 +5837,23 @@ pub fn dispatch_real_download_sync(
         );
         let _ = cdp_eval_shared(&js);
     } else {
-        // Retry up to 4 times so cold-start CM logon lag can never swallow the update command
-        let js = format!(
-            "(async () => {{ try {{ try {{ SteamClient.Downloads.EnableAllDownloads(true, '0'); }} catch(_) {{}} SteamClient.Downloads.QueueAppUpdate({appid}, '0'); SteamClient.Downloads.ResumeAppUpdate({appid}, '0'); return 'ok'; }} catch(e) {{ return 'err:' + e; }} }})()"
-        );
+        // Retry up to 4 times so cold-start CM logon lag can never swallow the update command,
+        // and preempt any competing Steam auto-update before resuming our target appid.
+        let initial_mp = poll_manifest_download_progress(appid);
+        let js = build_prioritize_download_js(appid);
         for attempt in 0..4 {
             let _ = cdp_eval_shared(&js);
             std::thread::sleep(std::time::Duration::from_millis(2000));
             let mp = poll_manifest_download_progress(appid);
-            // Active download/staging (StateFlags bit 1024/512/256) or finished (StateFlags == 4)
-            if (mp.state_flags == 4 && mp.installed_on_disk)
-                || (mp.state_flags & 1024) != 0
-                || mp.bytes_downloaded > 0
+            let dl = poll_live_download_telemetry(appid);
+            // Only stop retrying once Steam actually picks up our target appid (or finishes it).
+            // Never treat stale on-disk StateFlags == 4 alone as success during cold-start CM logon.
+            if (dl.cdp_active_for_app && !dl.active_paused)
+                || (mp.state_flags & (1024 | 512 | 256)) != 0
+                || mp.bytes_downloaded > initial_mp.bytes_downloaded
+                || (initial_mp.build_id != 0
+                    && mp.build_id != 0
+                    && mp.build_id != initial_mp.build_id)
             {
                 break;
             }
@@ -5691,17 +5869,244 @@ pub fn dispatch_real_download_sync(
     }
 }
 
+/// Build CDP JavaScript that preempts competing Steam downloads before queueing/resuming `appid`.
+/// Avoids calling `EnableAllDownloads(true)` blindly when other apps had to be paused.
+pub fn build_prioritize_download_js(appid: u32) -> String {
+    format!(
+        r#"(async () => {{
+            try {{
+                if (typeof SteamClient === 'undefined' || !SteamClient.Downloads) return 'no-api';
+                const dl = SteamClient.Downloads;
+                let pausedAny = false;
+                let ovPausedForTarget = false;
+                if (typeof dl.RegisterForDownloadOverview === 'function') {{
+                    const ov = await new Promise(res => {{
+                        let done = false;
+                        const u = dl.RegisterForDownloadOverview(d => {{
+                            if (!done) {{ done = true; try {{ u.unregister(); }} catch(_) {{}} res(d); }}
+                        }});
+                        setTimeout(() => {{ if (!done) {{ done = true; try {{ u.unregister(); }} catch(_) {{}} res(null); }} }}, 400);
+                    }});
+                    if (ov && ov.update_appid && ov.update_appid !== {appid}) {{
+                        try {{ dl.PauseAppUpdate(ov.update_appid, '0'); pausedAny = true; }} catch(_) {{}}
+                    }}
+                    if (ov && ov.paused && (!ov.update_appid || ov.update_appid === {appid})) {{
+                        ovPausedForTarget = true;
+                    }}
+                }}
+                if (typeof dl.RegisterForDownloadItems === 'function') {{
+                    const items = await new Promise(res => {{
+                        let done = false;
+                        const u = dl.RegisterForDownloadItems(d => {{
+                            if (!done) {{ done = true; try {{ u.unregister(); }} catch(_) {{}} res(d); }}
+                        }});
+                        setTimeout(() => {{ if (!done) {{ done = true; try {{ u.unregister(); }} catch(_) {{}} res(null); }} }}, 350);
+                    }});
+                    const list = Array.isArray(items) ? items : (items && (items.downloads || items.rgDownloadItems)) || [];
+                    for (const it of list) {{
+                        const id = (it && (it.appid || it.nAppID)) || 0;
+                        if (id && id !== {appid}) {{
+                            try {{ dl.PauseAppUpdate(id, '0'); pausedAny = true; }} catch(_) {{}}
+                        }}
+                    }}
+                }}
+                if (!pausedAny || ovPausedForTarget) {{
+                    try {{ dl.EnableAllDownloads(true, '0'); }} catch(_) {{}}
+                }}
+                try {{ dl.QueueAppUpdate({appid}, '0'); }} catch(_) {{}}
+                if (typeof dl.SetQueueIndex === 'function') {{
+                    try {{ dl.SetQueueIndex({appid}, 0); }} catch(_) {{}}
+                }} else if (typeof dl.MoveAppUpdate === 'function') {{
+                    try {{ dl.MoveAppUpdate({appid}, 0); }} catch(_) {{}}
+                }}
+                try {{ dl.ResumeAppUpdate({appid}, '0'); }} catch(_) {{}}
+                return pausedAny ? 'ok-preempted' : 'ok';
+            }} catch(e) {{ return 'err:' + e; }}
+        }})()"#
+    )
+}
+
+/// Shared predicate for whether an installed Steam manifest indicates a pending/active update.
+pub fn manifest_needs_update(
+    state_flags: u32,
+    bytes_to_download: u64,
+    bytes_downloaded: u64,
+    build_id: u64,
+    target_build_id: u64,
+) -> bool {
+    (state_flags & (2 | 256 | 512 | 1024)) != 0
+        || bytes_to_download > bytes_downloaded
+        || (target_build_id != 0 && build_id != 0 && target_build_id != build_id)
+}
+
+/// Parse the public (or beta) branch `buildid` from an `api.steamcmd.net/v1/info/<appid>` JSON payload.
+/// Returns `None` if the branch is missing or password-protected.
+pub fn parse_steamcmd_branch_buildid(json: &str, appid: u32, branch: &str) -> Option<u64> {
+    let app_marker = format!("\"{appid}\":");
+    let app_idx = json.find(&app_marker)?;
+    let app_slice = &json[app_idx..];
+    let branches_idx = app_slice.find("\"branches\":")?;
+    let branches_slice = &app_slice[branches_idx + "\"branches\":".len()..];
+    let brace_open = branches_slice.find('{')?;
+    let inner = &branches_slice[brace_open + 1..];
+
+    let target_branch = if branch.trim().is_empty() {
+        "public"
+    } else {
+        branch.trim()
+    };
+    let branch_marker = format!("\"{target_branch}\":");
+    let b_idx = inner.find(&branch_marker)?;
+    let b_rest = &inner[b_idx + branch_marker.len()..];
+    let b_open = b_rest.find('{')?;
+    let b_close = b_rest[b_open..].find('}')?;
+    let b_obj = &b_rest[b_open + 1..b_open + b_close];
+
+    if b_obj.contains("\"pwdrequired\": \"1\"") || b_obj.contains("\"pwdrequired\":\"1\"") {
+        return None;
+    }
+    let bid_idx = b_obj.find("\"buildid\":")?;
+    let after = b_obj[bid_idx + "\"buildid\":".len()..].trim_start();
+    let val: String = if let Some(stripped) = after.strip_prefix('"') {
+        stripped.chars().take_while(|c| c.is_ascii_digit()).collect()
+    } else {
+        after.chars().take_while(|c| c.is_ascii_digit()).collect()
+    };
+    val.parse::<u64>().ok().filter(|&v| v > 0)
+}
+
+/// Out-of-band update check comparing installed `(appid, local_build_id, beta_key)` triples
+/// against `api.steamcmd.net` with a 30-minute disk cache (`remote_buildids.tsv`).
+/// Returns `appid -> remote_build_id` strictly for apps where `remote_build_id != local_build_id`.
+pub fn check_remote_updates_cached(installed: &[(u32, u64, String)]) -> HashMap<u32, u64> {
+    const TTL_SECS: u64 = 1800;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cache_path = app_cache_dir().join("remote_buildids.tsv");
+    let mut cache: HashMap<(u32, String), (u64, u64)> = HashMap::new();
+    if let Ok(raw) = fs::read_to_string(&cache_path) {
+        for line in raw.lines() {
+            let p: Vec<&str> = line.split('\t').collect();
+            if p.len() >= 4 {
+                if let (Ok(id), Ok(bid), Ok(ts)) =
+                    (p[0].parse::<u32>(), p[2].parse::<u64>(), p[3].parse::<u64>())
+                {
+                    cache.insert((id, p[1].to_string()), (bid, ts));
+                }
+            }
+        }
+    }
+
+    let mut to_fetch: Vec<(u32, String)> = Vec::new();
+    for (appid, local_bid, beta) in installed {
+        if *appid == 0 || *appid >= 0x8000_0000 || *local_bid == 0 {
+            continue;
+        }
+        let branch = if beta.trim().is_empty() {
+            "public".to_string()
+        } else {
+            beta.trim().to_string()
+        };
+        let fresh = cache
+            .get(&(*appid, branch.clone()))
+            .is_some_and(|&(bid, ts)| bid > 0 && now.saturating_sub(ts) < TTL_SECS);
+        if !fresh {
+            to_fetch.push((*appid, branch));
+        }
+    }
+
+    if !to_fetch.is_empty() {
+        let queue = std::sync::Mutex::new(to_fetch);
+        let fetched = std::sync::Mutex::new(Vec::<(u32, String, u64)>::new());
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let q = &queue;
+                let out = &fetched;
+                s.spawn(move || loop {
+                    let next = q.lock().ok().and_then(|mut v| v.pop());
+                    let Some((appid, branch)) = next else { break };
+                    let url = format!("https://api.steamcmd.net/v1/info/{appid}");
+                    if let Some(body) = curl_get(&url) {
+                        if let Some(bid) = parse_steamcmd_branch_buildid(&body, appid, &branch) {
+                            if let Ok(mut w) = out.lock() {
+                                w.push((appid, branch, bid));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let mut dirty = false;
+        if let Ok(items) = fetched.into_inner() {
+            for (appid, branch, bid) in items {
+                cache.insert((appid, branch), (bid, now));
+                dirty = true;
+            }
+        }
+        if dirty {
+            if let Some(parent) = cache_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let mut lines: Vec<String> = cache
+                .iter()
+                .map(|((id, br), (bid, ts))| format!("{id}\t{br}\t{bid}\t{ts}"))
+                .collect();
+            lines.sort();
+            let tmp = cache_path.with_extension("tsv.tmp");
+            if fs::write(&tmp, lines.join("\n") + "\n").is_ok() {
+                let _ = fs::rename(&tmp, &cache_path);
+            }
+        }
+    }
+
+    let mut updates = HashMap::new();
+    for (appid, local_bid, beta) in installed {
+        if *appid == 0 || *appid >= 0x8000_0000 || *local_bid == 0 {
+            continue;
+        }
+        let branch = if beta.trim().is_empty() {
+            "public"
+        } else {
+            beta.trim()
+        };
+        if let Some(&(remote_bid, _)) = cache.get(&(*appid, branch.to_string())) {
+            if remote_bid > 0 && remote_bid != *local_bid {
+                updates.insert(*appid, remote_bid);
+            }
+        }
+    }
+    updates
+}
+
 /// Poll live in-memory Steam download telemetry via CDP (`SteamClient.Downloads.RegisterForDownloadOverview`)
 /// combined with on-disk `appmanifest_<appid>.acf`. Steam does not continuously flush `BytesDownloaded`
 /// to `.acf` mid-download, so CDP provides real-time progress %, MB/s, ETA, and phase (`Downloading`,
 /// `Staging`, `Committing`, etc.).
+///
+/// Pass `appid == 0` to discover any active Steam download (e.g. background auto-updates).
 pub fn poll_live_download_telemetry(appid: u32) -> LiveDownloadTelemetry {
-    let manifest = poll_manifest_download_progress(appid);
+    let manifest = if appid != 0 {
+        poll_manifest_download_progress(appid)
+    } else {
+        ManifestProgress::default()
+    };
     let mut out = LiveDownloadTelemetry {
         appid,
-        manifest: manifest.clone(),
+        manifest,
         ..Default::default()
     };
+
+    let steam_up = curl_get("http://127.0.0.1:8080/json")
+        .map(|j| j.contains("SharedJSContext"))
+        .unwrap_or(false);
+    if !steam_up {
+        if appid != 0 {
+            out.phase = "Starting Steam…".to_string();
+        }
+        return out;
+    }
 
     let js = r#"(async () => {
         try {
@@ -5728,6 +6133,8 @@ pub fn poll_live_download_telemetry(appid: u32) -> LiveDownloadTelemetry {
             return JSON.stringify({
                 appid: ov.update_appid || 0,
                 state: st,
+                is_install: !!ov.update_is_install,
+                paused: !!ov.paused,
                 net,
                 disc: ov.update_disc_bytes_per_second || 0,
                 pct: ov.overall_percent_complete || 0,
@@ -5739,29 +6146,36 @@ pub fn poll_live_download_telemetry(appid: u32) -> LiveDownloadTelemetry {
     })()"#;
 
     if let Some(raw_cdp) = cdp_eval_shared(js) {
-        if let Some(parsed) = parse_cdp_download_overview(appid, &raw_cdp) {
-            out.cdp_active_for_app = parsed.cdp_active_for_app;
-            out.phase = parsed.phase;
-            out.net_bytes_per_sec = parsed.net_bytes_per_sec;
-            out.disc_bytes_per_sec = parsed.disc_bytes_per_sec;
-            out.bytes_in_progress = parsed.bytes_in_progress;
-            out.bytes_total = parsed.bytes_total;
-            out.percent_complete = parsed.percent_complete;
-            out.eta_secs = parsed.eta_secs;
+        if let Some(parsed) = parse_cdp_active_download(&raw_cdp) {
+            out.active_appid = parsed.active_appid;
+            out.active_is_install = parsed.active_is_install;
+            out.active_paused = parsed.active_paused;
+            if appid == 0 || parsed.active_appid == appid {
+                out.cdp_active_for_app = true;
+                out.phase = parsed.phase;
+                out.net_bytes_per_sec = parsed.net_bytes_per_sec;
+                out.disc_bytes_per_sec = parsed.disc_bytes_per_sec;
+                out.bytes_in_progress = parsed.bytes_in_progress;
+                out.bytes_total = parsed.bytes_total;
+                out.percent_complete = parsed.percent_complete;
+                out.eta_secs = parsed.eta_secs;
+                if appid == 0 {
+                    out.manifest = poll_manifest_download_progress(parsed.active_appid);
+                }
+            }
         }
     }
 
-    if out.phase.is_empty() {
-        let steam_up = curl_get("http://127.0.0.1:8080/json")
-            .map(|j| j.contains("SharedJSContext"))
-            .unwrap_or(false);
-        out.phase = if !steam_up {
-            "Starting Steam…".to_string()
-        } else if (manifest.state_flags & 1024) != 0 {
+    if appid != 0 && out.phase.is_empty() {
+        out.phase = if out.active_appid != 0 && out.active_appid != appid {
+            let blocker = read_manifest_name(out.active_appid)
+                .unwrap_or_else(|| format!("App {}", out.active_appid));
+            format!("Queued behind {blocker}…")
+        } else if (out.manifest.state_flags & 1024) != 0 {
             "Updating…".to_string()
-        } else if (manifest.state_flags & 256) != 0 || (manifest.state_flags & 512) != 0 {
+        } else if (out.manifest.state_flags & 256) != 0 || (out.manifest.state_flags & 512) != 0 {
             "Staging…".to_string()
-        } else if manifest.installed_on_disk && manifest.state_flags == 4 {
+        } else if out.manifest.installed_on_disk && out.manifest.state_flags == 4 {
             "Finishing…".to_string()
         } else {
             "Queued with Steam…".to_string()
@@ -5771,15 +6185,18 @@ pub fn poll_live_download_telemetry(appid: u32) -> LiveDownloadTelemetry {
     out
 }
 
-pub fn parse_cdp_download_overview(appid: u32, raw_cdp: &str) -> Option<LiveDownloadTelemetry> {
+pub fn parse_cdp_active_download(raw_cdp: &str) -> Option<LiveDownloadTelemetry> {
     let val_str = extract_json_str(raw_cdp, "\"value\":\"")?;
     let active_appid = extract_json_u32(&val_str, "\"appid\":").unwrap_or(0);
     let state = extract_json_str(&val_str, "\"state\":\"").unwrap_or_default();
-    if active_appid != appid || state.is_empty() || state == "None" {
+    if active_appid == 0 || state.is_empty() || state == "None" {
         return None;
     }
     let mut out = LiveDownloadTelemetry {
-        appid,
+        appid: active_appid,
+        active_appid,
+        active_is_install: val_str.contains("\"is_install\":true"),
+        active_paused: val_str.contains("\"paused\":true"),
         cdp_active_for_app: true,
         phase: state,
         net_bytes_per_sec: extract_json_u64(&val_str, "\"net\":").unwrap_or(0),
@@ -5799,6 +6216,27 @@ pub fn parse_cdp_download_overview(appid: u32, raw_cdp: &str) -> Option<LiveDown
         }
     }
     Some(out)
+}
+
+pub fn parse_cdp_download_overview(appid: u32, raw_cdp: &str) -> Option<LiveDownloadTelemetry> {
+    parse_cdp_active_download(raw_cdp).filter(|d| d.active_appid == appid)
+}
+
+/// Read the display name from `appmanifest_<appid>.acf` across all Steam libraries.
+pub fn read_manifest_name(appid: u32) -> Option<String> {
+    let fname = format!("appmanifest_{appid}.acf");
+    for lib in discover_library_folders() {
+        let p = lib.join("steamapps").join(&fname);
+        if let Ok(raw) = fs::read_to_string(&p) {
+            for line in raw.lines() {
+                let t = parse_vdf_quoted_tokens(line.trim());
+                if t.len() >= 2 && t[0] == "name" && !t[1].is_empty() {
+                    return Some(t[1].clone());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn extract_json_f32(json: &str, needle: &str) -> Option<f32> {
@@ -5828,6 +6266,8 @@ pub fn poll_manifest_download_progress(appid: u32) -> ManifestProgress {
                         "BytesDownloaded" => mp.bytes_downloaded = t[1].parse().unwrap_or(0),
                         "BytesToDownload" => mp.bytes_to_download = t[1].parse().unwrap_or(0),
                         "StateFlags" => mp.state_flags = t[1].parse().unwrap_or(4),
+                        "buildid" => mp.build_id = t[1].parse().unwrap_or(0),
+                        "TargetBuildID" => mp.target_build_id = t[1].parse().unwrap_or(0),
                         _ => {}
                     }
                 }
@@ -5857,7 +6297,7 @@ pub fn pause_or_stop_download_on_steam(appid: u32, shutdown_if_idle: bool) {
             .stderr(Stdio::null())
             .status();
         if shutdown_if_idle {
-            shutdown_steam_reclaim_vram();
+            shutdown_steam_if_idle();
         }
     });
 }
@@ -5880,7 +6320,7 @@ pub fn dispatch_real_uninstall(appid: u32) {
                 break;
             }
         }
-        shutdown_steam_reclaim_vram();
+        shutdown_steam_if_idle();
     });
 }
 
@@ -5988,10 +6428,11 @@ pub fn sync_workshop_subscriptions_headless(
         if !steam_ready {
             let mut reclaimed = false;
             if !keep_steam_open || switch_to_alt.is_some() {
-                shutdown_steam_reclaim_vram();
-                reclaimed = true;
-                if let Some((pri_acc, pri_sid)) = restore_primary {
-                    let _ = switch_steam_autologin_on_disk(&pri_acc, pri_sid);
+                if shutdown_steam_if_idle() {
+                    reclaimed = true;
+                    if let Some((pri_acc, pri_sid)) = restore_primary {
+                        let _ = switch_steam_autologin_on_disk(&pri_acc, pri_sid);
+                    }
                 }
             }
             on_event(WorkshopSyncEvent::Done {
@@ -6103,10 +6544,11 @@ pub fn sync_workshop_subscriptions_headless(
 
         let mut reclaimed = false;
         if !keep_steam_open || switch_to_alt.is_some() {
-            shutdown_steam_reclaim_vram();
-            reclaimed = true;
-            if let Some((pri_acc, pri_sid)) = restore_primary {
-                let _ = switch_steam_autologin_on_disk(&pri_acc, pri_sid);
+            if shutdown_steam_if_idle() {
+                reclaimed = true;
+                if let Some((pri_acc, pri_sid)) = restore_primary {
+                    let _ = switch_steam_autologin_on_disk(&pri_acc, pri_sid);
+                }
             }
         }
 

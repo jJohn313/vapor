@@ -332,6 +332,7 @@ fn main() {
                     prev_poll_t: 0.0,
                     saw_active_bytes: true,
                     probe_in_flight: false,
+                    user_requested: true,
                 });
             }
             if let Some(&first) = upd_indices.first() {
@@ -974,10 +975,44 @@ mod tests {
     }
 
     #[test]
+    fn steamcmd_branch_buildid_and_manifest_update_detection() {
+        let sample = r#"{"data":{"730":{"depots":{"branches":{"public":{"buildid":"27215354","timeupdated":"1796684159"},"secret_beta":{"buildid":"99999999","pwdrequired":"1"},"legacy":{"buildid":"12426195"}}}}}}"#;
+        assert_eq!(steam::parse_steamcmd_branch_buildid(sample, 730, ""), Some(27215354));
+        assert_eq!(steam::parse_steamcmd_branch_buildid(sample, 730, "public"), Some(27215354));
+        assert_eq!(steam::parse_steamcmd_branch_buildid(sample, 730, "legacy"), Some(12426195));
+        assert_eq!(steam::parse_steamcmd_branch_buildid(sample, 730, "secret_beta"), None);
+        assert_eq!(steam::parse_steamcmd_branch_buildid(sample, 730, "missing"), None);
+
+        assert!(!steam::manifest_needs_update(4, 100, 100, 1000, 1000));
+        assert!(steam::manifest_needs_update(6, 100, 100, 1000, 1000)); // UpdateRequired (2)
+        assert!(steam::manifest_needs_update(1028, 100, 100, 1000, 1000)); // UpdateRunning (1024)
+        assert!(steam::manifest_needs_update(4, 100, 100, 1000, 1001)); // TargetBuildID mismatch
+
+        let js = steam::build_prioritize_download_js(730);
+        assert!(js.contains("PauseAppUpdate"));
+        assert!(js.contains("SetQueueIndex"));
+        assert!(js.contains("ResumeAppUpdate(730, '0')"));
+    }
+
+    #[test]
+    fn patch_compat_tool_vdf_handles_missing_name_and_section() {
+        let missing_name = "\"InstallConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"CompatToolMapping\"\n\t\t\t\t{\n\t\t\t\t\t\"730\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"config\"\t\t\"\"\n\t\t\t\t\t\t\"priority\"\t\t\"250\"\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n";
+        let patched = steam::patch_compat_tool_vdf(missing_name, 730, "proton_experimental").expect("patched");
+        assert!(patched.contains("\"name\"\t\t\"proton_experimental\""));
+        assert_eq!(patched.matches("\"730\"").count(), 1);
+
+        let missing_section = "\"InstallConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"AutoUpdateWindowEnabled\"\t\t\"0\"\n\t\t\t}\n\t\t}\n\t}\n}\n";
+        let patched2 = steam::patch_compat_tool_vdf(missing_section, 730, "proton_9").expect("created");
+        assert!(patched2.contains("\"CompatToolMapping\""));
+        assert!(patched2.contains("\"name\"\t\t\"proton_9\""));
+    }
+
+    #[test]
     fn cdp_download_overview_json_parses_live_metrics() {
         let raw_cdp = r#"{"id":1,"result":{"result":{"type":"string","value":"{\"appid\":2290180,\"state\":\"Downloading\",\"net\":52428800,\"disc\":83886080,\"pct\":42.5,\"eta\":18,\"b_in\":67108864,\"b_tot\":158078496}"}}}"#;
         let parsed = steam::parse_cdp_download_overview(2290180, raw_cdp).expect("parsed");
         assert!(parsed.cdp_active_for_app);
+        assert_eq!(parsed.active_appid, 2290180);
         assert_eq!(parsed.phase, "Downloading");
         assert_eq!(parsed.net_bytes_per_sec, 52_428_800);
         assert_eq!(parsed.disc_bytes_per_sec, 83_886_080);
@@ -985,6 +1020,19 @@ mod tests {
         assert_eq!(parsed.bytes_total, 158_078_496);
         assert_eq!(parsed.percent_complete, Some(42.5));
         assert_eq!(parsed.eta_secs, Some(18));
+
+        // Different appid is rejected by app-specific filter, but discovered by active parser
+        assert!(steam::parse_cdp_download_overview(1422450, raw_cdp).is_none());
+        let active = steam::parse_cdp_active_download(raw_cdp).expect("active");
+        assert_eq!(active.active_appid, 2290180);
+        assert!(!active.active_is_install);
+        assert!(!active.active_paused);
+
+        let paused_raw = r#"{"id":1,"result":{"result":{"type":"string","value":"{\"appid\":1913370,\"state\":\"Updating\",\"is_install\":true,\"paused\":true}"}}}"#;
+        let paused = steam::parse_cdp_active_download(paused_raw).expect("paused");
+        assert_eq!(paused.active_appid, 1913370);
+        assert!(paused.active_is_install);
+        assert!(paused.active_paused);
     }
 
     #[test]

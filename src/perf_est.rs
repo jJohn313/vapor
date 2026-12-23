@@ -361,15 +361,21 @@ pub fn estimate_rig_performance(
     let rec_gpu_label = rec_gpu_info.as_ref().map(|(_, lbl, _)| lbl.as_str());
     let spec_mentions_upscaler = rec_gpu_info.as_ref().is_some_and(|(_, _, up)| *up);
 
-    // Compute Recommended-GPU desktop anchor (60 FPS @ 1080p High; 48 FPS native if heavy modern AAA / upscaler-assumed spec)
+    // Compute Recommended-GPU desktop anchor (60 FPS @ 1080p High; 48 FPS only for ultra-heavy UE5/RT >= 7.0x Deck specs)
     let px_vs_1080p = ((rig.res_w as f32 * rig.res_h as f32) / (1920.0 * 1080.0)).max(0.45);
     let spec_native_mid: Option<f32> = rec_gpu_rel.map(|rec_rel| {
-        let rec_base_1080p = if spec_mentions_upscaler || rec_rel >= 5.5 {
+        let rec_base_1080p = if spec_mentions_upscaler || rec_rel >= 7.0 {
             48.0
         } else {
             60.0
         };
-        let px_exp = if rec_rel >= 5.5 { 0.82 } else { 0.78 };
+        let px_exp = if rec_rel >= 7.0 {
+            0.82
+        } else if rec_rel >= 5.0 {
+            0.72
+        } else {
+            0.78
+        };
         (rec_base_1080p * (rig.gpu_rel_vs_deck / rec_rel) / px_vs_1080p.powf(px_exp))
             .clamp(15.0, 360.0)
     });
@@ -440,26 +446,41 @@ pub fn estimate_rig_performance(
     // Heavy UE5/modern AAA titles run on Steam Deck at 800p Low + FSR (~500p internal); scaling
     // raw Deck FPS straight to desktop High-Ultra without a quality factor overestimates by 2-3x.
     let px_ratio = ((rig.res_w as f32 * rig.res_h as f32) / (1280.0 * 800.0)).max(0.5);
-    let is_heavy_aaa = rec_gpu_rel.is_some_and(|r| r >= 5.5)
-        || deck_opt.is_some_and(|d| d.mean_fps <= 34.0 && rec_gpu_rel.is_none());
+    let is_ultra_heavy = rec_gpu_rel.is_some_and(|r| r >= 7.0);
 
     let (raw_mid, cpu_ceiling, anchor_note) = match (deck_opt, spec_native_mid) {
         (Some(deck), Some(spec_mid)) => {
-            let px_exp = if is_heavy_aaa { 0.80 } else { 0.75 };
-            let deck_quality_norm = if rec_gpu_rel.is_some_and(|r| r >= 5.5) {
-                0.50
+            let px_exp = if is_ultra_heavy {
+                0.80
             } else if rec_gpu_rel.is_some_and(|r| r >= 3.5) {
-                0.78
+                0.72
             } else {
-                0.86
+                0.68
+            };
+            // Deck users commonly cap games at 30/40/45 FPS for battery, so avoid harsh extra
+            // discounts outside ultra-heavy UE5/RT titles (rec_gpu >= 7.0x Deck).
+            let deck_quality_norm = if is_ultra_heavy {
+                0.50
+            } else if rec_gpu_rel.is_some_and(|r| r >= 5.0) {
+                0.72
+            } else if rec_gpu_rel.is_some_and(|r| r >= 3.5) {
+                0.90
+            } else {
+                1.00
             };
             let gpu_scale = rig.gpu_rel_vs_deck / px_ratio.powf(px_exp);
             let deck_mid = (deck.mean_fps * gpu_scale * deck_quality_norm).clamp(15.0, 480.0);
-            let cpu_ceil = deck.mean_fps * rig.cpu_rel_vs_deck.powf(0.85) * 1.45;
-            // Conservative dual-anchor fusion weighted toward the lower physical bound
+            let cpu_ceil = deck.mean_fps * rig.cpu_rel_vs_deck.powf(0.85) * 1.85;
+            // Balanced fusion for standard titles; conservative weighting only for ultra-heavy UE5/RT specs
             let lo = deck_mid.min(spec_mid);
             let hi = deck_mid.max(spec_mid);
-            let fused = (lo * 0.65 + hi * 0.35).min(cpu_ceil).clamp(15.0, 480.0);
+            let fused = if is_ultra_heavy {
+                lo * 0.65 + hi * 0.35
+            } else {
+                (lo + hi) * 0.50
+            }
+            .min(cpu_ceil)
+            .clamp(15.0, 480.0);
             let note = format!(
                 "Calibrated from Deck ({:.0} FPS) + Rec GPU ({}) → {} ({:.1}× GPU, {:.1}× px).",
                 deck.mean_fps,
@@ -471,16 +492,16 @@ pub fn estimate_rig_performance(
             (fused, cpu_ceil, note)
         }
         (Some(deck), None) => {
-            let px_exp = if deck.mean_fps <= 42.0 { 0.78 } else { 0.70 };
+            let px_exp = if deck.mean_fps <= 42.0 { 0.72 } else { 0.66 };
             let deck_quality_norm = if deck.mean_fps <= 34.0 {
-                0.56
-            } else if deck.mean_fps <= 48.0 {
                 0.72
-            } else {
+            } else if deck.mean_fps <= 48.0 {
                 0.88
+            } else {
+                1.00
             };
             let gpu_scale = rig.gpu_rel_vs_deck / px_ratio.powf(px_exp);
-            let cpu_ceil = deck.mean_fps * rig.cpu_rel_vs_deck.powf(0.85) * 1.45;
+            let cpu_ceil = deck.mean_fps * rig.cpu_rel_vs_deck.powf(0.85) * 1.85;
             let mid = (deck.mean_fps * gpu_scale * deck_quality_norm)
                 .min(cpu_ceil)
                 .clamp(15.0, 480.0);
@@ -551,9 +572,9 @@ pub fn estimate_rig_performance(
     };
 
     // Realistic stacked Upscaling & Frame Gen projections:
-    // DLSS/FSR Quality ~1.28x native; FG nets ~1.55x over base (accounting for ~12% FG overhead).
+    // DLSS/FSR Quality ~1.35x native; FG nets ~1.55x over base (accounting for ~12% FG overhead).
     let (upscaled_label, fg_label) = if !deck_saturated && !both_cap60 && adj_mid < 220.0 {
-        let up_mid = (adj_mid * 1.28).min(cpu_ceiling * 1.05).round() as u32;
+        let up_mid = (adj_mid * 1.35).min(cpu_ceiling * 1.05).round() as u32;
         let up_lbl = if rig.supports_dlss {
             Some(format!("w/ DLSS Q: ~{up_mid} FPS"))
         } else {
@@ -561,7 +582,7 @@ pub fn estimate_rig_performance(
         };
         let fg_base = if adj_mid < 60.0 {
             // Heavy games normally pair FG with upscaling to keep base >= 40 FPS
-            (adj_mid * 1.28).min(cpu_ceiling * 1.05)
+            (adj_mid * 1.35).min(cpu_ceiling * 1.05)
         } else {
             adj_mid
         };

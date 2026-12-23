@@ -50,7 +50,7 @@ use crate::steam::{
     OrphanBloatEntry, OwnedGameStub, ProtonInstallOutcome, ProtonReleaseInfo, ShortcutSyncOutcome,
     SteamAccount, SystemReadiness, UserGameOverride, WorkshopSyncEvent,
     acknowledge_steam_interstitials_and_check_active, any_account_owned_cache_stale, app_data_dir,
-    apply_download_region_live_cdp, delete_orphan_dir, detect_system_readiness,
+    apply_download_region_live_cdp, check_remote_updates_cached, delete_orphan_dir, detect_system_readiness,
     discover_install_drives, discover_proton_runtimes, dispatch_real_download,
     dispatch_real_game_launch, dispatch_real_uninstall, dispatch_toggle_dlc, download_region_name,
     ensure_steam_library_skeleton, fetch_latest_ge_proton_release, fetch_live_steam_telemetry,
@@ -64,13 +64,13 @@ use crate::steam::{
     load_local_achievements, load_local_app_configs, load_owned_games_catalog_ext,
     load_owned_games_for_account, load_owned_package_appids, load_primary_steamid64,
     load_steam_accounts, load_steam_shortcuts_vdf, load_user_overrides,
-    log_indicates_shim_drm_failure, measure_game_linux_disk_bloat, open_path_or_url,
+    log_indicates_shim_drm_failure, manifest_needs_update, measure_game_linux_disk_bloat, open_path_or_url,
     pause_or_stop_download_on_steam, pick_executable_dialog, poll_live_download_telemetry,
     query_gpu_vram_mb, read_cached_drm_meta, read_config_key, read_disabled_dlcs_for_app,
-    read_game_crash_log_tail, running_steam_is_offline, save_config_keys,
+    read_game_crash_log_tail, read_manifest_name, running_steam_is_offline, save_config_keys,
     save_custom_non_steam_games, save_download_region_cell_id, save_primary_steamid64,
     save_user_overrides, scan_installed_manifests, scan_orphaned_linux_bloat,
-    set_loginusers_offline_mode, shutdown_steam_reclaim_vram,
+    set_loginusers_offline_mode, shutdown_steam_if_idle,
     snapshot_active_steam_account_catalog, snapshot_save_directory, steam_root,
     stop_active_session_and_reclaim, store_meta_shim_block_reason, switch_steam_autologin_on_disk,
     sync_awacy_if_stale, sync_non_steam_to_shortcuts_vdf, sync_workshop_subscriptions_headless,
@@ -330,6 +330,7 @@ pub struct DownloadJob {
     pub prev_poll_t: f64,
     pub saw_active_bytes: bool,
     pub probe_in_flight: bool,
+    pub user_requested: bool,
 }
 
 impl DownloadJob {
@@ -965,6 +966,8 @@ pub struct AppState {
     pub system_readiness: SystemReadiness,
     pub downloads_paused: bool,
     pub download_queue: VecDeque<DownloadJob>,
+    external_dl_probe_in_flight: bool,
+    last_external_dl_poll_t: f64,
     pub active_session: Option<ActiveSession>,
     pub editing_launch_opts: bool,
     pub launch_opts_input: TextEdit,
@@ -997,6 +1000,7 @@ pub struct AppState {
     pub ach_rx: Receiver<DecodedEmblemsMsg>,
     pub session_rx: Receiver<SessionProbeResult>,
     pub dl_rx: Receiver<LiveDownloadTelemetry>,
+    update_check_rx: Receiver<HashMap<u32, u64>>,
     bloat_rx: Receiver<(u32, f32, f32)>,
     pub login_done_tx: Sender<()>,
     pub login_done_rx: Receiver<()>,
@@ -1135,6 +1139,7 @@ impl AppState {
         let (ach_tx, ach_rx) = channel();
         let (session_tx, session_rx) = channel();
         let (dl_tx, dl_rx) = channel();
+        let (update_check_tx, update_check_rx) = channel::<HashMap<u32, u64>>();
         let (login_done_tx, login_done_rx) = channel();
         let (quirks_tx, quirks_rx) = channel();
         let (mod_install_tx, mod_install_rx) = channel();
@@ -1194,6 +1199,30 @@ impl AppState {
                 bloat_tx,
                 Arc::clone(&worker_waker),
             );
+            if !offline_default {
+                let waker_u = Arc::clone(&worker_waker);
+                let _ = std::thread::Builder::new()
+                    .name("vapor-update-check".into())
+                    .spawn(move || {
+                        let installed: Vec<(u32, u64, String)> = scan_installed_manifests()
+                            .into_iter()
+                            .filter(|m| m.appid < 0x8000_0000 && m.build_id > 0)
+                            .map(|m| (m.appid, m.build_id, m.beta_key))
+                            .collect();
+                        if installed.is_empty() {
+                            return;
+                        }
+                        let updates = check_remote_updates_cached(&installed);
+                        if !updates.is_empty() {
+                            let _ = update_check_tx.send(updates);
+                            if let Ok(g) = waker_u.lock() {
+                                if let Some(w) = g.as_ref() {
+                                    w();
+                                }
+                            }
+                        }
+                    });
+            }
         }
         let store_default_pal = games
             .first()
@@ -1276,6 +1305,8 @@ impl AppState {
             system_readiness,
             downloads_paused: false,
             download_queue: VecDeque::new(),
+            external_dl_probe_in_flight: false,
+            last_external_dl_poll_t: 0.0,
             active_session: None,
             editing_launch_opts: false,
             launch_opts_input: TextEdit::new(&initial_opts),
@@ -1305,6 +1336,7 @@ impl AppState {
             ach_rx,
             session_rx,
             dl_rx,
+            update_check_rx,
             bloat_rx,
             login_done_tx,
             login_done_rx,
@@ -3152,6 +3184,7 @@ impl AppState {
             prev_poll_t: self.last_poll_t,
             saw_active_bytes: false,
             probe_in_flight: false,
+            user_requested: true,
         });
         if is_front && !self.downloads_paused && !cfg!(test) {
             dispatch_real_download(appid, is_install, target_library, owner_account);
@@ -3240,7 +3273,9 @@ impl AppState {
                 && self.download_queue.is_empty()
                 && running_steam_is_offline() == Some(!offline)
             {
-                std::thread::spawn(shutdown_steam_reclaim_vram);
+                std::thread::spawn(|| {
+                    let _ = shutdown_steam_if_idle();
+                });
             }
         }
         self.toast(if offline {
@@ -3265,8 +3300,9 @@ impl AppState {
                     {
                         std::thread::spawn(move || {
                             std::thread::sleep(std::time::Duration::from_secs(2));
-                            shutdown_steam_reclaim_vram();
-                            let _ = switch_steam_autologin_on_disk(&primary.0, primary.1);
+                            if shutdown_steam_if_idle() {
+                                let _ = switch_steam_autologin_on_disk(&primary.0, primary.1);
+                            }
                         });
                     }
                 }
@@ -6979,9 +7015,10 @@ impl AppState {
                 };
                 if !has_dls && !cfg!(test) {
                     std::thread::spawn(move || {
-                        shutdown_steam_reclaim_vram();
-                        if let Some((acc_name, sid64)) = restore_primary {
-                            let _ = switch_steam_autologin_on_disk(&acc_name, sid64);
+                        if shutdown_steam_if_idle() {
+                            if let Some((acc_name, sid64)) = restore_primary {
+                                let _ = switch_steam_autologin_on_disk(&acc_name, sid64);
+                            }
                         }
                     });
                 }
@@ -7064,11 +7101,85 @@ impl AppState {
 
         // 1d. Drain non-blocking live Steam download telemetry (CDP DownloadOverview + .acf)
         while let Ok(dl) = self.dl_rx.try_recv() {
+            if dl.appid == 0 {
+                self.external_dl_probe_in_flight = false;
+            } else if let Some(j) = self.download_queue.iter_mut().find(|j| j.appid == dl.appid) {
+                j.probe_in_flight = false;
+            }
+
+            // Mirror active Steam downloads/auto-updates that Vapor didn't initiate (or promote
+            // whichever queued job Steam is actively running right now) — EXCEPT when the user
+            // explicitly requested a different front job, so Steam background updates cannot
+            // hijack Vapor's queue order.
+            if dl.active_appid != 0 && !dl.active_paused {
+                let front_user_locked = self
+                    .download_queue
+                    .front()
+                    .is_some_and(|f| f.user_requested && f.appid != dl.active_appid);
+                let already_front = self
+                    .download_queue
+                    .front()
+                    .is_some_and(|f| f.appid == dl.active_appid);
+                if !already_front && !front_user_locked {
+                    if let Some(pos) = self
+                        .download_queue
+                        .iter()
+                        .position(|j| j.appid == dl.active_appid)
+                    {
+                        if let Some(job) = self.download_queue.remove(pos) {
+                            self.download_queue.push_front(job);
+                        }
+                    } else {
+                        let (title, fallback_total_mb) = self
+                            .games
+                            .iter()
+                            .find(|g| g.appid == dl.active_appid)
+                            .map(|g| {
+                                let mb = match g.install_state {
+                                    InstallState::UpdateRequired { update_mb } => update_mb as f32,
+                                    InstallState::Uninstalled { install_mb } => install_mb as f32,
+                                    InstallState::Playable => 0.0,
+                                };
+                                (g.title.clone(), mb)
+                            })
+                            .unwrap_or_else(|| {
+                                let name = read_manifest_name(dl.active_appid)
+                                    .unwrap_or_else(|| format!("App {}", dl.active_appid));
+                                (name, 0.0)
+                            });
+                        self.download_queue.push_front(DownloadJob {
+                            appid: dl.active_appid,
+                            title,
+                            downloaded_mb: 0.0,
+                            total_mb: fallback_total_mb,
+                            speed_mb_s: 0.0,
+                            disc_mb_s: 0.0,
+                            pct_override: None,
+                            eta_override_secs: None,
+                            phase: "Updating…".into(),
+                            is_install: dl.active_is_install,
+                            target_library: None,
+                            owner_account: None,
+                            is_alt_account: false,
+                            dispatched: true,
+                            prev_bytes: 0,
+                            prev_poll_t: self.last_poll_t,
+                            saw_active_bytes: true,
+                            probe_in_flight: false,
+                            user_requested: false,
+                        });
+                    }
+                    changed = true;
+                }
+            }
+
             let mut completed = false;
             if let Some(front) = self.download_queue.front_mut() {
-                if front.appid == dl.appid {
+                if front.appid == dl.appid || (dl.appid == 0 && front.appid == dl.active_appid) {
                     front.probe_in_flight = false;
-                    front.phase = dl.phase.clone();
+                    if !dl.phase.is_empty() {
+                        front.phase = dl.phase.clone();
+                    }
 
                     if dl.cdp_active_for_app {
                         front.saw_active_bytes = true;
@@ -7132,13 +7243,36 @@ impl AppState {
                         None
                     };
                     std::thread::spawn(move || {
-                        shutdown_steam_reclaim_vram();
-                        if let Some((acc, sid)) = restore_primary {
-                            let _ = switch_steam_autologin_on_disk(&acc, sid);
+                        if shutdown_steam_if_idle() {
+                            if let Some((acc, sid)) = restore_primary {
+                                let _ = switch_steam_autologin_on_disk(&acc, sid);
+                            }
                         }
                     });
                 }
                 self.status_toast = Some((format!("{} ready to play", done.title), t + 3.5));
+                changed = true;
+            }
+        }
+
+        // 1d2. Drain out-of-band remote buildid update checks (no Steam client required)
+        while let Ok(updates) = self.update_check_rx.try_recv() {
+            let mut found = 0usize;
+            for g in &mut self.games {
+                if updates.contains_key(&g.appid) && matches!(g.install_state, InstallState::Playable)
+                {
+                    g.install_state = InstallState::UpdateRequired { update_mb: 0 };
+                    found += 1;
+                }
+            }
+            if found > 0 {
+                self.status_toast = Some((
+                    format!(
+                        "{found} game update{} available",
+                        if found == 1 { "" } else { "s" }
+                    ),
+                    t + 4.0,
+                ));
                 changed = true;
             }
         }
@@ -7551,22 +7685,29 @@ impl AppState {
             }
         }
 
-        if !self.downloads_paused && !cfg!(test) {
+        if !cfg!(test) {
             if let Some(front) = self.download_queue.front_mut() {
-                if !front.dispatched {
-                    front.dispatched = true;
-                    dispatch_real_download(
-                        front.appid,
-                        front.is_install,
-                        front.target_library.clone(),
-                        front.owner_account.clone(),
-                    );
+                if !self.downloads_paused {
+                    if !front.dispatched {
+                        front.dispatched = true;
+                        dispatch_real_download(
+                            front.appid,
+                            front.is_install,
+                            front.target_library.clone(),
+                            front.owner_account.clone(),
+                        );
+                    }
+                    if !front.probe_in_flight && (t - front.prev_poll_t) >= 1.0 {
+                        front.prev_poll_t = t;
+                        front.probe_in_flight = true;
+                        let _ = self.probe_io_tx.send(ProbeIoJob::Download { appid: front.appid });
+                    }
                 }
-                if !front.probe_in_flight && (t - front.prev_poll_t) >= 1.0 {
-                    front.prev_poll_t = t;
-                    front.probe_in_flight = true;
-                    let _ = self.probe_io_tx.send(ProbeIoJob::Download { appid: front.appid });
-                }
+            } else if !self.external_dl_probe_in_flight && (t - self.last_external_dl_poll_t) >= 4.0
+            {
+                self.last_external_dl_poll_t = t;
+                self.external_dl_probe_in_flight = true;
+                let _ = self.probe_io_tx.send(ProbeIoJob::Download { appid: 0 });
             }
         }
 
@@ -8132,15 +8273,23 @@ fn build_installed_game_entry(
         .or_else(|| cfg.map(|c| c.launch_options.clone()))
         .unwrap_or_default();
 
-    let install_state =
-        if (mf.state_flags & 2) != 0 || mf.bytes_to_download > mf.bytes_downloaded {
-            let rem_mb = ((mf.bytes_to_download.saturating_sub(mf.bytes_downloaded))
-                / (1024 * 1024))
-                .max(120) as u32;
-            InstallState::UpdateRequired { update_mb: rem_mb }
+    let install_state = if manifest_needs_update(
+        mf.state_flags,
+        mf.bytes_to_download,
+        mf.bytes_downloaded,
+        mf.build_id,
+        mf.target_build_id,
+    ) {
+        let rem_mb = if mf.bytes_to_download > mf.bytes_downloaded {
+            ((mf.bytes_to_download.saturating_sub(mf.bytes_downloaded)) / (1024 * 1024))
+                .max(1) as u32
         } else {
-            InstallState::Playable
+            0
         };
+        InstallState::UpdateRequired { update_mb: rem_mb }
+    } else {
+        InstallState::Playable
+    };
 
     let storage_gb = (mf.size_on_disk as f64 / 1_073_741_824.0) as f32;
     let hours_played = cfg.map(|c| c.playtime_mins as f32 / 60.0).unwrap_or(0.0);
