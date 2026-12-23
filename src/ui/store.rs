@@ -5,7 +5,7 @@ use crate::store::{
 };
 use crate::theme::{GamePalette, palette, rgba, typo};
 use rune::{
-    El, ScrollPos, ScrollSpec, Spring, SurfaceFit, Tx, col, el, row, text, text_input,
+    El, ScrollPos, Spring, SurfaceFit, Tx, col, el, row, text, text_input,
 };
 use std::sync::atomic::Ordering;
 

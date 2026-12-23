@@ -1,4 +1,12 @@
 {
+  "version": 2,
+  "generated_at": "2026-12-23T21:56:44Z",
+  "sources": [
+    "nexus_graphql_v2",
+    "vortex_games",
+    "thunderstore",
+    "loot"
+  ],
   "_global": [
     "bepinex",
     "ue4ss",
@@ -13,195 +21,324 @@
     "dinput8",
     "winhttp",
     "version",
-    "engine fixes",
-    "unofficial patch",
-    "mod configuration menu",
-    "mcm"
+    "engine fixes"
   ],
-  "1091500": [
-    "cyber engine tweaks",
-    "cyber_engine_tweaks",
-    "cet",
-    "red4ext",
-    "redscript",
-    "archivexl",
-    "tweakxl",
-    "codeware",
-    "input loader",
-    "input_loader",
-    "reddata",
-    "redfilesystem",
-    "redhttpclient"
-  ],
-  "489830": [
-    "skse",
-    "skse64",
-    "address library",
-    "skyui",
-    "ussep",
-    "unofficial skyrim special edition patch",
-    "sse engine fixes",
-    "papyrusutil",
-    "jcontainers",
-    "powerofthree",
-    "mcm helper",
-    "racemenu",
-    "nemesis",
-    "pandora",
-    "fnis",
-    "xpmsse",
-    "body slide",
-    "bodyslide",
-    "cbpc",
-    "smp",
-    "fsmp",
-    "base object swapper",
-    "spell perk item distributor",
-    "spid",
-    "keyword item distributor",
-    "kid"
-  ],
-  "377160": [
-    "f4se",
-    "address library",
-    "buffout",
-    "unofficial fallout 4 patch",
-    "ufo4p",
-    "mod configuration menu",
-    "place everywhere",
-    "hudframework",
-    "f4ee",
-    "looksmenu",
-    "workshop framework",
-    "robco patcher",
-    "baka scrapheap",
-    "high fps physics fix"
-  ],
-  "1716740": [
-    "sfse",
-    "address library",
-    "starfield script extender",
-    "starfield community patch",
-    "plugins txt enabler",
-    "baka achievement enabler",
-    "starui",
-    "real time form patcher"
-  ],
-  "413150": [
-    "smapi",
-    "content patcher",
-    "spacecore",
-    "farm type manager",
-    "generic mod config menu",
-    "gmcm",
-    "json assets",
-    "expanded preconditions utility",
-    "custom npc exclusions",
-    "alternative textures",
-    "fashion sense",
-    "dynamic reflections"
-  ],
-  "294100": [
-    "harmony",
-    "hugslib",
-    "humanoid alien races",
-    "har",
-    "vanilla expanded framework",
-    "vef",
-    "xml extensions",
-    "adaptive storage framework",
-    "prepare carefully",
-    "rocketman",
-    "performance fish",
-    "dubs performance analyzer"
-  ],
-  "1086940": [
-    "script extender",
-    "bg3se",
-    "norbyte",
-    "mod fixer",
-    "improvedui",
-    "impui",
-    "community library",
-    "compatibility framework",
-    "native mod loader",
-    "achievement enabler"
-  ],
-  "632360": [
-    "bepinexpack",
-    "bepinex",
-    "r2api",
-    "hookgenpatcher",
-    "risk of options",
-    "mmhook",
-    "fixpluginypesserialization"
-  ],
-  "1966720": [
-    "bepinexpack",
-    "bepinex",
-    "lc api",
-    "lc_api",
-    "lethalconfig",
-    "lethallib",
-    "lethalleveloader",
-    "hookgenpatcher",
-    "morecompany",
-    "latecompany",
-    "lobbycompatibility"
-  ],
-  "892970": [
-    "bepinexpack_valheim",
-    "bepinex",
-    "jotunn",
-    "hookgenpatcher",
-    "yamlDotNet",
-    "configurationmanager",
-    "valheim plus"
-  ],
-  "1245620": [
-    "modengine2",
-    "mod engine 2",
-    "elden mod loader",
-    "seamless coop",
-    "ersc",
-    "eldenring fps unlock",
-    "disable rune loss",
-    "anti-cheat toggler"
-  ],
-  "292030": [
-    "modbootstrap",
-    "bootstrap",
-    "sharedutils",
-    "script merger",
-    "community patch",
-    "mod limit fix",
-    "menu filelist updater"
-  ],
-  "2050650": [
-    "reframework",
-    "fluffy mod manager",
-    "firstperson",
-    "re4r_dinput8"
-  ],
-  "1174180": [
-    "scripthookrdr2",
-    "script hook rdr2",
-    "lenny",
-    "lml",
-    "asi loader",
-    "dinput8",
-    "version",
-    "online content unlocker"
-  ],
-  "221100": [
-    "cf",
-    "community framework",
-    "dabs framework",
-    "vppadmintools",
-    "community-online-tools",
-    "cot",
-    "expansion core",
-    "dayz-expansion-core",
-    "dayz-expansion-licensed"
-  ]
+  "games": {
+    "1091500": {
+      "name": "Cyberpunk 2077",
+      "mod_roots": [
+        "archive/pc/mod",
+        "r6/scripts",
+        "r6/tweaks",
+        "red4ext/plugins",
+        "bin/x64/plugins/cyber_engine_tweaks/mods",
+        "mods"
+      ],
+      "protected_loaders": [
+        "bin/x64/plugins/cyber_engine_tweaks.asi",
+        "bin/x64/red4ext.dll",
+        "bin/x64/version.dll",
+        "bin/x64/winmm.dll",
+        "engine/tools/scc.exe"
+      ],
+      "core_plugins": [
+        "archivexl",
+        "codeware",
+        "cyber engine tweaks",
+        "cyber_engine_tweaks",
+        "input loader",
+        "input_loader",
+        "red4ext",
+        "reddata",
+        "redfilesystem",
+        "redhttpclient",
+        "redscript",
+        "tweakxl"
+      ]
+    },
+    "489830": {
+      "name": "Skyrim Special Edition",
+      "mod_roots": [
+        "Data"
+      ],
+      "protected_loaders": [
+        "skse64_loader.exe",
+        "skse64_steam_loader.dll",
+        "Data/SKSE/Plugins/EngineFixes.dll",
+        "dinput8.dll",
+        "version.dll"
+      ],
+      "core_plugins": [
+        "address library",
+        "address library for skse plugins",
+        "fiss",
+        "fores new idles in skyrim se - fnis se",
+        "skse",
+        "skse64",
+        "skyrim script extender",
+        "skyui",
+        "sse engine fixes",
+        "unofficial skyrim special edition patch - ussep",
+        "xp32 maximum skeleton special extended - xpmsse"
+      ]
+    },
+    "377160": {
+      "name": "Fallout 4",
+      "mod_roots": [
+        "Data"
+      ],
+      "protected_loaders": [
+        "f4se_loader.exe",
+        "f4se_steam_loader.dll"
+      ],
+      "core_plugins": [
+        "address library",
+        "buffout 4",
+        "f4se",
+        "fallout 4 script extender"
+      ]
+    },
+    "1716740": {
+      "name": "Starfield",
+      "mod_roots": [
+        "Data",
+        "."
+      ],
+      "protected_loaders": [
+        "sfse_loader.exe",
+        "winhttp.dll"
+      ],
+      "core_plugins": [
+        "address library",
+        "address library for sfse plugins",
+        "plugins txt enabler",
+        "sfse",
+        "starfield script extender",
+        "vc++ 2022 redist"
+      ]
+    },
+    "413150": {
+      "name": "Stardew Valley",
+      "mod_roots": [
+        "Mods"
+      ],
+      "protected_loaders": [
+        "StardewModdingAPI.exe",
+        "StardewModdingAPI"
+      ],
+      "core_plugins": [
+        "content patcher",
+        "generic mod config menu",
+        "smapi",
+        "smapi - stardew modding api",
+        "spacecore",
+        "stardewhack"
+      ]
+    },
+    "294100": {
+      "name": "RimWorld",
+      "mod_roots": [
+        "Mods"
+      ],
+      "protected_loaders": [],
+      "core_plugins": [
+        "harmony",
+        "hugslib",
+        "vanilla expanded framework"
+      ]
+    },
+    "1086940": {
+      "name": "Baldur's Gate 3",
+      "mod_roots": [
+        "Data"
+      ],
+      "protected_loaders": [
+        "bin/DWrite.dll",
+        "bin/NativeModLoader"
+      ],
+      "core_plugins": [
+        "baldur's gate 3 mod fixer",
+        "baldur's gate 3 script extender",
+        "bg3 mod manager",
+        "bg3 script extender",
+        "bg3modmanager",
+        "bg3se",
+        "improvedui",
+        "impui",
+        "mod configuration menu",
+        "native mod loader",
+        "norbyte's script extender",
+        "script extender"
+      ]
+    },
+    "632360": {
+      "name": "Risk of Rain 2",
+      "mod_roots": [
+        "BepInEx/plugins"
+      ],
+      "protected_loaders": [
+        "winhttp.dll",
+        "doorstop_config.ini",
+        "BepInEx/core/BepInEx.dll"
+      ],
+      "core_plugins": [
+        "bepinex",
+        "bepinexpack",
+        "hookgenpatcher",
+        "r2api",
+        "r2api_contentmanagement",
+        "r2api_core",
+        "r2api_damagetype",
+        "r2api_director",
+        "r2api_dot",
+        "r2api_items",
+        "r2api_language",
+        "r2api_networking",
+        "r2api_orb",
+        "r2api_prefab",
+        "r2api_recalculatestats",
+        "r2api_skins",
+        "r2api_sound",
+        "r2api_unlockable",
+        "risk_of_options",
+        "ror2bepinexpack",
+        "soundfixer"
+      ]
+    },
+    "1966720": {
+      "name": "Lethal Company",
+      "mod_roots": [
+        "BepInEx/plugins"
+      ],
+      "protected_loaders": [
+        "winhttp.dll",
+        "doorstop_config.ini",
+        "BepInEx/core/BepInEx.dll"
+      ],
+      "core_plugins": [
+        "bepinex",
+        "bepinex configurationmanager",
+        "bepinex for lethal company",
+        "bepinexpack",
+        "dawnlib",
+        "fixplugintypesserialization",
+        "hookgenpatcher",
+        "jll",
+        "lcmaxsoundsfix",
+        "lethalcompany_inpututils",
+        "lethallevelloader",
+        "lethallib",
+        "melonloader",
+        "more suits",
+        "more_suits",
+        "starlanceraifix"
+      ]
+    },
+    "892970": {
+      "name": "Valheim",
+      "mod_roots": [
+        "BepInEx/plugins"
+      ],
+      "protected_loaders": [
+        "winhttp.dll",
+        "doorstop_config.ini",
+        "BepInEx/core/BepInEx.dll"
+      ],
+      "core_plugins": [
+        "bepinex",
+        "bepinex valheim",
+        "bepinexpack valheim",
+        "bepinexpack_valheim",
+        "conditionalconfigsync",
+        "jotunn",
+        "jotunn the valheim library",
+        "jsondotnet",
+        "monstrum",
+        "valheim bepinex",
+        "warfare",
+        "yamldotnet"
+      ]
+    },
+    "1245620": {
+      "name": "Elden Ring",
+      "mod_roots": [
+        "Game/mods",
+        "Game/mod"
+      ],
+      "protected_loaders": [
+        "Game/dinput8.dll",
+        "Game/modengine2_launcher.exe"
+      ],
+      "core_plugins": [
+        "elden mod loader",
+        "mod engine 2",
+        "modengine2",
+        "transmogrify armor"
+      ]
+    },
+    "292030": {
+      "name": "The Witcher 3",
+      "mod_roots": [
+        "mods",
+        "dlc",
+        "Mods"
+      ],
+      "protected_loaders": [],
+      "core_plugins": [
+        "mod limit fix",
+        "modbootstrap",
+        "sharedutils"
+      ]
+    },
+    "2050650": {
+      "name": "Resident Evil 4 Remake",
+      "mod_roots": [
+        "reframework/autorun",
+        "natives"
+      ],
+      "protected_loaders": [
+        "dinput8.dll"
+      ],
+      "core_plugins": [
+        "fluffy mod manager",
+        "reframework",
+        "scriptcore"
+      ]
+    },
+    "1174180": {
+      "name": "Red Dead Redemption 2",
+      "mod_roots": [
+        "lml"
+      ],
+      "protected_loaders": [
+        "dinput8.dll",
+        "version.dll",
+        "ScriptHookRDR2.dll"
+      ],
+      "core_plugins": [
+        "asi loader",
+        "lenny's mod loader",
+        "lenny's mod loader rdr",
+        "lml",
+        "online content unlocker",
+        "script hook rdr2",
+        "scripthook",
+        "scripthookrdr2",
+        "scripthookrdr2 v2",
+        "version"
+      ]
+    },
+    "221100": {
+      "name": "DayZ",
+      "mod_roots": [
+        "!Workshop"
+      ],
+      "protected_loaders": [],
+      "core_plugins": [
+        "cf",
+        "community framework",
+        "dabs framework"
+      ]
+    }
+  }
 }

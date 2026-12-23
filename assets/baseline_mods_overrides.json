@@ -1,0 +1,156 @@
+{
+  "_comment": "Manual overrides merged on top of the 4-source weekly generator (Nexus GraphQL v2, vortex-games, Thunderstore, LOOT).",
+  "games": {
+    "1091500": {
+      "name": "Cyberpunk 2077",
+      "mod_roots": [
+        "archive/pc/mod",
+        "r6/scripts",
+        "r6/tweaks",
+        "red4ext/plugins",
+        "bin/x64/plugins/cyber_engine_tweaks/mods",
+        "mods"
+      ],
+      "protected_loaders": [
+        "bin/x64/plugins/cyber_engine_tweaks.asi",
+        "bin/x64/red4ext.dll",
+        "bin/x64/version.dll",
+        "bin/x64/winmm.dll",
+        "engine/tools/scc.exe"
+      ],
+      "add_core_plugins": [
+        "archivexl",
+        "tweakxl",
+        "codeware",
+        "cyber engine tweaks",
+        "cyber_engine_tweaks",
+        "red4ext",
+        "redscript",
+        "input loader",
+        "input_loader",
+        "reddata",
+        "redfilesystem",
+        "redhttpclient"
+      ],
+      "exclude_core_plugins": [
+        "equipment-ex",
+        "equipmentex",
+        "virtual atelier",
+        "appearance menu mod",
+        "material and texture override",
+        "browser extension",
+        "audioware",
+        "mod settings",
+        "native settings ui",
+        "native settings",
+        "photo mode unlocker",
+        "photomodeex",
+        "cybercmd"
+      ]
+    },
+    "489830": {
+      "name": "Skyrim Special Edition",
+      "mod_roots": ["Data"],
+      "protected_loaders": [
+        "skse64_loader.exe",
+        "skse64_steam_loader.dll",
+        "Data/SKSE/Plugins/EngineFixes.dll",
+        "dinput8.dll",
+        "version.dll"
+      ],
+      "add_core_plugins": ["skse", "skse64", "address library", "sse engine fixes"],
+      "exclude_core_plugins": []
+    },
+    "377160": {
+      "name": "Fallout 4",
+      "mod_roots": ["Data"],
+      "protected_loaders": ["f4se_loader.exe", "f4se_steam_loader.dll"],
+      "add_core_plugins": ["f4se", "address library", "buffout 4"],
+      "exclude_core_plugins": []
+    },
+    "1716740": {
+      "name": "Starfield",
+      "mod_roots": ["Data"],
+      "protected_loaders": ["sfse_loader.exe", "winhttp.dll"],
+      "add_core_plugins": ["sfse", "address library", "plugins txt enabler"],
+      "exclude_core_plugins": []
+    },
+    "413150": {
+      "name": "Stardew Valley",
+      "mod_roots": ["Mods"],
+      "protected_loaders": ["StardewModdingAPI.exe", "StardewModdingAPI"],
+      "add_core_plugins": ["smapi", "content patcher"],
+      "exclude_core_plugins": []
+    },
+    "294100": {
+      "name": "RimWorld",
+      "mod_roots": ["Mods"],
+      "protected_loaders": [],
+      "add_core_plugins": ["harmony", "hugslib", "vanilla expanded framework"],
+      "exclude_core_plugins": []
+    },
+    "1086940": {
+      "name": "Baldur's Gate 3",
+      "mod_roots": ["Data"],
+      "protected_loaders": ["bin/DWrite.dll", "bin/NativeModLoader"],
+      "add_core_plugins": ["bg3se", "script extender", "native mod loader", "improvedui"],
+      "exclude_core_plugins": []
+    },
+    "632360": {
+      "name": "Risk of Rain 2",
+      "mod_roots": ["BepInEx/plugins"],
+      "protected_loaders": ["winhttp.dll", "doorstop_config.ini", "BepInEx/core/BepInEx.dll"],
+      "add_core_plugins": ["bepinex", "bepinexpack", "r2api", "hookgenpatcher"],
+      "exclude_core_plugins": []
+    },
+    "1966720": {
+      "name": "Lethal Company",
+      "mod_roots": ["BepInEx/plugins"],
+      "protected_loaders": ["winhttp.dll", "doorstop_config.ini", "BepInEx/core/BepInEx.dll"],
+      "add_core_plugins": ["bepinex", "bepinexpack", "hookgenpatcher"],
+      "exclude_core_plugins": []
+    },
+    "892970": {
+      "name": "Valheim",
+      "mod_roots": ["BepInEx/plugins"],
+      "protected_loaders": ["winhttp.dll", "doorstop_config.ini", "BepInEx/core/BepInEx.dll"],
+      "add_core_plugins": ["bepinex", "bepinexpack_valheim", "jotunn"],
+      "exclude_core_plugins": []
+    },
+    "1245620": {
+      "name": "Elden Ring",
+      "mod_roots": ["Game/mods", "Game/mod"],
+      "protected_loaders": ["Game/dinput8.dll", "Game/modengine2_launcher.exe"],
+      "add_core_plugins": ["modengine2", "elden mod loader"],
+      "exclude_core_plugins": []
+    },
+    "292030": {
+      "name": "The Witcher 3",
+      "mod_roots": ["mods", "dlc"],
+      "protected_loaders": [],
+      "add_core_plugins": ["modbootstrap", "sharedutils", "mod limit fix"],
+      "exclude_core_plugins": []
+    },
+    "2050650": {
+      "name": "Resident Evil 4 Remake",
+      "mod_roots": ["reframework/autorun", "natives"],
+      "protected_loaders": ["dinput8.dll"],
+      "add_core_plugins": ["reframework"],
+      "exclude_core_plugins": []
+    },
+    "1174180": {
+      "name": "Red Dead Redemption 2",
+      "mod_roots": ["lml"],
+      "protected_loaders": ["dinput8.dll", "version.dll", "ScriptHookRDR2.dll"],
+      "add_core_plugins": ["scripthookrdr2", "asi loader", "lml"],
+      "exclude_core_plugins": []
+    },
+    "221100": {
+      "name": "DayZ",
+      "mod_roots": ["!Workshop"],
+      "protected_loaders": [],
+      "add_core_plugins": ["cf", "community framework", "dabs framework"],
+      "exclude_core_plugins": []
+    }
+  }
+}

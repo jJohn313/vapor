@@ -4713,6 +4713,31 @@ fn mod_bisector_modal(s: &AppState, gp: GamePalette) -> El {
         )
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT));
 
+    if !b.protected_loaders.is_empty() {
+        card = card.child(
+            row()
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(7.0)
+                .fill(palette::PLAYABLE_GREEN_BG)
+                .border(1.0, palette::PLAYABLE_GREEN.alpha(0.35))
+                .child(svg(&icons::CHECK, 11.0, palette::PLAYABLE_GREEN))
+                .child(
+                    text(format!(
+                        "Protected loaders (never disabled): {}",
+                        b.protected_loaders.join(" · ")
+                    ))
+                    .font(typo::MONO_SM)
+                    .color(palette::PLAYABLE_GREEN)
+                    .w_full()
+                    .wrap(),
+                ),
+        );
+    }
+
     match b.phase {
         BisectPhase::Setup => {
             const ROW_H: f32 = 34.0;

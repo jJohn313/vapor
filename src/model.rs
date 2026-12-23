@@ -34,7 +34,8 @@ use crate::mod_manager::{
     ArchiveInstallOutcome, ArchivePreview, BisectModEntry, BisectModKey, BisectModKind,
     BisectModRole, BisectPhase, BisectSession, GameModLayout, ModRoot, default_label_for_path,
     delete_bisect_session, delete_managed_local_mod, ensure_thunderstore_cache_async,
-    install_mod_archive_selection, load_baseline_mod_stems, load_bisect_session,
+    install_mod_archive_selection, detect_active_protected_loaders, load_baseline_game_profile,
+    load_bisect_session,
     load_custom_mod_roots, pick_directory_dialog, pick_mod_archive_dialog,
     prepare_mod_archive_preview, resolve_game_mod_layout, save_bisect_session,
     save_custom_mod_roots, scan_game_local_mods, scan_local_mod_dependencies,
@@ -4325,7 +4326,10 @@ impl AppState {
             return;
         }
         if !cfg!(test) {
-            if let Some(saved) = load_bisect_session(appid) {
+            if let Some(mut saved) = load_bisect_session(appid) {
+                let gp = expand_tilde(&self.selected_game().game_path);
+                let prof = load_baseline_game_profile(appid);
+                saved.protected_loaders = detect_active_protected_loaders(&gp, &prof);
                 self.active_bisect = Some(saved);
                 self.mod_bisector_search = TextEdit::new("");
                 self.mod_bisector_pinned_only = false;
@@ -4390,14 +4394,17 @@ impl AppState {
             .into_iter()
             .map(|r| r.abs_path)
             .collect();
-        let baseline_db = load_baseline_mod_stems(appid);
+        let profile = load_baseline_game_profile(appid);
+        let protected_loaders = detect_active_protected_loaders(&game_path, &profile);
         let local_deps = scan_local_mod_dependencies(&game_path, &mod_roots);
-        self.active_bisect = Some(BisectSession::new_setup_with_deps(
+        let mut session = BisectSession::new_setup_with_deps(
             appid,
             entries,
-            &baseline_db,
+            &profile.core_plugins,
             &local_deps,
-        ));
+        );
+        session.protected_loaders = protected_loaders;
+        self.active_bisect = Some(session);
         self.mod_bisector_search = TextEdit::new("");
         self.mod_bisector_pinned_only = false;
         self.reset_bisector_scroll();

@@ -1,0 +1,36 @@
+name: Update Baseline Mod Database
+
+on:
+  schedule:
+    - cron: "0 4 * * 1" # Every Monday 04:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-baseline-db:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Aggregate 4 sources into assets/baseline_mods.json
+        env:
+          NEXUS_API_KEY: ${{ secrets.NEXUS_API_KEY }}
+        run: python3 scripts/update_baseline_mods.py
+
+      - name: Commit & push if changed
+        run: |
+          if git diff --quiet assets/baseline_mods.json; then
+            echo "No changes in baseline_mods.json"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets/baseline_mods.json
+          git commit -m "chore(mods): refresh weekly 4-source baseline_mods.json"
+          git push

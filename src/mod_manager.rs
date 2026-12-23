@@ -2193,31 +2193,111 @@ fn extract_json_string_array(json: &str, key: &str) -> Vec<String> {
     out
 }
 
-/// Parse `_global` + `<appid>` baseline framework stems from `baseline_mods.json`.
-pub fn parse_baseline_mods_json(json: &str, appid: u32) -> HashSet<String> {
-    let mut stems: HashSet<String> = HashSet::new();
-    for s in extract_json_string_array(json, "_global") {
-        stems.insert(s);
+fn extract_object_slice<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('{') {
+        return None;
     }
-    if appid != 0 {
-        for s in extract_json_string_array(json, &appid.to_string()) {
-            stems.insert(s);
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, b) in after.bytes().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&after[..=i]);
+                }
+            }
+            _ => {}
         }
     }
-    stems
+    None
+}
+
+/// Parse the 3-tier `baseline_mods.json` (v2 structured `"games"` schema with v1 flat fallback).
+pub fn parse_baseline_game_profile(json: &str, appid: u32) -> BaselineGameProfile {
+    let mut profile = BaselineGameProfile::default();
+    for s in extract_json_string_array(json, "_global") {
+        profile.core_plugins.insert(s);
+    }
+    if appid == 0 {
+        return profile;
+    }
+    let id_key = appid.to_string();
+    if let Some(games_obj) = extract_object_slice(json, "games") {
+        if let Some(game_obj) = extract_object_slice(games_obj, &id_key) {
+            profile.mod_roots = extract_json_string_array(game_obj, "mod_roots");
+            profile.protected_loaders = extract_json_string_array(game_obj, "protected_loaders");
+            for s in extract_json_string_array(game_obj, "core_plugins") {
+                profile.core_plugins.insert(s);
+            }
+            return profile;
+        }
+    }
+    // Backward-compatible v1 flat schema fallback
+    for s in extract_json_string_array(json, &id_key) {
+        profile.core_plugins.insert(s);
+    }
+    profile
+}
+
+/// Parse `_global` + `<appid>` baseline framework stems from `baseline_mods.json`.
+pub fn parse_baseline_mods_json(json: &str, appid: u32) -> HashSet<String> {
+    parse_baseline_game_profile(json, appid).core_plugins
+}
+
+/// Load full 3-tier game profile from `~/.cache/vapor/baseline_mods.json`, falling back to embedded JSON.
+pub fn load_baseline_game_profile(appid: u32) -> BaselineGameProfile {
+    if let Ok(raw) = fs::read_to_string(baseline_mods_cache_path()) {
+        if raw.contains("\"_global\"") && raw.contains("\"version\": 2") {
+            let p = parse_baseline_game_profile(&raw, appid);
+            if !p.core_plugins.is_empty() || !p.mod_roots.is_empty() {
+                return p;
+            }
+        }
+    }
+    parse_baseline_game_profile(EMBEDDED_BASELINE_MODS_JSON, appid)
 }
 
 /// Load baseline mod stems from `~/.cache/vapor/baseline_mods.json`, falling back to the embedded JSON.
 pub fn load_baseline_mod_stems(appid: u32) -> HashSet<String> {
-    if let Ok(raw) = fs::read_to_string(baseline_mods_cache_path()) {
-        if raw.contains("\"_global\"") {
-            let set = parse_baseline_mods_json(&raw, appid);
-            if !set.is_empty() {
-                return set;
+    load_baseline_game_profile(appid).core_plugins
+}
+
+/// Detect which curated `protected_loaders` actually exist on disk inside `game_path` (never toggled).
+pub fn detect_active_protected_loaders(game_path: &Path, profile: &BaselineGameProfile) -> Vec<String> {
+    let mut active = Vec::new();
+    for rel in &profile.protected_loaders {
+        let p = game_path.join(rel);
+        if p.exists() {
+            let label = Path::new(rel)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(rel)
+                .to_string();
+            if !active.contains(&label) {
+                active.push(label);
             }
         }
     }
-    parse_baseline_mods_json(EMBEDDED_BASELINE_MODS_JSON, appid)
+    active
 }
 
 fn normalize_mod_stem(name: &str) -> String {
@@ -2443,7 +2523,15 @@ pub struct BisectSession {
     pub phase: BisectPhase,
     pub step: usize,
     pub verified: bool,
+    pub protected_loaders: Vec<String>,
     pub mods: Vec<BisectModEntry>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BaselineGameProfile {
+    pub mod_roots: Vec<String>,
+    pub protected_loaders: Vec<String>,
+    pub core_plugins: HashSet<String>,
 }
 
 /// Heuristic detector for baseline mod loaders / core frameworks that should usually stay
@@ -2566,6 +2654,7 @@ impl BisectSession {
             phase: BisectPhase::Setup,
             step: 0,
             verified: false,
+            protected_loaders: Vec::new(),
             mods,
         }
     }
@@ -2946,6 +3035,7 @@ impl BisectSession {
             phase,
             step,
             verified,
+            protected_loaders: Vec::new(),
             mods,
         })
     }
@@ -2999,7 +3089,10 @@ mod bisect_tests {
 
     #[test]
     fn baseline_db_and_local_dep_scanners_auto_pin_dependencies() {
-        let cp_stems = load_baseline_mod_stems(1091500);
+        let cp_prof = load_baseline_game_profile(1091500);
+        let cp_stems = cp_prof.core_plugins.clone();
+        assert!(!cp_prof.mod_roots.is_empty());
+        assert!(cp_prof.protected_loaders.iter().any(|p| p.contains("cyber_engine_tweaks")));
         assert!(cp_stems.contains("archivexl"));
         assert!(cp_stems.contains("tweakxl"));
         assert!(cp_stems.contains("codeware"));
