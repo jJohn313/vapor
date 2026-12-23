@@ -21,6 +21,10 @@ pub fn top_strip(s: &AppState) -> Option<El> {
 
         let (state_word, state_color, state_bg) = if paused {
             ("PAUSED", palette::UPDATE_AMBER, palette::UPDATE_AMBER_BG)
+        } else if job.is_move {
+            ("MOVING", palette::UPDATE_AMBER, palette::UPDATE_AMBER_BG)
+        } else if job.is_verify {
+            ("VERIFYING", gp.primary, gp.accent_soft)
         } else if job.is_install {
             ("INSTALLING", gp.primary, gp.accent_soft)
         } else {

@@ -327,6 +327,9 @@ fn main() {
                     phase: "Downloading".into(),
                     is_install: matches!(g.install_state, model::InstallState::Uninstalled { .. }),
                     is_verify: false,
+                    is_move: false,
+                    verify_saw_active: false,
+                    verify_idle_polls: 0,
                     target_library: None,
                     owner_account: None,
                     is_alt_account: false,
@@ -981,13 +984,22 @@ mod tests {
     fn verify_and_move_cdp_js_builders() {
         let v_js = steam::build_verify_app_js(730);
         assert!(v_js.contains("SteamClient.Apps.VerifyApp(730)"));
+        assert!(v_js.contains("__vaporVerifyAction_730"));
         assert!(!v_js.contains("//"));
 
-        let m_js = steam::build_move_install_folder_js(730, "/mnt/games/SteamLibrary");
-        assert!(m_js.contains("MoveInstallFolderForApp(730"));
-        assert!(m_js.contains("RegisterForMoveContentProgress"));
-        assert!(m_js.contains("/mnt/games/SteamLibrary"));
-        assert!(!m_js.contains("//"));
+        let lf = "\"libraryfolders\"\n{\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"/mnt/crucial/SteamLibrary\"\n\t\t\"apps\"\n\t\t{\n\t\t\t\"1422450\"\t\t\"40000\"\n\t\t}\n\t}\n\t\"2\"\n\t{\n\t\t\"path\"\t\t\"/mnt/samsung/SteamLibrary\"\n\t\t\"apps\"\n\t\t{\n\t\t}\n\t}\n}\n";
+        let patched = steam::patch_libraryfolders_vdf(
+            lf,
+            1422450,
+            std::path::Path::new("/mnt/crucial/SteamLibrary"),
+            std::path::Path::new("/mnt/samsung/SteamLibrary"),
+            40000,
+        )
+        .expect("patched libraryfolders");
+        assert_eq!(patched.matches("\"1422450\"").count(), 1);
+        let s_pos = patched.find("/mnt/samsung/SteamLibrary").unwrap();
+        let a_pos = patched.find("\"1422450\"").unwrap();
+        assert!(a_pos > s_pos);
     }
 
     #[test]

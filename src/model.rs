@@ -47,7 +47,8 @@ use crate::patch_chainer::{
 };
 use crate::steam::{
     CachedStoreMeta, CloudFileDiff, CloudStateRaw, CloudSyncReport, DOWNLOAD_REGIONS, GameDlcEntry,
-    InstallDriveOption, LaunchContext, LiveDownloadTelemetry, LocalModEntry, NonSteamGame,
+    InstallDriveOption, LaunchContext, LiveDownloadTelemetry, LocalModEntry, MoveProgress,
+    NonSteamGame,
     OrphanBloatEntry, OwnedGameStub, ProtonInstallOutcome, ProtonReleaseInfo, ShortcutSyncOutcome,
     SteamAccount, SystemReadiness, UserGameOverride, WorkshopSyncEvent,
     acknowledge_steam_interstitials_and_check_active, any_account_owned_cache_stale, app_data_dir,
@@ -76,7 +77,8 @@ use crate::steam::{
     snapshot_active_steam_account_catalog, snapshot_save_directory, steam_root,
     stop_active_session_and_reclaim, store_meta_shim_block_reason, switch_steam_autologin_on_disk,
     sync_awacy_if_stale, sync_non_steam_to_shortcuts_vdf, sync_workshop_subscriptions_headless,
-    toggle_workshop_mod_on_disk, trigger_steam_cloud_push, uninstall_custom_proton_runtime,
+    toggle_workshop_mod_on_disk, trigger_steam_cloud_push, trigger_steam_cloud_push_with_cb,
+    uninstall_custom_proton_runtime,
     uninstall_workshop_mod_on_disk, user_installed_ge_proton_dirs, write_steam_compat_tool,
     write_steam_launch_options,
 };
@@ -325,6 +327,9 @@ pub struct DownloadJob {
     pub phase: String,
     pub is_install: bool,
     pub is_verify: bool,
+    pub is_move: bool,
+    pub verify_saw_active: bool,
+    pub verify_idle_polls: u8,
     pub target_library: Option<PathBuf>,
     pub owner_account: Option<(String, u64)>,
     pub is_alt_account: bool,
@@ -1018,8 +1023,10 @@ pub struct AppState {
     pub session_rx: Receiver<SessionProbeResult>,
     pub dl_rx: Receiver<LiveDownloadTelemetry>,
     update_check_rx: Receiver<HashMap<u32, u64>>,
-    move_done_tx: Sender<(u32, Result<PathBuf, String>)>,
-    move_done_rx: Receiver<(u32, Result<PathBuf, String>)>,
+    move_prog_tx: Sender<MoveProgress>,
+    move_prog_rx: Receiver<MoveProgress>,
+    cloud_sync_tx: Sender<(u32, Result<String, String>)>,
+    cloud_sync_rx: Receiver<(u32, Result<String, String>)>,
     bloat_rx: Receiver<(u32, f32, f32)>,
     pub login_done_tx: Sender<()>,
     pub login_done_rx: Receiver<()>,
@@ -1160,7 +1167,8 @@ impl AppState {
         let (session_tx, session_rx) = channel();
         let (dl_tx, dl_rx) = channel();
         let (update_check_tx, update_check_rx) = channel::<HashMap<u32, u64>>();
-        let (move_done_tx, move_done_rx) = channel::<(u32, Result<PathBuf, String>)>();
+        let (move_prog_tx, move_prog_rx) = channel::<MoveProgress>();
+        let (cloud_sync_tx, cloud_sync_rx) = channel::<(u32, Result<String, String>)>();
         let (login_done_tx, login_done_rx) = channel();
         let (quirks_tx, quirks_rx) = channel();
         let (mod_install_tx, mod_install_rx) = channel();
@@ -1360,8 +1368,10 @@ impl AppState {
             session_rx,
             dl_rx,
             update_check_rx,
-            move_done_tx,
-            move_done_rx,
+            move_prog_tx,
+            move_prog_rx,
+            cloud_sync_tx,
+            cloud_sync_rx,
             bloat_rx,
             login_done_tx,
             login_done_rx,
@@ -1704,8 +1714,9 @@ impl AppState {
     }
 
     pub fn hydrate_store_frontpage_sync(&mut self, fp: StoreFrontpage) {
+        let hydrated_ok = !fp.live_players.is_empty() || !fp.spotlights.is_empty();
         self.store.frontpage = fp;
-        self.store.frontpage_loaded = true;
+        self.store.frontpage_loaded = hydrated_ok;
         self.store.frontpage_loading = false;
         self.store.spotlight_idx = 0;
         self.store.deals_page = 0;
@@ -3207,6 +3218,9 @@ impl AppState {
             phase: "Verifying files…".into(),
             is_install: false,
             is_verify: true,
+            is_move: false,
+            verify_saw_active: false,
+            verify_idle_polls: 0,
             target_library: None,
             owner_account: None,
             is_alt_account: false,
@@ -3253,15 +3267,29 @@ impl AppState {
         let Some(prompt) = self.cloud_diff_prompt.as_mut() else {
             return;
         };
+        if prompt.uploading {
+            return;
+        }
         let appid = prompt.appid;
         let title = prompt.title.clone();
+        let has_conflict = prompt
+            .diffs
+            .iter()
+            .any(|d| matches!(d.status, crate::steam::CloudDiffStatus::Conflict));
         prompt.uploading = true;
         if !cfg!(test) {
-            trigger_steam_cloud_push(appid);
+            let tx = self.cloud_sync_tx.clone();
+            let waker = Arc::clone(&self.worker_waker);
+            trigger_steam_cloud_push_with_cb(appid, has_conflict, move |res| {
+                let _ = tx.send((appid, res));
+                if let Ok(g) = waker.lock() {
+                    if let Some(w) = g.as_ref() {
+                        w();
+                    }
+                }
+            });
         }
-        self.toast(format!(
-            "Uploading {title} saves to Steam Cloud via headless Steam…"
-        ));
+        self.toast(format!("Syncing {title} with Steam Cloud…"));
     }
 
     pub fn snapshot_cloud_diff_saves(&mut self) {
@@ -3313,11 +3341,37 @@ impl AppState {
                 }
             }
             self.moving_appid = Some((appid, title.clone()));
+            let total_mb = (game.storage_gb * 1024.0).max(1.0);
+            self.download_queue.push_front(DownloadJob {
+                appid,
+                title: title.clone(),
+                downloaded_mb: 0.0,
+                total_mb,
+                speed_mb_s: 0.0,
+                disc_mb_s: 0.0,
+                pct_override: Some(0.0),
+                eta_override_secs: None,
+                phase: format!("Moving to {target_label}…"),
+                is_install: false,
+                is_verify: false,
+                is_move: true,
+                verify_saw_active: false,
+                verify_idle_polls: 0,
+                target_library: Some(target_path.clone()),
+                owner_account: None,
+                is_alt_account: false,
+                dispatched: true,
+                prev_bytes: 0,
+                prev_poll_t: self.last_poll_t,
+                saw_active_bytes: false,
+                probe_in_flight: false,
+                user_requested: true,
+            });
             if !cfg!(test) {
-                let tx = self.move_done_tx.clone();
+                let tx = self.move_prog_tx.clone();
                 let waker = Arc::clone(&self.worker_waker);
-                dispatch_move_install_folder(appid, target_path, move |res| {
-                    let _ = tx.send((appid, res));
+                dispatch_move_install_folder(appid, target_path, move |prog| {
+                    let _ = tx.send(prog);
                     if let Ok(g) = waker.lock() {
                         if let Some(w) = g.as_ref() {
                             w();
@@ -3325,7 +3379,7 @@ impl AppState {
                     }
                 });
             }
-            self.toast(format!("Moving {title} to {target_label}…"));
+            self.toast(format!("Moving {title} → {target_label} (native, no Steam)…"));
             return;
         }
         if drive.library_index.is_none() {
@@ -3406,6 +3460,9 @@ impl AppState {
             },
             is_install,
             is_verify: false,
+            is_move: false,
+            verify_saw_active: false,
+            verify_idle_polls: 0,
             target_library: target_library.clone(),
             owner_account: owner_account.clone(),
             is_alt_account,
@@ -7410,6 +7467,9 @@ impl AppState {
                             phase: "Updating…".into(),
                             is_install: dl.active_is_install,
                             is_verify: false,
+                            is_move: false,
+                            verify_saw_active: false,
+                            verify_idle_polls: 0,
                             target_library: None,
                             owner_account: None,
                             is_alt_account: false,
@@ -7463,10 +7523,22 @@ impl AppState {
                         }
                     }
 
-                    if !dl.cdp_active_for_app
+                    if front.is_verify {
+                        if dl.cdp_active_for_app || (dl.manifest.state_flags & (1024 | 512 | 256)) != 0
+                        {
+                            front.verify_saw_active = true;
+                            front.verify_idle_polls = 0;
+                        } else if front.verify_saw_active {
+                            front.verify_idle_polls = front.verify_idle_polls.saturating_add(1);
+                            if front.verify_idle_polls >= 5 {
+                                completed = true;
+                            }
+                        }
+                    } else if !front.is_move
+                        && !dl.cdp_active_for_app
                         && dl.manifest.installed_on_disk
                         && dl.manifest.state_flags == 4
-                        && (front.saw_active_bytes || (!front.is_install && !front.is_verify))
+                        && (front.saw_active_bytes || !front.is_install)
                         && dl.manifest.bytes_to_download <= dl.manifest.bytes_downloaded
                     {
                         completed = true;
@@ -7516,30 +7588,88 @@ impl AppState {
             }
         }
 
-        // 1d2. Drain async Move Install Folder completions
-        while let Ok((appid, res)) = self.move_done_rx.try_recv() {
-            let title = self
-                .moving_appid
-                .take()
-                .map(|(_, t)| t)
-                .unwrap_or_else(|| format!("App {appid}"));
+        // 1d2. Drain live native Move Install Folder progress + completion
+        while let Ok(prog) = self.move_prog_rx.try_recv() {
+            if let Some(job) = self
+                .download_queue
+                .iter_mut()
+                .find(|j| j.is_move && j.appid == prog.appid)
+            {
+                if prog.bytes_total > 0 {
+                    job.total_mb = (prog.bytes_total as f64 / 1_048_576.0) as f32;
+                    job.downloaded_mb = (prog.bytes_done as f64 / 1_048_576.0) as f32;
+                    let pct = (prog.bytes_done as f64 / prog.bytes_total as f64 * 100.0) as f32;
+                    job.pct_override = Some(pct.clamp(0.0, 100.0));
+                }
+                job.disc_mb_s = prog.speed_mb_s;
+                job.phase = prog.phase.clone();
+            }
+            if let Some(res) = prog.done {
+                if let Some(pos) = self
+                    .download_queue
+                    .iter()
+                    .position(|j| j.is_move && j.appid == prog.appid)
+                {
+                    self.download_queue.remove(pos);
+                }
+                let title = self
+                    .moving_appid
+                    .take()
+                    .map(|(_, t)| t)
+                    .unwrap_or_else(|| format!("App {}", prog.appid));
+                match res {
+                    Ok(lib) => {
+                        let mb = self
+                            .games
+                            .iter()
+                            .find(|g| g.appid == prog.appid)
+                            .map(|g| g.storage_gb * 1024.0)
+                            .unwrap_or(0.0);
+                        self.rehydrate_installed_game(prog.appid, mb);
+                        self.status_toast = Some((
+                            format!("Moved {title} → {}", lib.to_string_lossy()),
+                            t + 4.5,
+                        ));
+                    }
+                    Err(err) => {
+                        self.status_toast =
+                            Some((format!("Move failed for {title}: {err}"), t + 5.0));
+                    }
+                }
+            }
+            changed = true;
+        }
+
+        // 1d2b. Drain Steam Cloud sync completion (clears uploading spinner & refreshes diff)
+        while let Ok((appid, res)) = self.cloud_sync_rx.try_recv() {
+            if let Some(idx) = self.games.iter().position(|g| g.appid == appid) {
+                let g = self.games[idx].clone();
+                let uid = self.active_account().map(|a| a.account_id32);
+                let install_path = expand_tilde(&g.game_path);
+                let report = inspect_steam_cloud_and_saves(
+                    g.appid,
+                    uid,
+                    &install_path,
+                    &g.saves_path,
+                    g.is_native_linux,
+                );
+                self.games[idx].cloud_status = CloudStatus::from_raw(&report.state);
+                self.games[idx].cloud_detail = report.detail_note.clone();
+                if let Some(ref mut prompt) = self.cloud_diff_prompt {
+                    if prompt.appid == appid {
+                        prompt.uploading = false;
+                        prompt.diffs = inspect_cloud_file_diffs(
+                            appid,
+                            uid,
+                            &install_path,
+                            &g.saves_path,
+                        );
+                    }
+                }
+            }
             match res {
-                Ok(lib) => {
-                    let mb = self
-                        .games
-                        .iter()
-                        .find(|g| g.appid == appid)
-                        .map(|g| g.storage_gb * 1024.0)
-                        .unwrap_or(0.0);
-                    self.rehydrate_installed_game(appid, mb);
-                    self.status_toast = Some((
-                        format!("Moved {title} → {}", lib.to_string_lossy()),
-                        t + 4.5,
-                    ));
-                }
-                Err(err) => {
-                    self.status_toast = Some((format!("Move failed for {title}: {err}"), t + 5.0));
-                }
+                Ok(msg) => self.status_toast = Some((msg, t + 3.5)),
+                Err(err) => self.status_toast = Some((format!("Cloud sync failed: {err}"), t + 4.5)),
             }
             changed = true;
         }
@@ -7976,7 +8106,7 @@ impl AppState {
 
         if !cfg!(test) {
             if let Some(front) = self.download_queue.front_mut() {
-                if !self.downloads_paused {
+                if !self.downloads_paused && !front.is_move {
                     if !front.dispatched {
                         front.dispatched = true;
                         dispatch_real_download(

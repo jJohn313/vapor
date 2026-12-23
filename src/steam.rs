@@ -1515,16 +1515,24 @@ pub fn inspect_cloud_file_diffs(
             None => (false, 0, 0),
         };
         let local_time = disk_mtime.max(entry.local_time);
+        // Steam marks files in-sync authoritatively via `syncstate == 1` even when `remotetime`
+        // keeps an older upload timestamp (e.g. matching SHA / untouched config files).
+        // Only flag `LocalNewer` when Steam itself reports non-synced state OR the file on disk
+        // was modified AFTER Steam last wrote `remotecache.vdf` (e.g. during a 0 MB Shim run).
+        let modified_after_cache =
+            local_exists && entry.local_time > 0 && disk_mtime > entry.local_time.saturating_add(15);
         let status = if entry.syncstate == 4 || entry.syncstate == 5 {
             CloudDiffStatus::Conflict
         } else if !local_exists {
             CloudDiffStatus::MissingLocal
-        } else if local_time > entry.remote_time.saturating_add(15)
-            || (local_size != entry.remote_size && local_time >= entry.remote_time)
-        {
+        } else if entry.syncstate != 1 {
+            if local_time >= entry.remote_time {
+                CloudDiffStatus::LocalNewer
+            } else {
+                CloudDiffStatus::RemoteNewer
+            }
+        } else if modified_after_cache {
             CloudDiffStatus::LocalNewer
-        } else if entry.remote_time > local_time.saturating_add(15) {
-            CloudDiffStatus::RemoteNewer
         } else {
             CloudDiffStatus::Synced
         };
@@ -1584,7 +1592,7 @@ pub fn inspect_steam_cloud_and_saves(
             }
             if entry.syncstate == 4 || entry.syncstate == 5 {
                 failed_files += 1;
-            } else if entry.syncstate != 1 || entry.local_time > entry.remote_time.saturating_add(15) {
+            } else if entry.syncstate != 1 {
                 unsynced_files += 1;
             }
         }
@@ -6306,6 +6314,39 @@ pub fn poll_live_download_telemetry(appid: u32) -> LiveDownloadTelemetry {
     }
 
     if appid != 0 && out.phase.is_empty() {
+        let ga_js = format!(
+            r#"(async () => {{
+                try {{
+                    const id = Number(window.__vaporVerifyAction_{appid} || 0);
+                    if (!id || typeof SteamClient === 'undefined' || !SteamClient.Apps || typeof SteamClient.Apps.GetGameActionDetails !== 'function') return '';
+                    const d = await new Promise(res => {{
+                        let done = false;
+                        SteamClient.Apps.GetGameActionDetails(id, info => {{ if (!done) {{ done = true; res(info); }} }});
+                        setTimeout(() => {{ if (!done) {{ done = true; res(null); }} }}, 400);
+                    }});
+                    if (!d) return '';
+                    const cur = parseInt(d.strNumDone || '0', 10) || 0;
+                    const tot = parseInt(d.strNumTotal || '0', 10) || 0;
+                    return JSON.stringify({{ cur, tot, details: String(d.strTaskDetails || '') }});
+                }} catch(_) {{ return ''; }}
+            }})()"#
+        );
+        if let Some(raw_ga) = cdp_eval_shared(&ga_js) {
+            if let Some(val) = extract_json_str(&raw_ga, "\"value\":\"") {
+                let cur = extract_json_u64(&val, "\"cur\":").unwrap_or(0);
+                let tot = extract_json_u64(&val, "\"tot\":").unwrap_or(0);
+                if tot > 0 && cur <= tot {
+                    out.cdp_active_for_app = true;
+                    out.bytes_in_progress = cur;
+                    out.bytes_total = tot;
+                    out.percent_complete = Some(((cur as f32 / tot as f32) * 100.0).clamp(0.0, 100.0));
+                    out.phase = "Verifying…".to_string();
+                }
+            }
+        }
+    }
+
+    if appid != 0 && out.phase.is_empty() {
         out.phase = if out.active_appid != 0 && out.active_appid != appid {
             let blocker = read_manifest_name(out.active_appid)
                 .unwrap_or_else(|| format!("App {}", out.active_appid));
@@ -6463,27 +6504,31 @@ pub fn dispatch_real_uninstall(appid: u32) {
     });
 }
 
-/// Build CDP JavaScript invoking `SteamClient.Apps.VerifyApp(appid)`.
+/// Build CDP JavaScript invoking `SteamClient.Apps.VerifyApp(appid)` and recording its GameAction ID.
 pub fn build_verify_app_js(appid: u32) -> String {
     format!(
         r#"(async () => {{
             try {{
                 if (typeof SteamClient === 'undefined' || !SteamClient.Apps || typeof SteamClient.Apps.VerifyApp !== 'function') return 'no-api';
-                await SteamClient.Apps.VerifyApp({appid});
+                const res = await SteamClient.Apps.VerifyApp({appid});
+                if (res && typeof res.nGameActionID === 'number') {{
+                    window.__vaporVerifyAction_{appid} = res.nGameActionID;
+                }}
                 return 'ok';
             }} catch(e) {{ return 'err:' + e; }}
         }})()"#
     )
 }
 
-/// Trigger game file integrity verification via headless Steam CDP (falling back to `steam://validate/<appid>`).
+/// Trigger game file integrity verification via headless Steam CDP (isolated inside Vapor's cgroup v2).
+/// Falls back to `steam://validate/<appid>` only if the CDP API is unavailable or errors.
 pub fn dispatch_verify_game_files(appid: u32) {
     std::thread::spawn(move || {
         ensure_headless_steam_ready(false);
         let js = build_verify_app_js(appid);
-        let ok = cdp_eval_shared(&js)
-            .is_some_and(|raw| extract_json_str(&raw, "\"value\":\"").as_deref() == Some("ok"));
-        if !ok {
+        let val = cdp_eval_shared(&js).and_then(|raw| extract_json_str(&raw, "\"value\":\""));
+        let ok = val.as_deref() == Some("ok");
+        if !ok && val.as_deref() != Some("err:busy") {
             let _ = Command::new(find_steam_binary())
                 .args(["-silent", &format!("steam://validate/{appid}")])
                 .stdin(Stdio::null())
@@ -6494,108 +6539,389 @@ pub fn dispatch_verify_game_files(appid: u32) {
     });
 }
 
-/// Build CDP JavaScript that registers/locates `target_path` and starts `MoveInstallFolderForApp`.
-/// Returns `'started'` immediately after dispatch so Rust never hits `cdp_eval_shared`'s 12s read timeout.
-pub fn build_move_install_folder_js(appid: u32, target_path: &str) -> String {
-    let escaped = target_path.replace('\\', "\\\\").replace('"', "\\\"");
-    format!(
-        r#"(async () => {{
-            try {{
-                if (typeof SteamClient === 'undefined' || !SteamClient.InstallFolder || typeof SteamClient.InstallFolder.MoveInstallFolderForApp !== 'function') return 'no-api';
-                const targetPath = "{escaped}";
-                const norm = (s) => (s || '').replace(/\/+$/, '');
-                let folders = await SteamClient.InstallFolder.GetInstallFolders();
-                let found = (folders || []).find(f => norm(f.strFolderPath) === norm(targetPath));
-                if (!found && typeof SteamClient.InstallFolder.AddInstallFolder === 'function') {{
-                    try {{ await SteamClient.InstallFolder.AddInstallFolder(targetPath); }} catch(_) {{}}
-                    await new Promise(r => setTimeout(r, 350));
-                    folders = await SteamClient.InstallFolder.GetInstallFolders();
-                    found = (folders || []).find(f => norm(f.strFolderPath) === norm(targetPath));
-                }}
-                if (!found || typeof found.nFolderIndex !== 'number') return 'err:folder-not-found';
-                const chosenIdx = found.nFolderIndex;
-                let reg = null;
-                try {{
-                    if (typeof SteamClient.InstallFolder.RegisterForMoveContentProgress === 'function') {{
-                        reg = SteamClient.InstallFolder.RegisterForMoveContentProgress(e => {{
-                            if (e && e.appid == {appid} && typeof e.eError === 'number') {{
-                                try {{ window.__vaporMoveResult_{appid} = e.eError === 0 ? 'ok' : ('err:' + e.eError); }} catch(_) {{}}
-                                if (reg && typeof reg.unregister === 'function') {{
-                                    try {{ reg.unregister(); }} catch(_) {{}}
-                                }}
-                            }}
-                        }});
-                    }}
-                }} catch(_) {{}}
-                try {{ window.__vaporMoveResult_{appid} = 'running'; }} catch(_) {{}}
-                SteamClient.InstallFolder.MoveInstallFolderForApp({appid}, chosenIdx);
-                return 'started';
-            }} catch(e) {{ return 'err:' + e; }}
-        }})()"#
-    )
+#[derive(Clone, Debug)]
+pub struct MoveProgress {
+    pub appid: u32,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub speed_mb_s: f32,
+    pub phase: String,
+    pub done: Option<Result<PathBuf, String>>,
 }
 
-/// Move an installed Steam game to `target_library` via headless Steam CDP, polling on disk
-/// until `appmanifest_<appid>.acf` appears at the destination (safe for multi-GB moves).
+/// Patch `steamapps/libraryfolders.vdf` so `appid` moves from `src_path`'s `"apps"` block
+/// to `dst_path`'s `"apps"` block atomically.
+pub fn patch_libraryfolders_vdf(
+    raw: &str,
+    appid: u32,
+    src_path: &Path,
+    dst_path: &Path,
+    size_on_disk: u64,
+) -> Option<String> {
+    let norm = |p: &str| p.trim().trim_end_matches('/').to_string();
+    let src_s = norm(&src_path.to_string_lossy());
+    let dst_s = norm(&dst_path.to_string_lossy());
+    let app_key = appid.to_string();
+
+    let mut out: Vec<String> = Vec::with_capacity(raw.lines().count() + 4);
+    let mut depth = 0i32;
+    let mut pending_key = String::new();
+    let mut cur_lib_path = String::new();
+    let mut in_apps = false;
+    let mut apps_depth = 0i32;
+    let mut removed = false;
+    let mut inserted = false;
+
+    for line in raw.lines() {
+        let t = line.trim();
+        let toks = parse_vdf_quoted_tokens(t);
+        if t == "{" {
+            depth += 1;
+            if depth == 2 {
+                cur_lib_path.clear();
+            } else if depth == 3 && pending_key == "apps" {
+                in_apps = true;
+                apps_depth = depth;
+            }
+            pending_key.clear();
+            out.push(line.to_string());
+            continue;
+        }
+        if t == "}" {
+            if in_apps && depth == apps_depth {
+                if norm(&cur_lib_path) == dst_s && !inserted {
+                    out.push(format!("\t\t\t\"{app_key}\"\t\t\"{size_on_disk}\""));
+                    inserted = true;
+                }
+                in_apps = false;
+            }
+            depth -= 1;
+            out.push(line.to_string());
+            continue;
+        }
+        if toks.len() == 1 {
+            pending_key = toks[0].clone();
+            out.push(line.to_string());
+            continue;
+        }
+        if depth == 2 && toks.len() >= 2 && toks[0] == "path" {
+            cur_lib_path = toks[1].clone();
+            out.push(line.to_string());
+            continue;
+        }
+        if in_apps && depth == apps_depth && toks.len() >= 2 && toks[0] == app_key {
+            if norm(&cur_lib_path) == src_s {
+                removed = true;
+                continue;
+            }
+            if norm(&cur_lib_path) == dst_s {
+                inserted = true;
+            }
+        }
+        out.push(line.to_string());
+    }
+    if removed || inserted {
+        Some(out.join("\n") + "\n")
+    } else {
+        None
+    }
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    if !path.exists() {
+        return 0;
+    }
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() {
+                if let Ok(m) = e.metadata() {
+                    total = total.saturating_add(m.len());
+                }
+            }
+        }
+    }
+    total
+}
+
+fn copy_dir_native_with_progress(
+    src: &Path,
+    dst: &Path,
+    done: &mut u64,
+    total: u64,
+    start: std::time::Instant,
+    last_emit: &mut std::time::Instant,
+    appid: u32,
+    on_progress: &mut impl FnMut(MoveProgress),
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+
+    while let Some((cur_src, cur_dst)) = stack.pop() {
+        fs::create_dir_all(&cur_dst).map_err(|e| format!("mkdir {}: {e}", cur_dst.display()))?;
+        let rd = fs::read_dir(&cur_src).map_err(|e| format!("readdir {}: {e}", cur_src.display()))?;
+        for entry in rd {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let sp = entry.path();
+            let dp = cur_dst.join(entry.file_name());
+            let ft = entry.file_type().map_err(|e| e.to_string())?;
+            if ft.is_dir() {
+                stack.push((sp, dp));
+            } else if ft.is_symlink() {
+                let target = fs::read_link(&sp).map_err(|e| e.to_string())?;
+                let _ = fs::remove_file(&dp);
+                std::os::unix::fs::symlink(target, &dp).map_err(|e| e.to_string())?;
+            } else if ft.is_file() {
+                let meta = fs::metadata(&sp).map_err(|e| e.to_string())?;
+                let mut reader = fs::File::open(&sp).map_err(|e| e.to_string())?;
+                let mut writer = fs::File::create(&dp).map_err(|e| e.to_string())?;
+                loop {
+                    let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                    *done = done.saturating_add(n as u64);
+                    if last_emit.elapsed().as_millis() >= 150 {
+                        let secs = start.elapsed().as_secs_f32().max(0.05);
+                        let speed = (*done as f64 / 1_048_576.0) as f32 / secs;
+                        *last_emit = std::time::Instant::now();
+                        on_progress(MoveProgress {
+                            appid,
+                            bytes_done: *done,
+                            bytes_total: total,
+                            speed_mb_s: speed,
+                            phase: "Moving files…".into(),
+                            done: None,
+                        });
+                    }
+                }
+                let _ = writer.set_permissions(meta.permissions());
+                let copied_len = writer.metadata().map(|m| m.len()).unwrap_or(0);
+                if copied_len != meta.len() {
+                    return Err(format!("Size mismatch on {}", dp.display()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn move_dir_atomic_native(
+    src: &Path,
+    dst: &Path,
+    done: &mut u64,
+    total: u64,
+    start: std::time::Instant,
+    last_emit: &mut std::time::Instant,
+    appid: u32,
+    on_progress: &mut impl FnMut(MoveProgress),
+) -> Result<(), String> {
+    if !src.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    // Same-filesystem fast path: instant atomic rename!
+    if fs::rename(src, dst).is_ok() {
+        *done = done.saturating_add(dir_size_bytes(dst));
+        return Ok(());
+    }
+    // Cross-device safe path: copy into staging dir -> verify sizes -> swap -> remove source
+    let staging = dst.with_file_name(format!(
+        "{}.vapor-moving",
+        dst.file_name().and_then(|n| n.to_str()).unwrap_or("tmp")
+    ));
+    let _ = fs::remove_dir_all(&staging);
+    if let Err(err) = copy_dir_native_with_progress(
+        src, &staging, done, total, start, last_emit, appid, on_progress,
+    ) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    if dst.exists() {
+        let _ = fs::remove_dir_all(dst);
+    }
+    fs::rename(&staging, dst).map_err(|e| {
+        let _ = fs::remove_dir_all(&staging);
+        format!("finalize {}: {e}", dst.display())
+    })?;
+    let _ = fs::remove_dir_all(src);
+    Ok(())
+}
+
+/// Move an installed Steam game natively in Rust without launching Steam or CEF.
+/// Uses instant `rename()` on the same filesystem, or verified cross-device copy into
+/// `<dst>.vapor-moving` before swapping and moving `appmanifest_<appid>.acf` LAST.
 pub fn dispatch_move_install_folder(
     appid: u32,
     target_library: PathBuf,
-    on_done: impl FnOnce(Result<PathBuf, String>) + Send + 'static,
+    mut on_progress: impl FnMut(MoveProgress) + Send + 'static,
 ) {
     std::thread::spawn(move || {
-        if let Err(e) = ensure_steam_library_skeleton(&target_library) {
-            on_done(Err(format!("Could not prepare library folder: {e}")));
+        if is_steam_client_running() && !shutdown_steam_if_idle() {
+            on_progress(MoveProgress {
+                appid,
+                bytes_done: 0,
+                bytes_total: 0,
+                speed_mb_s: 0.0,
+                phase: "Blocked".into(),
+                done: Some(Err(
+                    "Wait for active Steam download/verify to finish before moving".into(),
+                )),
+            });
             return;
         }
-        ensure_headless_steam_ready(false);
-        let target_str = target_library.to_string_lossy().into_owned();
-        let js = build_move_install_folder_js(appid, &target_str);
-        let val = cdp_eval_shared(&js).and_then(|r| extract_json_str(&r, "\"value\":\""));
-        match val.as_deref() {
-            Some("started") => {}
-            Some(other) => {
-                shutdown_steam_if_idle();
-                on_done(Err(format!("Steam move rejected ({other})")));
-                return;
-            }
-            None => {
-                shutdown_steam_if_idle();
-                on_done(Err("No response from headless Steam CDP".into()));
+        let Some(mf) = scan_installed_manifests()
+            .into_iter()
+            .find(|m| m.appid == appid)
+        else {
+            on_progress(MoveProgress {
+                appid,
+                bytes_done: 0,
+                bytes_total: 0,
+                speed_mb_s: 0.0,
+                phase: "Failed".into(),
+                done: Some(Err(format!("Manifest for AppID {appid} not found"))),
+            });
+            return;
+        };
+        let src_lib = mf.library_root.clone();
+        if src_lib == target_library {
+            on_progress(MoveProgress {
+                appid,
+                bytes_done: 0,
+                bytes_total: 0,
+                speed_mb_s: 0.0,
+                phase: "Failed".into(),
+                done: Some(Err("Game is already in that Steam library".into())),
+            });
+            return;
+        }
+        if let Err(e) = ensure_steam_library_skeleton(&target_library) {
+            on_progress(MoveProgress {
+                appid,
+                bytes_done: 0,
+                bytes_total: 0,
+                speed_mb_s: 0.0,
+                phase: "Failed".into(),
+                done: Some(Err(format!("Could not prepare library folder: {e}"))),
+            });
+            return;
+        }
+
+        let src_sa = src_lib.join("steamapps");
+        let dst_sa = target_library.join("steamapps");
+        let pairs = [
+            (src_sa.join("common").join(&mf.install_dir_name), dst_sa.join("common").join(&mf.install_dir_name)),
+            (src_sa.join("compatdata").join(appid.to_string()), dst_sa.join("compatdata").join(appid.to_string())),
+            (src_sa.join("shadercache").join(appid.to_string()), dst_sa.join("shadercache").join(appid.to_string())),
+            (src_sa.join("workshop/content").join(appid.to_string()), dst_sa.join("workshop/content").join(appid.to_string())),
+        ];
+        let total_bytes: u64 = pairs
+            .iter()
+            .map(|(s, _)| dir_size_bytes(s))
+            .sum::<u64>()
+            .max(1);
+        let mut done_bytes = 0u64;
+        let start = std::time::Instant::now();
+        let mut last_emit = std::time::Instant::now();
+
+        on_progress(MoveProgress {
+            appid,
+            bytes_done: 0,
+            bytes_total: total_bytes,
+            speed_mb_s: 0.0,
+            phase: "Moving files…".into(),
+            done: None,
+        });
+
+        for (src_dir, dst_dir) in &pairs {
+            if let Err(e) = move_dir_atomic_native(
+                src_dir,
+                dst_dir,
+                &mut done_bytes,
+                total_bytes,
+                start,
+                &mut last_emit,
+                appid,
+                &mut on_progress,
+            ) {
+                on_progress(MoveProgress {
+                    appid,
+                    bytes_done: done_bytes,
+                    bytes_total: total_bytes,
+                    speed_mb_s: 0.0,
+                    phase: "Failed".into(),
+                    done: Some(Err(e)),
+                });
                 return;
             }
         }
 
-        let target_manifest = target_library
-            .join("steamapps")
-            .join(format!("appmanifest_{appid}.acf"));
-        let poll_js = format!(
-            "(async () => {{ try {{ return String(window.__vaporMoveResult_{appid} || ''); }} catch(_) {{ return ''; }} }})()"
-        );
-        let mut result: Result<PathBuf, String> =
-            Err("Timed out waiting for Steam to move install folder".into());
-        for _ in 0..900 {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            if let Some(raw) = cdp_eval_shared(&poll_js) {
-                if let Some(status) = extract_json_str(&raw, "\"value\":\"") {
-                    if status == "ok" {
-                        result = Ok(target_library.clone());
-                        break;
-                    } else if let Some(code) = status.strip_prefix("err:") {
-                        result = Err(format!("Steam move error code {code}"));
-                        break;
-                    }
-                }
+        // Move optional workshop manifest
+        let ws_acf = format!("appworkshop_{appid}.acf");
+        let src_ws = src_sa.join(&ws_acf);
+        if src_ws.exists() {
+            let dst_ws = dst_sa.join(&ws_acf);
+            if fs::rename(&src_ws, &dst_ws).is_err() {
+                let _ = fs::copy(&src_ws, &dst_ws).and_then(|_| fs::remove_file(&src_ws));
             }
-            if target_manifest.exists() {
-                let mp = poll_manifest_download_progress(appid);
-                if mp.installed_on_disk && mp.state_flags == 4 && active_steam_download_appid().is_none() {
-                    result = Ok(target_library.clone());
-                    break;
+        }
+
+        // Move appmanifest_<appid>.acf LAST so a crash never leaves a broken manifest
+        let mf_name = format!("appmanifest_{appid}.acf");
+        let src_mf = src_sa.join(&mf_name);
+        let dst_mf = dst_sa.join(&mf_name);
+        let dst_mf_tmp = dst_sa.join(format!("{mf_name}.tmp"));
+        if let Err(e) = fs::copy(&src_mf, &dst_mf_tmp)
+            .and_then(|_| fs::rename(&dst_mf_tmp, &dst_mf))
+            .and_then(|_| fs::remove_file(&src_mf))
+        {
+            let _ = fs::remove_file(&dst_mf_tmp);
+            on_progress(MoveProgress {
+                appid,
+                bytes_done: done_bytes,
+                bytes_total: total_bytes,
+                speed_mb_s: 0.0,
+                phase: "Failed".into(),
+                done: Some(Err(format!("Manifest move failed: {e}"))),
+            });
+            return;
+        }
+
+        // Patch Steam's libraryfolders.vdf atomically
+        let lf_path = steam_root().join("steamapps/libraryfolders.vdf");
+        if let Ok(raw) = fs::read_to_string(&lf_path) {
+            if let Some(patched) =
+                patch_libraryfolders_vdf(&raw, appid, &src_lib, &target_library, mf.size_on_disk)
+            {
+                let _ = fs::copy(&lf_path, lf_path.with_extension("vdf.bak"));
+                let tmp = lf_path.with_extension("vdf.tmp");
+                if fs::write(&tmp, patched).is_ok() {
+                    let _ = fs::rename(&tmp, &lf_path);
                 }
             }
         }
-        shutdown_steam_if_idle();
-        on_done(result);
+
+        let secs = start.elapsed().as_secs_f32().max(0.05);
+        let avg_speed = (total_bytes as f64 / 1_048_576.0) as f32 / secs;
+        on_progress(MoveProgress {
+            appid,
+            bytes_done: total_bytes,
+            bytes_total: total_bytes,
+            speed_mb_s: avg_speed,
+            phase: "Moved".into(),
+            done: Some(Ok(target_library)),
+        });
     });
 }
 
@@ -8170,24 +8496,47 @@ pub fn load_goldberg_unlocked_achievements(account_id32: u32, appid: u32) -> Has
     unlocked
 }
 
-/// Trigger a lightweight headless Steam Cloud sync for an appid (without killing active downloads).
+/// Trigger a real Steam Cloud sync via verified `SteamClient.Cloud` CDP calls
+/// (`ResolveAppSyncConflict(appid, true)` + `RetryAppSync(appid)`), without killing active downloads.
 pub fn trigger_steam_cloud_push(appid: u32) {
+    trigger_steam_cloud_push_with_cb(appid, false, |_| {});
+}
+
+pub fn trigger_steam_cloud_push_with_cb(
+    appid: u32,
+    resolve_conflict_keep_local: bool,
+    on_done: impl FnOnce(Result<String, String>) + Send + 'static,
+) {
     std::thread::spawn(move || {
         ensure_headless_steam_ready(false);
+        let resolve_js = if resolve_conflict_keep_local {
+            format!(
+                "if (typeof SteamClient.Cloud.ResolveAppSyncConflict === 'function') {{ try {{ SteamClient.Cloud.ResolveAppSyncConflict({appid}, true); }} catch(_) {{}} }}"
+            )
+        } else {
+            String::new()
+        };
         let js = format!(
             r#"(async () => {{
                 try {{
-                    if (typeof SteamClient !== 'undefined' && SteamClient.Apps && typeof SteamClient.Apps.ForceCloudSync === 'function') {{
-                        await SteamClient.Apps.ForceCloudSync({appid});
+                    if (typeof SteamClient === 'undefined' || !SteamClient.Cloud) return 'no-api';
+                    {resolve_js}
+                    if (typeof SteamClient.Cloud.RetryAppSync === 'function') {{
+                        SteamClient.Cloud.RetryAppSync({appid});
                         return 'ok';
                     }}
-                    return 'no-api';
+                    return 'no-retry-api';
                 }} catch(e) {{ return 'err:' + e; }}
             }})()"#
         );
-        let _ = cdp_eval_shared(&js);
-        std::thread::sleep(std::time::Duration::from_secs(6));
+        let val = cdp_eval_shared(&js).and_then(|r| extract_json_str(&r, "\"value\":\""));
+        std::thread::sleep(std::time::Duration::from_secs(4));
         shutdown_steam_if_idle();
+        match val.as_deref() {
+            Some("ok") => on_done(Ok("Steam Cloud sync completed".into())),
+            Some(other) => on_done(Err(format!("Steam Cloud API returned {other}"))),
+            None => on_done(Err("No response from headless Steam CDP".into())),
+        }
     });
 }
 

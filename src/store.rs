@@ -291,7 +291,7 @@ fn curl_get_text(url: &str, timeout_s: &str) -> Option<String> {
         .args([
             "-fsSL",
             "--connect-timeout",
-            "2",
+            "5",
             "--max-time",
             timeout_s,
             "-A",
@@ -631,7 +631,7 @@ pub fn fetch_store_frontpage() -> StoreFrontpage {
         Some(item)
     };
 
-    // Build Spotlights: pick up to 4 visually rich top specials / top sellers (skip hardware/bundles with missing desc)
+    // Build Spotlights: pick up to 4 visually rich top specials / top sellers (fallback even if short_desc is empty)
     let mut spot_seen: HashSet<u32> = HashSet::new();
     for &id in specials_ids.iter().chain(top_seller_ids.iter()) {
         if fp.spotlights.len() >= 4 {
@@ -643,6 +643,15 @@ pub fn fetch_store_frontpage() -> StoreFrontpage {
         if let Some(item) = resolve(id, None) {
             if !item.name.is_empty() && !item.short_desc.is_empty() {
                 fp.spotlights.push(item);
+            }
+        }
+    }
+    if fp.spotlights.is_empty() {
+        for &id in specials_ids.iter().chain(top_seller_ids.iter()).take(4) {
+            if let Some(item) = resolve(id, None) {
+                if !item.name.is_empty() {
+                    fp.spotlights.push(item);
+                }
             }
         }
     }
@@ -1252,7 +1261,10 @@ pub fn fetch_browse_items_batch(
         "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json={}",
         percent_encode(&input_json)
     );
-    let Some(raw) = curl_get_text(&url, "7") else {
+    let Some(raw) = curl_get_text(&url, "8").or_else(|| {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        curl_get_text(&url, "12")
+    }) else {
         return Vec::new();
     };
     parse_store_browse_items_json(&raw)
