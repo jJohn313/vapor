@@ -34,10 +34,11 @@ use crate::mod_manager::{
     ArchiveInstallOutcome, ArchivePreview, BisectModEntry, BisectModKey, BisectModKind,
     BisectModRole, BisectPhase, BisectSession, GameModLayout, ModRoot, default_label_for_path,
     delete_bisect_session, delete_managed_local_mod, ensure_thunderstore_cache_async,
-    install_mod_archive_selection, load_bisect_session, load_custom_mod_roots,
-    pick_directory_dialog, pick_mod_archive_dialog, prepare_mod_archive_preview,
-    resolve_game_mod_layout, save_bisect_session, save_custom_mod_roots, scan_game_local_mods,
-    toggle_managed_local_mod,
+    install_mod_archive_selection, load_baseline_mod_stems, load_bisect_session,
+    load_custom_mod_roots, pick_directory_dialog, pick_mod_archive_dialog,
+    prepare_mod_archive_preview, resolve_game_mod_layout, save_bisect_session,
+    save_custom_mod_roots, scan_game_local_mods, scan_local_mod_dependencies,
+    sync_baseline_mods_db_if_stale, toggle_managed_local_mod,
 };
 use crate::patch_chainer::{
     PatchChainerState, PatchStepStatus, PatchWorkerEvent, collect_patches_in_dir,
@@ -45,17 +46,18 @@ use crate::patch_chainer::{
     run_patch_chain, save_baseline_manifest,
 };
 use crate::steam::{
-    CachedStoreMeta, CloudStateRaw, CloudSyncReport, DOWNLOAD_REGIONS, GameDlcEntry,
+    CachedStoreMeta, CloudFileDiff, CloudStateRaw, CloudSyncReport, DOWNLOAD_REGIONS, GameDlcEntry,
     InstallDriveOption, LaunchContext, LiveDownloadTelemetry, LocalModEntry, NonSteamGame,
     OrphanBloatEntry, OwnedGameStub, ProtonInstallOutcome, ProtonReleaseInfo, ShortcutSyncOutcome,
     SteamAccount, SystemReadiness, UserGameOverride, WorkshopSyncEvent,
     acknowledge_steam_interstitials_and_check_active, any_account_owned_cache_stale, app_data_dir,
     apply_download_region_live_cdp, check_remote_updates_cached, delete_orphan_dir, detect_system_readiness,
-    discover_install_drives, discover_proton_runtimes, dispatch_real_download,
-    dispatch_real_game_launch, dispatch_real_uninstall, dispatch_toggle_dlc, download_region_name,
+    discover_install_drives, discover_proton_runtimes, dispatch_move_install_folder,
+    dispatch_real_download, dispatch_real_game_launch, dispatch_real_uninstall,
+    dispatch_toggle_dlc, dispatch_verify_game_files, download_region_name,
     ensure_steam_library_skeleton, fetch_latest_ge_proton_release, fetch_live_steam_telemetry,
     format_relative_timestamp, generate_non_steam_id, hide_non_steam_shortcut_id, home_dir,
-    inspect_install_binary_and_ac, inspect_steam_cloud_and_saves,
+    inspect_cloud_file_diffs, inspect_install_binary_and_ac, inspect_steam_cloud_and_saves,
     install_ge_proton_release_with_progress, install_workshop_mod_real, is_game_or_launcher_alive,
     is_proton_runtime_installed, launch_non_steam_game, launch_official_steam_add_account,
     launch_official_steam_login, launch_winetricks_in_prefix, list_game_executables,
@@ -322,6 +324,7 @@ pub struct DownloadJob {
     pub eta_override_secs: Option<u32>,
     pub phase: String,
     pub is_install: bool,
+    pub is_verify: bool,
     pub target_library: Option<PathBuf>,
     pub owner_account: Option<(String, u64)>,
     pub is_alt_account: bool,
@@ -513,6 +516,18 @@ pub struct InstallPrompt {
     pub install_mb: u32,
     pub drives: Vec<InstallDriveOption>,
     pub selected_drive_idx: usize,
+    pub is_move: bool,
+    pub current_library: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CloudDiffPrompt {
+    pub idx: usize,
+    pub appid: u32,
+    pub title: String,
+    pub primary_save_dir: String,
+    pub diffs: Vec<CloudFileDiff>,
+    pub uploading: bool,
 }
 
 pub struct TelemetryUpdate {
@@ -909,6 +924,8 @@ pub struct AppState {
     pub sgdb_api_key_input: TextEdit,
     pub uninstall_prompt: Option<UninstallPrompt>,
     pub install_prompt: Option<InstallPrompt>,
+    pub cloud_diff_prompt: Option<CloudDiffPrompt>,
+    pub moving_appid: Option<(u32, String)>,
     pub launch_wizard: Option<LaunchWizardState>,
     pub mod_archive_modal: Option<ModArchiveModalState>,
     pub patch_chainer: Option<PatchChainerState>,
@@ -1001,6 +1018,8 @@ pub struct AppState {
     pub session_rx: Receiver<SessionProbeResult>,
     pub dl_rx: Receiver<LiveDownloadTelemetry>,
     update_check_rx: Receiver<HashMap<u32, u64>>,
+    move_done_tx: Sender<(u32, Result<PathBuf, String>)>,
+    move_done_rx: Receiver<(u32, Result<PathBuf, String>)>,
     bloat_rx: Receiver<(u32, f32, f32)>,
     pub login_done_tx: Sender<()>,
     pub login_done_rx: Receiver<()>,
@@ -1030,6 +1049,7 @@ pub struct AppState {
 impl AppState {
     pub fn new() -> Self {
         sync_awacy_if_stale();
+        sync_baseline_mods_db_if_stale();
         ensure_thunderstore_cache_async();
         // Run independent startup probes concurrently instead of blocking frame 1 serially
         let (
@@ -1140,6 +1160,7 @@ impl AppState {
         let (session_tx, session_rx) = channel();
         let (dl_tx, dl_rx) = channel();
         let (update_check_tx, update_check_rx) = channel::<HashMap<u32, u64>>();
+        let (move_done_tx, move_done_rx) = channel::<(u32, Result<PathBuf, String>)>();
         let (login_done_tx, login_done_rx) = channel();
         let (quirks_tx, quirks_rx) = channel();
         let (mod_install_tx, mod_install_rx) = channel();
@@ -1250,6 +1271,8 @@ impl AppState {
             sgdb_api_key_input: TextEdit::new(""),
             uninstall_prompt: None,
             install_prompt: None,
+            cloud_diff_prompt: None,
+            moving_appid: None,
             launch_wizard: None,
             mod_archive_modal: None,
             patch_chainer: None,
@@ -1337,6 +1360,8 @@ impl AppState {
             session_rx,
             dl_rx,
             update_check_rx,
+            move_done_tx,
+            move_done_rx,
             bloat_rx,
             login_done_tx,
             login_done_rx,
@@ -1574,6 +1599,7 @@ impl AppState {
         self.launch_wizard = None;
         self.install_prompt = None;
         self.uninstall_prompt = None;
+        self.cloud_diff_prompt = None;
         self.account_modal_open = false;
         // Clear shared hero/logo ownership so Library art NEVER bleeds into Store views
         self.store.active_backdrop_appid = 0;
@@ -3088,7 +3114,170 @@ impl AppState {
             install_mb,
             drives,
             selected_drive_idx,
+            is_move: false,
+            current_library: None,
         });
+    }
+
+    pub fn open_move_folder_picker(&mut self, idx: usize) {
+        let Some(game) = self.games.get(idx) else {
+            return;
+        };
+        if !game.is_installed() || game.is_non_steam {
+            return;
+        }
+        if self.moving_appid.is_some() {
+            self.toast("Another move operation is already in progress".into());
+            return;
+        }
+        if self.active_session.as_ref().is_some_and(|s| s.appid == game.appid) {
+            self.toast("Stop the game before moving its install folder".into());
+            return;
+        }
+        if self.queue_position(game.appid).is_some() {
+            self.toast("Wait for active download/verify to finish before moving".into());
+            return;
+        }
+        let current_library = scan_installed_manifests()
+            .into_iter()
+            .find(|m| m.appid == game.appid)
+            .map(|m| m.library_root);
+        let drives = discover_install_drives();
+        let install_mb = (game.storage_gb * 1024.0).round().max(100.0) as u32;
+        let needed_gb = install_mb as f32 / 1024.0;
+        let selected_drive_idx = drives
+            .iter()
+            .position(|d| {
+                current_library
+                    .as_ref()
+                    .is_none_or(|cur| d.library_path != *cur)
+                    && d.free_gb >= needed_gb
+            })
+            .or_else(|| {
+                drives.iter().position(|d| {
+                    current_library
+                        .as_ref()
+                        .is_none_or(|cur| d.library_path != *cur)
+                })
+            })
+            .unwrap_or(0);
+        self.install_prompt = Some(InstallPrompt {
+            idx,
+            title: game.title.clone(),
+            install_mb,
+            drives,
+            selected_drive_idx,
+            is_move: true,
+            current_library,
+        });
+    }
+
+    pub fn verify_game_files(&mut self, idx: usize) {
+        let Some(game) = self.games.get(idx) else {
+            return;
+        };
+        if !game.is_installed() || game.is_non_steam {
+            return;
+        }
+        if self.offline_mode {
+            self.toast("Disable Offline Mode to verify game files with Steam".into());
+            return;
+        }
+        if self.active_session.as_ref().is_some_and(|s| s.appid == game.appid) {
+            self.toast("Close the game before verifying its files".into());
+            return;
+        }
+        if self.queue_position(game.appid).is_some() {
+            self.toast(format!("{} is already in the download queue", game.title));
+            return;
+        }
+        let appid = game.appid;
+        let title = game.title.clone();
+        let total_mb = (game.storage_gb * 1024.0).max(1.0);
+        let is_front = self.download_queue.is_empty();
+        self.download_queue.push_back(DownloadJob {
+            appid,
+            title: title.clone(),
+            downloaded_mb: 0.0,
+            total_mb,
+            speed_mb_s: 0.0,
+            disc_mb_s: 0.0,
+            pct_override: None,
+            eta_override_secs: None,
+            phase: "Verifying files…".into(),
+            is_install: false,
+            is_verify: true,
+            target_library: None,
+            owner_account: None,
+            is_alt_account: false,
+            dispatched: is_front && !self.downloads_paused,
+            prev_bytes: 0,
+            prev_poll_t: self.last_poll_t,
+            saw_active_bytes: false,
+            probe_in_flight: false,
+            user_requested: true,
+        });
+        if is_front && !self.downloads_paused && !cfg!(test) {
+            dispatch_verify_game_files(appid);
+        }
+        self.toast(format!("Verifying integrity of {title}…"));
+    }
+
+    pub fn open_cloud_diff_resolver(&mut self, idx: usize) {
+        let Some(game) = self.games.get(idx).cloned() else {
+            return;
+        };
+        let uid = self.active_account().map(|a| a.account_id32);
+        let install_path = expand_tilde(&game.game_path);
+        let report = inspect_steam_cloud_and_saves(
+            game.appid,
+            uid,
+            &install_path,
+            &game.saves_path,
+            game.is_native_linux,
+        );
+        self.games[idx].cloud_status = CloudStatus::from_raw(&report.state);
+        self.games[idx].cloud_detail = report.detail_note.clone();
+        let diffs = inspect_cloud_file_diffs(game.appid, uid, &install_path, &game.saves_path);
+        self.cloud_diff_prompt = Some(CloudDiffPrompt {
+            idx,
+            appid: game.appid,
+            title: game.title,
+            primary_save_dir: report.primary_save_dir,
+            diffs,
+            uploading: false,
+        });
+    }
+
+    pub fn upload_cloud_diff_saves(&mut self) {
+        let Some(prompt) = self.cloud_diff_prompt.as_mut() else {
+            return;
+        };
+        let appid = prompt.appid;
+        let title = prompt.title.clone();
+        prompt.uploading = true;
+        if !cfg!(test) {
+            trigger_steam_cloud_push(appid);
+        }
+        self.toast(format!(
+            "Uploading {title} saves to Steam Cloud via headless Steam…"
+        ));
+    }
+
+    pub fn snapshot_cloud_diff_saves(&mut self) {
+        let Some(prompt) = self.cloud_diff_prompt.clone() else {
+            return;
+        };
+        let dir = expand_tilde(&prompt.primary_save_dir);
+        match snapshot_save_directory(prompt.appid, &prompt.title, &dir) {
+            Ok(arc) => self.toast(format!(
+                "Snapshot saved → {}",
+                arc.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("archive.tar.gz")
+            )),
+            Err(e) => self.toast(format!("Snapshot failed: {e}")),
+        }
     }
 
     pub fn confirm_install_from_picker(&mut self) {
@@ -3096,9 +3285,49 @@ impl AppState {
             return;
         };
         let Some(drive) = prompt.drives.get(prompt.selected_drive_idx) else {
-            self.enqueue_download_inner(prompt.idx, None);
+            if !prompt.is_move {
+                self.enqueue_download_inner(prompt.idx, None);
+            }
             return;
         };
+        if prompt.is_move {
+            if prompt
+                .current_library
+                .as_ref()
+                .is_some_and(|cur| *cur == drive.library_path)
+            {
+                self.toast("Choose a different library folder to move the game".into());
+                return;
+            }
+            let Some(game) = self.games.get(prompt.idx) else {
+                return;
+            };
+            let appid = game.appid;
+            let title = prompt.title.clone();
+            let target_label = drive.label.clone();
+            let target_path = drive.library_path.clone();
+            if drive.library_index.is_none() {
+                if let Err(err) = ensure_steam_library_skeleton(&target_path) {
+                    self.toast(format!("Library creation failed: {err}"));
+                    return;
+                }
+            }
+            self.moving_appid = Some((appid, title.clone()));
+            if !cfg!(test) {
+                let tx = self.move_done_tx.clone();
+                let waker = Arc::clone(&self.worker_waker);
+                dispatch_move_install_folder(appid, target_path, move |res| {
+                    let _ = tx.send((appid, res));
+                    if let Ok(g) = waker.lock() {
+                        if let Some(w) = g.as_ref() {
+                            w();
+                        }
+                    }
+                });
+            }
+            self.toast(format!("Moving {title} to {target_label}…"));
+            return;
+        }
         if drive.library_index.is_none() {
             if let Err(err) = ensure_steam_library_skeleton(&drive.library_path) {
                 self.toast(format!("Library creation failed: {err}"));
@@ -3176,6 +3405,7 @@ impl AppState {
                 _ => "Starting Steam…".into(),
             },
             is_install,
+            is_verify: false,
             target_library: target_library.clone(),
             owner_account: owner_account.clone(),
             is_alt_account,
@@ -4062,6 +4292,7 @@ impl AppState {
                     root_label: m.root_label.clone(),
                     initially_enabled: true,
                     suggested_pin: false,
+                    pin_reason: None,
                     role: BisectModRole::ActiveHalf,
                 });
             }
@@ -4079,6 +4310,7 @@ impl AppState {
                     root_label: "Workshop".into(),
                     initially_enabled: true,
                     suggested_pin: false,
+                    pin_reason: None,
                     role: BisectModRole::ActiveHalf,
                 });
             }
@@ -4088,7 +4320,26 @@ impl AppState {
             return;
         }
 
-        self.active_bisect = Some(BisectSession::new_setup(appid, entries));
+        let game_path = expand_tilde(&game.game_path);
+        let legacy_ov = self.overrides.get(&appid).and_then(|o| o.mods_dir.as_deref());
+        let custom = self
+            .custom_mod_roots
+            .get(&appid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mod_roots: Vec<PathBuf> = resolve_game_mod_layout(appid, &game_path, legacy_ov, custom)
+            .roots
+            .into_iter()
+            .map(|r| r.abs_path)
+            .collect();
+        let baseline_db = load_baseline_mod_stems(appid);
+        let local_deps = scan_local_mod_dependencies(&game_path, &mod_roots);
+        self.active_bisect = Some(BisectSession::new_setup_with_deps(
+            appid,
+            entries,
+            &baseline_db,
+            &local_deps,
+        ));
         self.mod_bisector_search = TextEdit::new("");
         self.mod_bisector_pinned_only = false;
         self.reset_bisector_scroll();
@@ -7158,6 +7409,7 @@ impl AppState {
                             eta_override_secs: None,
                             phase: "Updating…".into(),
                             is_install: dl.active_is_install,
+                            is_verify: false,
                             target_library: None,
                             owner_account: None,
                             is_alt_account: false,
@@ -7214,7 +7466,7 @@ impl AppState {
                     if !dl.cdp_active_for_app
                         && dl.manifest.installed_on_disk
                         && dl.manifest.state_flags == 4
-                        && (front.saw_active_bytes || !front.is_install)
+                        && (front.saw_active_bytes || (!front.is_install && !front.is_verify))
                         && dl.manifest.bytes_to_download <= dl.manifest.bytes_downloaded
                     {
                         completed = true;
@@ -7228,12 +7480,16 @@ impl AppState {
                 if let Some(next) = self.download_queue.front_mut() {
                     if !next.dispatched {
                         next.dispatched = true;
-                        dispatch_real_download(
-                            next.appid,
-                            next.is_install,
-                            next.target_library.clone(),
-                            next.owner_account.clone(),
-                        );
+                        if next.is_verify {
+                            dispatch_verify_game_files(next.appid);
+                        } else {
+                            dispatch_real_download(
+                                next.appid,
+                                next.is_install,
+                                next.target_library.clone(),
+                                next.owner_account.clone(),
+                            );
+                        }
                     }
                 } else if self.active_session.is_none() {
                     let restore_primary = if done.is_alt_account {
@@ -7250,12 +7506,45 @@ impl AppState {
                         }
                     });
                 }
-                self.status_toast = Some((format!("{} ready to play", done.title), t + 3.5));
+                let toast_msg = if done.is_verify {
+                    format!("{} — integrity verified", done.title)
+                } else {
+                    format!("{} ready to play", done.title)
+                };
+                self.status_toast = Some((toast_msg, t + 3.5));
                 changed = true;
             }
         }
 
-        // 1d2. Drain out-of-band remote buildid update checks (no Steam client required)
+        // 1d2. Drain async Move Install Folder completions
+        while let Ok((appid, res)) = self.move_done_rx.try_recv() {
+            let title = self
+                .moving_appid
+                .take()
+                .map(|(_, t)| t)
+                .unwrap_or_else(|| format!("App {appid}"));
+            match res {
+                Ok(lib) => {
+                    let mb = self
+                        .games
+                        .iter()
+                        .find(|g| g.appid == appid)
+                        .map(|g| g.storage_gb * 1024.0)
+                        .unwrap_or(0.0);
+                    self.rehydrate_installed_game(appid, mb);
+                    self.status_toast = Some((
+                        format!("Moved {title} → {}", lib.to_string_lossy()),
+                        t + 4.5,
+                    ));
+                }
+                Err(err) => {
+                    self.status_toast = Some((format!("Move failed for {title}: {err}"), t + 5.0));
+                }
+            }
+            changed = true;
+        }
+
+        // 1d3. Drain out-of-band remote buildid update checks (no Steam client required)
         while let Ok(updates) = self.update_check_rx.try_recv() {
             let mut found = 0usize;
             for g in &mut self.games {

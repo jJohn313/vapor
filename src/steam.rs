@@ -121,6 +121,38 @@ pub enum CloudStateRaw {
     Failed(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CloudDiffStatus {
+    Conflict,
+    LocalNewer,
+    RemoteNewer,
+    MissingLocal,
+    Synced,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteCacheEntry {
+    pub rel_path: String,
+    pub root_id: u32,
+    pub syncstate: u32,
+    pub local_time: u64,
+    pub remote_time: u64,
+    pub remote_size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudFileDiff {
+    pub rel_path: String,
+    pub local_path: PathBuf,
+    pub root_id: u32,
+    pub syncstate: u32,
+    pub local_time: u64,
+    pub remote_time: u64,
+    pub local_size: u64,
+    pub remote_size: u64,
+    pub status: CloudDiffStatus,
+}
+
 #[derive(Clone, Debug)]
 pub struct CloudSyncReport {
     pub state: CloudStateRaw,
@@ -1367,6 +1399,160 @@ pub fn inspect_install_binary_and_ac(
 /// Reads `~/.local/share/Steam/userdata/<uid>/<appid>/remotecache.vdf` AND recent lines
 /// of `~/.local/share/Steam/logs/cloud_log.txt` to report:
 /// 1. Real cloud sync status (`Synced`, `LocalOnly`, or `Failed(...)`)
+fn resolve_cloud_root_path(
+    root_id: u32,
+    rel: &str,
+    user_app_dir: &Path,
+    install_path: &Path,
+    saves_path: &str,
+) -> PathBuf {
+    let pfx_user = PathBuf::from(saves_path).join("drive_c/users/steamuser");
+    match root_id {
+        0 => user_app_dir.join("remote").join(rel),
+        1 => install_path.join(rel),
+        2 => pfx_user.join("Documents").join(rel),
+        4 => pfx_user.join("AppData/Roaming").join(rel),
+        5 | 12 => pfx_user.join("AppData/Local").join(rel),
+        9 => pfx_user.join("AppData/LocalLow").join(rel),
+        _ => PathBuf::from(saves_path).join(rel),
+    }
+}
+
+/// Parse all file entries from a Steam Cloud `remotecache.vdf`.
+pub fn parse_remotecache_entries(raw: &str) -> Vec<RemoteCacheEntry> {
+    let mut entries = Vec::new();
+    let mut cur_file: Option<String> = None;
+    let mut cur_root: u32 = 0;
+    let mut cur_syncstate: u32 = 1;
+    let mut cur_local: u64 = 0;
+    let mut cur_remote: u64 = 0;
+    let mut cur_size: u64 = 0;
+    let mut depth = 0i32;
+
+    for line in raw.lines() {
+        let t = line.trim();
+        if t == "{" {
+            depth += 1;
+            continue;
+        }
+        if t == "}" {
+            if depth == 2 {
+                if let Some(rel_path) = cur_file.take() {
+                    entries.push(RemoteCacheEntry {
+                        rel_path,
+                        root_id: cur_root,
+                        syncstate: cur_syncstate,
+                        local_time: cur_local,
+                        remote_time: cur_remote,
+                        remote_size: cur_size,
+                    });
+                }
+                cur_root = 0;
+                cur_syncstate = 1;
+                cur_local = 0;
+                cur_remote = 0;
+                cur_size = 0;
+            }
+            depth -= 1;
+            continue;
+        }
+        let tokens = parse_vdf_quoted_tokens(t);
+        if depth == 1 && tokens.len() == 1 {
+            let k = &tokens[0];
+            if k != "ChangeNumber" && k != "OSType" && k != "AppID" {
+                cur_file = Some(k.clone());
+            }
+        } else if depth == 2 && tokens.len() >= 2 {
+            match tokens[0].as_str() {
+                "root" => cur_root = tokens[1].parse().unwrap_or(0),
+                "syncstate" => cur_syncstate = tokens[1].parse().unwrap_or(1),
+                "localtime" => cur_local = tokens[1].parse().unwrap_or(0),
+                "remotetime" => cur_remote = tokens[1].parse().unwrap_or(0),
+                "size" => cur_size = tokens[1].parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    entries
+}
+
+/// Compare every file tracked in `remotecache.vdf` against its local on-disk size/mtime.
+pub fn inspect_cloud_file_diffs(
+    appid: u32,
+    account_id32: Option<u32>,
+    install_path: &Path,
+    saves_path: &str,
+) -> Vec<CloudFileDiff> {
+    let uid = account_id32.unwrap_or(0);
+    let user_app_dir = steam_root()
+        .join("userdata")
+        .join(uid.to_string())
+        .join(appid.to_string());
+    let remotecache_path = user_app_dir.join("remotecache.vdf");
+    let Ok(raw) = fs::read_to_string(&remotecache_path) else {
+        return Vec::new();
+    };
+    let mut diffs = Vec::new();
+    for entry in parse_remotecache_entries(&raw) {
+        let local_path = resolve_cloud_root_path(
+            entry.root_id,
+            &entry.rel_path,
+            &user_app_dir,
+            install_path,
+            saves_path,
+        );
+        let meta = fs::metadata(&local_path).ok();
+        let (local_exists, local_size, disk_mtime) = match meta {
+            Some(m) => {
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                (true, m.len(), mtime)
+            }
+            None => (false, 0, 0),
+        };
+        let local_time = disk_mtime.max(entry.local_time);
+        let status = if entry.syncstate == 4 || entry.syncstate == 5 {
+            CloudDiffStatus::Conflict
+        } else if !local_exists {
+            CloudDiffStatus::MissingLocal
+        } else if local_time > entry.remote_time.saturating_add(15)
+            || (local_size != entry.remote_size && local_time >= entry.remote_time)
+        {
+            CloudDiffStatus::LocalNewer
+        } else if entry.remote_time > local_time.saturating_add(15) {
+            CloudDiffStatus::RemoteNewer
+        } else {
+            CloudDiffStatus::Synced
+        };
+        diffs.push(CloudFileDiff {
+            rel_path: entry.rel_path,
+            local_path,
+            root_id: entry.root_id,
+            syncstate: entry.syncstate,
+            local_time,
+            remote_time: entry.remote_time,
+            local_size,
+            remote_size: entry.remote_size,
+            status,
+        });
+    }
+    diffs.sort_by_key(|d| {
+        let rank = match d.status {
+            CloudDiffStatus::Conflict => 0u8,
+            CloudDiffStatus::LocalNewer => 1,
+            CloudDiffStatus::RemoteNewer => 2,
+            CloudDiffStatus::MissingLocal => 3,
+            CloudDiffStatus::Synced => 4,
+        };
+        (rank, d.rel_path.clone())
+    });
+    diffs
+}
+
 /// 2. Whether uninstalling the game will wipe local saves (inside Proton prefix or game dir)
 /// 3. Exact local save directory path so the user can back it up before uninstalling.
 pub fn inspect_steam_cloud_and_saves(
@@ -1390,55 +1576,16 @@ pub fn inspect_steam_cloud_and_saves(
     let mut first_rel_path: Option<(u32, String)> = None;
 
     if let Ok(raw) = fs::read_to_string(&remotecache_path) {
-        let mut cur_file: Option<String> = None;
-        let mut cur_root: u32 = 0;
-        let mut cur_syncstate: u32 = 1;
-        let mut cur_local: u64 = 0;
-        let mut cur_remote: u64 = 0;
-        let mut depth = 0i32;
-
-        for line in raw.lines() {
-            let t = line.trim();
-            if t == "{" {
-                depth += 1;
-                continue;
+        for entry in parse_remotecache_entries(&raw) {
+            save_files += 1;
+            roots_seen.insert(entry.root_id);
+            if first_rel_path.is_none() {
+                first_rel_path = Some((entry.root_id, entry.rel_path));
             }
-            if t == "}" {
-                if depth == 2 {
-                    if let Some(fname) = cur_file.take() {
-                        save_files += 1;
-                        roots_seen.insert(cur_root);
-                        if first_rel_path.is_none() {
-                            first_rel_path = Some((cur_root, fname));
-                        }
-                        if cur_syncstate == 4 || cur_syncstate == 5 {
-                            failed_files += 1;
-                        } else if cur_syncstate != 1 || cur_local > cur_remote.saturating_add(15) {
-                            unsynced_files += 1;
-                        }
-                    }
-                    cur_root = 0;
-                    cur_syncstate = 1;
-                    cur_local = 0;
-                    cur_remote = 0;
-                }
-                depth -= 1;
-                continue;
-            }
-            let tokens = parse_vdf_quoted_tokens(t);
-            if depth == 1 && tokens.len() == 1 {
-                let k = &tokens[0];
-                if k != "ChangeNumber" && k != "OSType" && k != "AppID" {
-                    cur_file = Some(k.clone());
-                }
-            } else if depth == 2 && tokens.len() >= 2 {
-                match tokens[0].as_str() {
-                    "root" => cur_root = tokens[1].parse().unwrap_or(0),
-                    "syncstate" => cur_syncstate = tokens[1].parse().unwrap_or(1),
-                    "localtime" => cur_local = tokens[1].parse().unwrap_or(0),
-                    "remotetime" => cur_remote = tokens[1].parse().unwrap_or(0),
-                    _ => {}
-                }
+            if entry.syncstate == 4 || entry.syncstate == 5 {
+                failed_files += 1;
+            } else if entry.syncstate != 1 || entry.local_time > entry.remote_time.saturating_add(15) {
+                unsynced_files += 1;
             }
         }
     }
@@ -1452,16 +1599,8 @@ pub fn inspect_steam_cloud_and_saves(
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let pfx_user = PathBuf::from(saves_path).join("drive_c/users/steamuser");
-        let resolved = match root_id {
-            0 => user_app_dir.join("remote").join(&rel_dir),
-            1 => install_path.join(&rel_dir),
-            2 => pfx_user.join("Documents").join(&rel_dir),
-            4 => pfx_user.join("AppData/Roaming").join(&rel_dir),
-            5 | 12 => pfx_user.join("AppData/Local").join(&rel_dir),
-            9 => pfx_user.join("AppData/LocalLow").join(&rel_dir),
-            _ => PathBuf::from(saves_path),
-        };
+        let resolved =
+            resolve_cloud_root_path(root_id, &rel_dir, &user_app_dir, install_path, saves_path);
         if resolved.exists() {
             resolved.to_string_lossy().into_owned()
         } else {
@@ -6324,6 +6463,142 @@ pub fn dispatch_real_uninstall(appid: u32) {
     });
 }
 
+/// Build CDP JavaScript invoking `SteamClient.Apps.VerifyApp(appid)`.
+pub fn build_verify_app_js(appid: u32) -> String {
+    format!(
+        r#"(async () => {{
+            try {{
+                if (typeof SteamClient === 'undefined' || !SteamClient.Apps || typeof SteamClient.Apps.VerifyApp !== 'function') return 'no-api';
+                await SteamClient.Apps.VerifyApp({appid});
+                return 'ok';
+            }} catch(e) {{ return 'err:' + e; }}
+        }})()"#
+    )
+}
+
+/// Trigger game file integrity verification via headless Steam CDP (falling back to `steam://validate/<appid>`).
+pub fn dispatch_verify_game_files(appid: u32) {
+    std::thread::spawn(move || {
+        ensure_headless_steam_ready(false);
+        let js = build_verify_app_js(appid);
+        let ok = cdp_eval_shared(&js)
+            .is_some_and(|raw| extract_json_str(&raw, "\"value\":\"").as_deref() == Some("ok"));
+        if !ok {
+            let _ = Command::new(find_steam_binary())
+                .args(["-silent", &format!("steam://validate/{appid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+    });
+}
+
+/// Build CDP JavaScript that registers/locates `target_path` and starts `MoveInstallFolderForApp`.
+/// Returns `'started'` immediately after dispatch so Rust never hits `cdp_eval_shared`'s 12s read timeout.
+pub fn build_move_install_folder_js(appid: u32, target_path: &str) -> String {
+    let escaped = target_path.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        r#"(async () => {{
+            try {{
+                if (typeof SteamClient === 'undefined' || !SteamClient.InstallFolder || typeof SteamClient.InstallFolder.MoveInstallFolderForApp !== 'function') return 'no-api';
+                const targetPath = "{escaped}";
+                const norm = (s) => (s || '').replace(/\/+$/, '');
+                let folders = await SteamClient.InstallFolder.GetInstallFolders();
+                let found = (folders || []).find(f => norm(f.strFolderPath) === norm(targetPath));
+                if (!found && typeof SteamClient.InstallFolder.AddInstallFolder === 'function') {{
+                    try {{ await SteamClient.InstallFolder.AddInstallFolder(targetPath); }} catch(_) {{}}
+                    await new Promise(r => setTimeout(r, 350));
+                    folders = await SteamClient.InstallFolder.GetInstallFolders();
+                    found = (folders || []).find(f => norm(f.strFolderPath) === norm(targetPath));
+                }}
+                if (!found || typeof found.nFolderIndex !== 'number') return 'err:folder-not-found';
+                const chosenIdx = found.nFolderIndex;
+                let reg = null;
+                try {{
+                    if (typeof SteamClient.InstallFolder.RegisterForMoveContentProgress === 'function') {{
+                        reg = SteamClient.InstallFolder.RegisterForMoveContentProgress(e => {{
+                            if (e && e.appid == {appid} && typeof e.eError === 'number') {{
+                                try {{ window.__vaporMoveResult_{appid} = e.eError === 0 ? 'ok' : ('err:' + e.eError); }} catch(_) {{}}
+                                if (reg && typeof reg.unregister === 'function') {{
+                                    try {{ reg.unregister(); }} catch(_) {{}}
+                                }}
+                            }}
+                        }});
+                    }}
+                }} catch(_) {{}}
+                try {{ window.__vaporMoveResult_{appid} = 'running'; }} catch(_) {{}}
+                SteamClient.InstallFolder.MoveInstallFolderForApp({appid}, chosenIdx);
+                return 'started';
+            }} catch(e) {{ return 'err:' + e; }}
+        }})()"#
+    )
+}
+
+/// Move an installed Steam game to `target_library` via headless Steam CDP, polling on disk
+/// until `appmanifest_<appid>.acf` appears at the destination (safe for multi-GB moves).
+pub fn dispatch_move_install_folder(
+    appid: u32,
+    target_library: PathBuf,
+    on_done: impl FnOnce(Result<PathBuf, String>) + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        if let Err(e) = ensure_steam_library_skeleton(&target_library) {
+            on_done(Err(format!("Could not prepare library folder: {e}")));
+            return;
+        }
+        ensure_headless_steam_ready(false);
+        let target_str = target_library.to_string_lossy().into_owned();
+        let js = build_move_install_folder_js(appid, &target_str);
+        let val = cdp_eval_shared(&js).and_then(|r| extract_json_str(&r, "\"value\":\""));
+        match val.as_deref() {
+            Some("started") => {}
+            Some(other) => {
+                shutdown_steam_if_idle();
+                on_done(Err(format!("Steam move rejected ({other})")));
+                return;
+            }
+            None => {
+                shutdown_steam_if_idle();
+                on_done(Err("No response from headless Steam CDP".into()));
+                return;
+            }
+        }
+
+        let target_manifest = target_library
+            .join("steamapps")
+            .join(format!("appmanifest_{appid}.acf"));
+        let poll_js = format!(
+            "(async () => {{ try {{ return String(window.__vaporMoveResult_{appid} || ''); }} catch(_) {{ return ''; }} }})()"
+        );
+        let mut result: Result<PathBuf, String> =
+            Err("Timed out waiting for Steam to move install folder".into());
+        for _ in 0..900 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if let Some(raw) = cdp_eval_shared(&poll_js) {
+                if let Some(status) = extract_json_str(&raw, "\"value\":\"") {
+                    if status == "ok" {
+                        result = Ok(target_library.clone());
+                        break;
+                    } else if let Some(code) = status.strip_prefix("err:") {
+                        result = Err(format!("Steam move error code {code}"));
+                        break;
+                    }
+                }
+            }
+            if target_manifest.exists() {
+                let mp = poll_manifest_download_progress(appid);
+                if mp.installed_on_disk && mp.state_flags == 4 && active_steam_download_appid().is_none() {
+                    result = Ok(target_library.clone());
+                    break;
+                }
+            }
+        }
+        shutdown_steam_if_idle();
+        on_done(result);
+    });
+}
+
 /// Locate the Steam Workshop content directory for `appid` across all mounted Steam libraries.
 pub fn find_workshop_dir(appid: u32) -> Option<PathBuf> {
     for lib in discover_library_folders() {
@@ -7895,25 +8170,25 @@ pub fn load_goldberg_unlocked_achievements(account_id32: u32, appid: u32) -> Has
     unlocked
 }
 
-/// Trigger a lightweight headless Steam Cloud sync for an appid after a 0 MB Shim session.
+/// Trigger a lightweight headless Steam Cloud sync for an appid (without killing active downloads).
 pub fn trigger_steam_cloud_push(appid: u32) {
-    let steam_bin = find_steam_binary();
-    let _ = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(format!(
-            "steam_flags='-silent -nofriendsui -nochatui -noverifyfiles -cef-disable-gpu -cef-disable-gpu-compositing -cef-in-process-gpu'; \
-             if ! pgrep -x steam >/dev/null 2>&1; then \
-               '{steam_bin}' $steam_flags >/dev/null 2>&1 & \
-               sleep 10; \
-               '{steam_bin}' -shutdown >/dev/null 2>&1; \
-             else \
-               '{steam_bin}' steam://validate/{appid} >/dev/null 2>&1; \
-             fi"
-        ))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    std::thread::spawn(move || {
+        ensure_headless_steam_ready(false);
+        let js = format!(
+            r#"(async () => {{
+                try {{
+                    if (typeof SteamClient !== 'undefined' && SteamClient.Apps && typeof SteamClient.Apps.ForceCloudSync === 'function') {{
+                        await SteamClient.Apps.ForceCloudSync({appid});
+                        return 'ok';
+                    }}
+                    return 'no-api';
+                }} catch(e) {{ return 'err:' + e; }}
+            }})()"#
+        );
+        let _ = cdp_eval_shared(&js);
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        shutdown_steam_if_idle();
+    });
 }
 
 /// Owned DLC entry attached to a base game in Tier 2 Overview.

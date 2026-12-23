@@ -2095,7 +2095,337 @@ pub struct BisectModEntry {
     pub root_lower: String,
     pub initially_enabled: bool,
     pub suggested_pin: bool,
+    pub pin_reason: Option<String>,
     pub role: BisectModRole,
+}
+
+const EMBEDDED_BASELINE_MODS_JSON: &str = include_str!("../assets/baseline_mods.json");
+
+fn baseline_mods_cache_path() -> PathBuf {
+    app_cache_dir().join("baseline_mods.json")
+}
+
+/// Sync the compact static `baseline_mods.json` index weekly (7-day TTL) into `~/.cache/vapor/`.
+pub fn sync_baseline_mods_db_if_stale() {
+    let cache = baseline_mods_cache_path();
+    if let Ok(meta) = fs::metadata(&cache) {
+        if let Ok(age) = meta.modified().and_then(|t| t.elapsed().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::Other, "clock")
+        })) {
+            if age < Duration::from_secs(7 * 86_400) {
+                return;
+            }
+        }
+    }
+    let _ = std::thread::Builder::new()
+        .name("vapor-baseline-mods".into())
+        .spawn(move || {
+            let Ok(out) = Command::new("curl")
+                .args([
+                    "-fsSL",
+                    "--connect-timeout",
+                    "4",
+                    "--max-time",
+                    "10",
+                    "https://raw.githubusercontent.com/jJohn313/vapor/main/assets/baseline_mods.json",
+                ])
+                .stderr(std::process::Stdio::null())
+                .output()
+            else {
+                return;
+            };
+            if !out.status.success() {
+                return;
+            }
+            let body = String::from_utf8_lossy(&out.stdout);
+            if body.contains("\"_global\"") && body.len() > 32 && body.len() < 256 * 1024 {
+                if let Some(parent) = cache.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let tmp = cache.with_extension("json.tmp");
+                if fs::write(&tmp, body.as_bytes()).is_ok() {
+                    let _ = fs::rename(&tmp, &cache);
+                }
+            }
+        });
+}
+
+fn extract_json_string_array(json: &str, key: &str) -> Vec<String> {
+    let needle = format!("\"{key}\"");
+    let Some(pos) = json.find(&needle) else {
+        return Vec::new();
+    };
+    let rest = &json[pos + needle.len()..];
+    let Some(colon) = rest.find(':') else {
+        return Vec::new();
+    };
+    let after_colon = rest[colon + 1..].trim_start();
+    if !after_colon.starts_with('[') {
+        return Vec::new();
+    }
+    let Some(end) = after_colon.find(']') else {
+        return Vec::new();
+    };
+    let inner = &after_colon[1..end];
+    let mut out = Vec::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            let mut s = String::new();
+            let mut esc = false;
+            for ch in chars.by_ref() {
+                if esc {
+                    s.push(ch);
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    break;
+                } else {
+                    s.push(ch);
+                }
+            }
+            if !s.trim().is_empty() {
+                out.push(s.trim().to_lowercase());
+            }
+        }
+    }
+    out
+}
+
+/// Parse `_global` + `<appid>` baseline framework stems from `baseline_mods.json`.
+pub fn parse_baseline_mods_json(json: &str, appid: u32) -> HashSet<String> {
+    let mut stems: HashSet<String> = HashSet::new();
+    for s in extract_json_string_array(json, "_global") {
+        stems.insert(s);
+    }
+    if appid != 0 {
+        for s in extract_json_string_array(json, &appid.to_string()) {
+            stems.insert(s);
+        }
+    }
+    stems
+}
+
+/// Load baseline mod stems from `~/.cache/vapor/baseline_mods.json`, falling back to the embedded JSON.
+pub fn load_baseline_mod_stems(appid: u32) -> HashSet<String> {
+    if let Ok(raw) = fs::read_to_string(baseline_mods_cache_path()) {
+        if raw.contains("\"_global\"") {
+            let set = parse_baseline_mods_json(&raw, appid);
+            if !set.is_empty() {
+                return set;
+            }
+        }
+    }
+    parse_baseline_mods_json(EMBEDDED_BASELINE_MODS_JSON, appid)
+}
+
+fn normalize_mod_stem(name: &str) -> String {
+    let low = name.trim().to_lowercase();
+    let stem = [
+        ".archive", ".xl", ".reds", ".dll", ".asi", ".pak", ".esp", ".esm", ".esl", ".zip", ".7z",
+    ]
+    .iter()
+    .find_map(|ext| low.strip_suffix(ext))
+    .unwrap_or(&low);
+    stem.trim_start_matches(|c: char| c.is_ascii_digit() || c == '_' || c == '-' || c == ' ')
+        .to_string()
+}
+
+/// Extract dependency stems from Stardew (`Dependencies: [{ UniqueID }]`) or Thunderstore (`dependencies: ["Author-Pkg-Ver"]`).
+pub fn parse_json_manifest_dependencies(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    // Thunderstore string array `"dependencies": ["Author-Pkg-1.2.3"]`
+    for entry in extract_json_string_array(raw, "dependencies") {
+        let parts: Vec<&str> = entry.split('-').collect();
+        if parts.len() >= 2 {
+            out.push(parts[1].trim().to_lowercase());
+            out.push(format!("{}-{}", parts[0].trim(), parts[1].trim()));
+        } else {
+            out.push(entry);
+        }
+    }
+    // Stardew / SMAPI `"Dependencies": [{ "UniqueID": "Pathoschild.ContentPatcher" }]`
+    let mut rest = raw;
+    while let Some(idx) = rest.find("\"UniqueID\"") {
+        let after = &rest[idx + "\"UniqueID\"".len()..];
+        let Some(colon) = after.find(':') else { break };
+        let val_start = after[colon + 1..].trim_start();
+        if let Some(stripped) = val_start.strip_prefix('"') {
+            if let Some(end_q) = stripped.find('"') {
+                let uid = stripped[..end_q].trim().to_lowercase();
+                if !uid.is_empty() {
+                    if let Some((_, short)) = uid.rsplit_once('.') {
+                        out.push(short.to_string());
+                    }
+                    out.push(uid);
+                }
+            }
+        }
+        rest = after;
+    }
+    out
+}
+
+/// Extract `<packageId>` / `<displayName>` dependencies inside RimWorld `<modDependencies>...</modDependencies>`.
+pub fn parse_rimworld_about_dependencies(raw: &str) -> Vec<String> {
+    let lower = raw.to_lowercase();
+    let Some(start) = lower.find("<moddependencies>") else {
+        return Vec::new();
+    };
+    let Some(end_rel) = lower[start..].find("</moddependencies>") else {
+        return Vec::new();
+    };
+    let block = &raw[start..start + end_rel];
+    let mut out = Vec::new();
+    for tag in ["packageId", "displayName"] {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let mut rest = block;
+        while let Some(i) = rest.find(&open) {
+            let inner = &rest[i + open.len()..];
+            let Some(e) = inner.find(&close) else { break };
+            let val = inner[..e].trim().to_lowercase();
+            if !val.is_empty() {
+                if tag == "packageId" {
+                    if let Some((_, short)) = val.rsplit_once('.') {
+                        out.push(short.to_string());
+                    }
+                }
+                out.push(val);
+            }
+            rest = &inner[e + close.len()..];
+        }
+    }
+    out
+}
+
+/// Parse Bethesda `TES4` plugin header `MAST` subrecords and return lowercased master stems.
+pub fn parse_bethesda_tes4_masters(bytes: &[u8]) -> Vec<String> {
+    if bytes.len() < 24 || &bytes[0..4] != b"TES4" {
+        return Vec::new();
+    }
+    let data_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let end = (24 + data_size).min(bytes.len()).min(65_536);
+    let mut pos = 24usize;
+    let mut out = Vec::new();
+    while pos + 6 <= end {
+        let sig = &bytes[pos..pos + 4];
+        let sz = u16::from_le_bytes([bytes[pos + 4], bytes[pos + 5]]) as usize;
+        pos += 6;
+        if pos + sz > end {
+            break;
+        }
+        if sig == b"MAST" {
+            let raw = &bytes[pos..pos + sz];
+            let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            if let Ok(s) = std::str::from_utf8(&raw[..nul]) {
+                let stem = normalize_mod_stem(s);
+                if !stem.is_empty() {
+                    out.push(stem);
+                }
+            }
+        }
+        pos += sz;
+    }
+    out
+}
+
+/// Scan local proxy DLLs, `manifest.json`, RimWorld `About/About.xml`, and Bethesda `TES4` `MAST`
+/// headers across `game_path` and `mod_roots` to auto-pin real structural dependencies offline.
+pub fn scan_local_mod_dependencies(game_path: &Path, mod_roots: &[PathBuf]) -> HashSet<String> {
+    let mut stems = HashSet::new();
+    const PROXY_DLLS: &[&str] = &[
+        "dinput8.dll",
+        "winhttp.dll",
+        "version.dll",
+        "dxgi.dll",
+        "xinput1_3.dll",
+    ];
+    for dll in PROXY_DLLS {
+        if game_path.join(dll).is_file() {
+            stems.insert(normalize_mod_stem(dll));
+        }
+    }
+
+    let mut files_scanned = 0usize;
+    const MAX_FILES: usize = 600;
+    let mut stack: Vec<(PathBuf, u8)> = mod_roots.iter().map(|p| (p.clone(), 0)).collect();
+    while let Some((dir, depth)) = stack.pop() {
+        if files_scanned >= MAX_FILES {
+            break;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            if files_scanned >= MAX_FILES {
+                break;
+            }
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                if depth < 2 {
+                    stack.push((p, depth + 1));
+                }
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let low = fname.to_lowercase();
+            if low == "manifest.json" {
+                files_scanned += 1;
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    for dep in parse_json_manifest_dependencies(&raw) {
+                        stems.insert(dep);
+                    }
+                }
+            } else if low == "about.xml" {
+                files_scanned += 1;
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    for dep in parse_rimworld_about_dependencies(&raw) {
+                        stems.insert(dep);
+                    }
+                }
+            } else if low.ends_with(".esp") || low.ends_with(".esm") || low.ends_with(".esl") {
+                files_scanned += 1;
+                if let Ok(mut f) = fs::File::open(&p) {
+                    use std::io::Read;
+                    let mut buf = vec![0u8; 4096];
+                    if let Ok(n) = f.read(&mut buf) {
+                        buf.truncate(n);
+                        for mast in parse_bethesda_tes4_masters(&buf) {
+                            stems.insert(mast);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    stems
+}
+
+fn stem_matches_set(name_stem: &str, set: &HashSet<String>) -> bool {
+    if name_stem.is_empty() || set.is_empty() {
+        return false;
+    }
+    if set.contains(name_stem) {
+        return true;
+    }
+    for tok in set {
+        if tok.len() < 4 {
+            continue;
+        }
+        if let Some(rest) = name_stem.strip_prefix(tok.as_str()) {
+            if rest.is_empty()
+                || rest.starts_with(|c: char| {
+                    c == ' ' || c == '_' || c == '-' || c == '.' || c == 'v' || c.is_ascii_digit()
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2211,11 +2541,32 @@ pub fn is_likely_baseline_mod(name: &str, _root_label: &str) -> bool {
 }
 
 impl BisectSession {
-    pub fn new_setup(appid: u32, mut mods: Vec<BisectModEntry>) -> Self {
+    pub fn new_setup(appid: u32, mods: Vec<BisectModEntry>) -> Self {
+        let empty = HashSet::new();
+        Self::new_setup_with_deps(appid, mods, &empty, &empty)
+    }
+
+    pub fn new_setup_with_deps(
+        appid: u32,
+        mut mods: Vec<BisectModEntry>,
+        baseline_db_stems: &HashSet<String>,
+        local_dep_stems: &HashSet<String>,
+    ) -> Self {
         for m in &mut mods {
             m.name_lower = m.name.to_lowercase();
             m.root_lower = m.root_label.to_lowercase();
-            m.suggested_pin = is_likely_baseline_mod(&m.name, &m.root_label);
+            let stem = normalize_mod_stem(&m.name);
+            let reason = if is_likely_baseline_mod(&m.name, &m.root_label) {
+                Some("Framework".to_string())
+            } else if stem_matches_set(&stem, baseline_db_stems) {
+                Some("Baseline DB".to_string())
+            } else if stem_matches_set(&stem, local_dep_stems) {
+                Some("Dependency".to_string())
+            } else {
+                None
+            };
+            m.suggested_pin = reason.is_some();
+            m.pin_reason = reason;
             m.role = BisectModRole::ActiveHalf;
         }
         mods.sort_by(|a, b| {
@@ -2518,15 +2869,21 @@ impl BisectSession {
             };
             let clean_name = m.name.replace(['\t', '\n', '\r'], " ");
             let clean_root = m.root_label.replace(['\t', '\n', '\r'], " ");
+            let clean_reason = m
+                .pin_reason
+                .as_deref()
+                .unwrap_or("")
+                .replace(['\t', '\n', '\r'], " ");
             out.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 kind_s,
                 m.key.id,
                 if m.initially_enabled { "1" } else { "0" },
                 if m.suggested_pin { "1" } else { "0" },
                 role_s,
                 clean_root,
-                clean_name
+                clean_name,
+                clean_reason
             ));
         }
         out
@@ -2555,7 +2912,7 @@ impl BisectSession {
             if line.trim().is_empty() {
                 continue;
             }
-            let p: Vec<&str> = line.splitn(7, '\t').collect();
+            let p: Vec<&str> = line.splitn(8, '\t').collect();
             if p.len() < 7 {
                 continue;
             }
@@ -2579,6 +2936,12 @@ impl BisectSession {
             };
             let root_label = p[5].to_string();
             let name = p[6].to_string();
+            let pin_reason = p
+                .get(7)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| suggested_pin.then(|| "Framework".to_string()));
             mods.push(BisectModEntry {
                 key: BisectModKey { kind, id },
                 name_lower: name.to_lowercase(),
@@ -2587,6 +2950,7 @@ impl BisectSession {
                 name,
                 initially_enabled,
                 suggested_pin,
+                pin_reason,
                 role,
             });
         }
@@ -2641,8 +3005,71 @@ mod bisect_tests {
             root_label,
             initially_enabled: true,
             suggested_pin: false,
+            pin_reason: None,
             role: BisectModRole::ActiveHalf,
         }
+    }
+
+    #[test]
+    fn baseline_db_and_local_dep_scanners_auto_pin_dependencies() {
+        let cp_stems = load_baseline_mod_stems(1091500);
+        assert!(cp_stems.contains("archivexl"));
+        assert!(cp_stems.contains("bepinex"));
+
+        let stardew = r#"{"Name":"Test","Dependencies":[{"UniqueID":"Pathoschild.ContentPatcher","IsRequired":true}]}"#;
+        let sd_deps = parse_json_manifest_dependencies(stardew);
+        assert!(sd_deps.iter().any(|d| d == "contentpatcher"));
+
+        let ts = r#"{"name":"CoolMod","dependencies":["BepInEx-BepInExPack-5.4.2100"]}"#;
+        let ts_deps = parse_json_manifest_dependencies(ts);
+        assert!(ts_deps.iter().any(|d| d == "bepinexpack"));
+
+        let rim = r#"<ModMetaData><modDependencies><li><packageId>brrainz.harmony</packageId><displayName>Harmony</displayName></li></modDependencies></ModMetaData>"#;
+        let rim_deps = parse_rimworld_about_dependencies(rim);
+        assert!(rim_deps.iter().any(|d| d == "harmony"));
+
+        let mut tes4 = Vec::new();
+        tes4.extend_from_slice(b"TES4");
+        let master = b"UnofficialBase.esm\0";
+        let sub_len = 6 + master.len();
+        tes4.extend_from_slice(&(sub_len as u32).to_le_bytes());
+        tes4.extend_from_slice(&[0u8; 16]);
+        tes4.extend_from_slice(b"MAST");
+        tes4.extend_from_slice(&(master.len() as u16).to_le_bytes());
+        tes4.extend_from_slice(master);
+        let masters = parse_bethesda_tes4_masters(&tes4);
+        assert_eq!(masters, vec!["unofficialbase"]);
+
+        let tmp = std::env::temp_dir().join("vapor-test-local-deps");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("mods/SubMod")).unwrap();
+        fs::write(tmp.join("dinput8.dll"), b"mz").unwrap();
+        fs::write(tmp.join("mods/SubMod/manifest.json"), ts).unwrap();
+        let scanned = scan_local_mod_dependencies(&tmp, &[tmp.join("mods")]);
+        assert!(scanned.contains("dinput8"));
+        assert!(scanned.contains("bepinexpack"));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let mut db_set = HashSet::new();
+        db_set.insert("mycustomdbbase".to_string());
+        let mut dep_set = HashSet::new();
+        dep_set.insert("unofficialbase".to_string());
+        let session = BisectSession::new_setup_with_deps(
+            999,
+            vec![
+                mk_mod(1, "MyCustomDbBase_1.2.pak", BisectModKind::Local),
+                mk_mod(2, "UnofficialBase.esm", BisectModKind::Local),
+                mk_mod(3, "GameplayTweak.esp", BisectModKind::Local),
+            ],
+            &db_set,
+            &dep_set,
+        );
+        let db_entry = session.mods.iter().find(|m| m.key.id == 1).unwrap();
+        let dep_entry = session.mods.iter().find(|m| m.key.id == 2).unwrap();
+        let normal = session.mods.iter().find(|m| m.key.id == 3).unwrap();
+        assert_eq!(db_entry.pin_reason.as_deref(), Some("Baseline DB"));
+        assert_eq!(dep_entry.pin_reason.as_deref(), Some("Dependency"));
+        assert!(!normal.suggested_pin);
     }
 
     #[test]

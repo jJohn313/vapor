@@ -148,6 +148,8 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.launch_wizard = None;
             } else if s.install_prompt.is_some() {
                 s.install_prompt = None;
+            } else if s.cloud_diff_prompt.is_some() {
+                s.cloud_diff_prompt = None;
             } else if s.uninstall_prompt.is_some() {
                 s.uninstall_prompt = None;
             } else if s.mod_bisector_open {
@@ -324,6 +326,7 @@ fn main() {
                     eta_override_secs: None,
                     phase: "Downloading".into(),
                     is_install: matches!(g.install_state, model::InstallState::Uninstalled { .. }),
+                    is_verify: false,
                     target_library: None,
                     owner_account: None,
                     is_alt_account: false,
@@ -972,6 +975,73 @@ mod tests {
         assert_eq!(model::RarityTier::from_pct(19.7), model::RarityTier::EpicUnder25);
         assert_eq!(model::RarityTier::from_pct(28.4), model::RarityTier::RareUnder50);
         assert_eq!(model::RarityTier::from_pct(61.2), model::RarityTier::Common);
+    }
+
+    #[test]
+    fn verify_and_move_cdp_js_builders() {
+        let v_js = steam::build_verify_app_js(730);
+        assert!(v_js.contains("SteamClient.Apps.VerifyApp(730)"));
+        assert!(!v_js.contains("//"));
+
+        let m_js = steam::build_move_install_folder_js(730, "/mnt/games/SteamLibrary");
+        assert!(m_js.contains("MoveInstallFolderForApp(730"));
+        assert!(m_js.contains("RegisterForMoveContentProgress"));
+        assert!(m_js.contains("/mnt/games/SteamLibrary"));
+        assert!(!m_js.contains("//"));
+    }
+
+    #[test]
+    fn cloud_diff_parser_and_status_classification() {
+        let raw = r#"
+"730"
+{
+	"ChangeNumber"		"10"
+	"save/conflict.dat"
+	{
+		"root"		"0"
+		"size"		"100"
+		"localtime"		"1000"
+		"remotetime"		"1000"
+		"syncstate"		"4"
+	}
+	"save/local_newer.dat"
+	{
+		"root"		"0"
+		"size"		"100"
+		"localtime"		"2000"
+		"remotetime"		"1000"
+		"syncstate"		"1"
+	}
+	"save/remote_newer.dat"
+	{
+		"root"		"0"
+		"size"		"100"
+		"localtime"		"1000"
+		"remotetime"		"5000000000"
+		"syncstate"		"1"
+	}
+	"save/missing.dat"
+	{
+		"root"		"0"
+		"size"		"100"
+		"localtime"		"1000"
+		"remotetime"		"1000"
+		"syncstate"		"1"
+	}
+	"save/synced.dat"
+	{
+		"root"		"0"
+		"size"		"5"
+		"localtime"		"1000"
+		"remotetime"		"1000"
+		"syncstate"		"1"
+	}
+}
+"#;
+        let parsed = steam::parse_remotecache_entries(raw);
+        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed[0].syncstate, 4);
+        assert_eq!(parsed[4].remote_size, 5);
     }
 
     #[test]
@@ -2259,6 +2329,7 @@ mod tests {
                 root_lower: "archives".into(),
                 initially_enabled: true,
                 suggested_pin: false,
+                pin_reason: None,
                 role: mod_manager::BisectModRole::ActiveHalf,
             })
             .collect();

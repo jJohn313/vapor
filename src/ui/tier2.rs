@@ -1229,6 +1229,117 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
                         .color(gp.primary),
                 ),
         );
+        if !game.is_non_steam {
+            let is_moving = s
+                .moving_appid
+                .as_ref()
+                .is_some_and(|(id, _)| *id == game.appid);
+            let is_cloud_fail = matches!(game.cloud_status, CloudStatus::Failed { .. });
+            save_actions = save_actions
+                .child(
+                    row()
+                        .key("btn-verify-files")
+                        .px(10.0)
+                        .py(5.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(gp.glass)
+                        .border(1.0, gp.accent_border)
+                        .hover(gp.accent_soft)
+                        .on_press(move |s: &mut AppState| s.verify_game_files(idx))
+                        .child(svg(&icons::CHECK, 11.0, gp.primary))
+                        .child(
+                            text("VERIFY FILES")
+                                .font(typo::BADGE)
+                                .color(gp.primary),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("btn-move-folder")
+                        .px(10.0)
+                        .py(5.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(if is_moving {
+                            palette::UPDATE_AMBER_BG
+                        } else {
+                            gp.glass
+                        })
+                        .border(
+                            1.0,
+                            if is_moving {
+                                palette::UPDATE_AMBER.alpha(0.55)
+                            } else {
+                                gp.accent_border
+                            },
+                        )
+                        .hover(gp.accent_soft)
+                        .on_press(move |s: &mut AppState| s.open_move_folder_picker(idx))
+                        .child(svg(
+                            &icons::FOLDER,
+                            11.0,
+                            if is_moving {
+                                palette::UPDATE_AMBER
+                            } else {
+                                gp.primary
+                            },
+                        ))
+                        .child(
+                            text(if is_moving { "MOVING…" } else { "MOVE FOLDER" })
+                                .font(typo::BADGE)
+                                .color(if is_moving {
+                                    palette::UPDATE_AMBER
+                                } else {
+                                    gp.primary
+                                }),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("btn-cloud-diff")
+                        .px(10.0)
+                        .py(5.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(if is_cloud_fail {
+                            palette::UPDATE_AMBER_BG
+                        } else {
+                            gp.glass
+                        })
+                        .border(
+                            1.0,
+                            if is_cloud_fail {
+                                palette::UPDATE_AMBER.alpha(0.55)
+                            } else {
+                                gp.accent_border
+                            },
+                        )
+                        .hover(gp.accent_soft)
+                        .on_press(move |s: &mut AppState| s.open_cloud_diff_resolver(idx))
+                        .child(svg(
+                            &icons::REFRESH,
+                            11.0,
+                            if is_cloud_fail {
+                                palette::UPDATE_AMBER
+                            } else {
+                                gp.primary
+                            },
+                        ))
+                        .child(
+                            text("CLOUD DIFF")
+                                .font(typo::BADGE)
+                                .color(if is_cloud_fail {
+                                    palette::UPDATE_AMBER
+                                } else {
+                                    gp.primary
+                                }),
+                        ),
+                );
+        }
         if s.shim_cloud_push_appid
             .as_ref()
             .is_some_and(|(id, _)| *id == game.appid)

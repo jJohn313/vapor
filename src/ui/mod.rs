@@ -52,6 +52,10 @@ pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         root = root.child(install_location_modal(s, gp));
     }
 
+    if s.cloud_diff_prompt.is_some() {
+        root = root.child(cloud_diff_modal(s, gp));
+    }
+
     if s.launch_wizard.is_some() {
         root = root.child(launch_wizard_modal(s, gp));
     }
@@ -1475,6 +1479,270 @@ fn patch_chainer_modal(s: &AppState, gp: GamePalette) -> El {
 }
 
 /// Pre-install drive & Steam library location picker modal.
+fn fmt_cloud_bytes(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn fmt_cloud_ts(epoch_secs: u64) -> String {
+    if epoch_secs == 0 {
+        "—".to_string()
+    } else {
+        crate::steam::format_relative_timestamp(epoch_secs)
+    }
+}
+
+fn cloud_diff_modal(s: &AppState, gp: GamePalette) -> El {
+    let Some(prompt) = &s.cloud_diff_prompt else {
+        return el();
+    };
+    let mut rows_col = col().w_full().gap(6.0);
+    if prompt.diffs.is_empty() {
+        rows_col = rows_col.child(
+            text("No Steam Cloud remotecache.vdf entries found for this game (saves are local only).")
+                .font(typo::BODY)
+                .color(palette::TEXT_SECONDARY)
+                .wrap(),
+        );
+    } else {
+        for d in &prompt.diffs {
+            let (badge_txt, badge_col, badge_bg) = match d.status {
+                crate::steam::CloudDiffStatus::Conflict => (
+                    "CONFLICT",
+                    palette::DANGER_RED,
+                    palette::DANGER_RED_BG,
+                ),
+                crate::steam::CloudDiffStatus::LocalNewer => (
+                    "LOCAL NEWER",
+                    palette::UPDATE_AMBER,
+                    palette::UPDATE_AMBER_BG,
+                ),
+                crate::steam::CloudDiffStatus::RemoteNewer => (
+                    "CLOUD NEWER",
+                    gp.primary,
+                    gp.accent_soft,
+                ),
+                crate::steam::CloudDiffStatus::MissingLocal => (
+                    "MISSING LOCAL",
+                    palette::DANGER_RED,
+                    palette::DANGER_RED_BG,
+                ),
+                crate::steam::CloudDiffStatus::Synced => (
+                    "SYNCED",
+                    palette::PLAYABLE_GREEN,
+                    palette::PLAYABLE_GREEN_BG,
+                ),
+            };
+            rows_col = rows_col.child(
+                col()
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(4.0)
+                    .radius(8.0)
+                    .fill(rgba(0, 0, 0, 64))
+                    .border(1.0, palette::HAIRLINE_SOFT)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .gap(10.0)
+                            .child(
+                                text(d.rel_path.clone())
+                                    .font(typo::MONO_SM)
+                                    .color(palette::TEXT)
+                                    .w_full()
+                                    .wrap(),
+                            )
+                            .child(
+                                row()
+                                    .px(7.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(badge_bg)
+                                    .child(
+                                        text(badge_txt)
+                                            .font(typo::BADGE)
+                                            .color(badge_col),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(16.0)
+                            .center_y()
+                            .child(
+                                text(format!(
+                                    "Local: {} · {}",
+                                    fmt_cloud_ts(d.local_time),
+                                    fmt_cloud_bytes(d.local_size)
+                                ))
+                                .font(typo::MONO_SM)
+                                .color(palette::TEXT_SECONDARY),
+                            )
+                            .child(
+                                text(format!(
+                                    "Cloud: {} · {}",
+                                    fmt_cloud_ts(d.remote_time),
+                                    fmt_cloud_bytes(d.remote_size)
+                                ))
+                                .font(typo::MONO_SM)
+                                .color(palette::TEXT_MUTED),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    let refresh_idx = prompt.idx;
+    let card = col()
+        .key("cloud-diff-modal-card")
+        .w(720.0)
+        .padding(22.0)
+        .gap(14.0)
+        .radius(14.0)
+        .fill(gp.glass_strong)
+        .border_gradient(1.5, gp.primary.alpha(0.75), gp.secondary.alpha(0.45))
+        .backdrop_blur(20.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    row()
+                        .gap(10.0)
+                        .center_y()
+                        .child(svg(&icons::REFRESH, 15.0, gp.primary))
+                        .child(
+                            text("CLOUD CONFLICT DIFF RESOLVER")
+                                .font(typo::LABEL)
+                                .color(gp.primary),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("close-cloud-diff")
+                        .padding(6.0)
+                        .radius(6.0)
+                        .hover(palette::HOVER_WHITE)
+                        .on_press(|s: &mut AppState| s.cloud_diff_prompt = None)
+                        .child(svg(&icons::CLOSE, 13.0, palette::TEXT_SECONDARY)),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    text(prompt.title.clone())
+                        .font(typo::STAT_BIG)
+                        .color(palette::TEXT)
+                        .truncate(),
+                )
+                .child(
+                    text(format!("{} file(s) tracked", prompt.diffs.len()))
+                        .font(typo::MONO_SM)
+                        .color(palette::TEXT_SECONDARY),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
+        .child(
+            rows_col
+                .max_h(380.0)
+                .scroll(ScrollSpec { stick_bottom: false }),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            row()
+                                .key("btn-cloud-diff-snapshot")
+                                .h(36.0)
+                                .px(14.0)
+                                .center_y()
+                                .radius(8.0)
+                                .fill(rgba(255, 255, 255, 14))
+                                .border(1.0, palette::HAIRLINE_SOFT)
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(|s: &mut AppState| s.snapshot_cloud_diff_saves())
+                                .child(
+                                    text("Snapshot Saves (.tar.gz)")
+                                        .font(typo::BUTTON)
+                                        .color(palette::TEXT_SECONDARY),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .key("btn-cloud-diff-refresh")
+                                .h(36.0)
+                                .px(14.0)
+                                .center_y()
+                                .radius(8.0)
+                                .fill(rgba(255, 255, 255, 14))
+                                .border(1.0, palette::HAIRLINE_SOFT)
+                                .hover(palette::HOVER_WHITE)
+                                .on_press(move |s: &mut AppState| {
+                                    s.open_cloud_diff_resolver(refresh_idx);
+                                })
+                                .child(
+                                    text("Refresh")
+                                        .font(typo::BUTTON)
+                                        .color(palette::TEXT_SECONDARY),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("btn-cloud-diff-upload")
+                        .h(36.0)
+                        .px(16.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(8.0)
+                        .fill(if prompt.uploading {
+                            palette::UPDATE_AMBER
+                        } else {
+                            gp.primary
+                        })
+                        .hover(gp.primary.alpha(0.86))
+                        .on_press(|s: &mut AppState| s.upload_cloud_diff_saves())
+                        .child(svg(&icons::REFRESH, 13.0, gp.accent_ink))
+                        .child(
+                            text(if prompt.uploading {
+                                "Sync Triggered…"
+                            } else {
+                                "Upload Local to Steam Cloud"
+                            })
+                            .font(typo::BUTTON)
+                            .color(gp.accent_ink),
+                        ),
+                ),
+        );
+
+    el().key("cloud-diff-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(rgba(4, 6, 10, 185))
+        .center()
+        .modal(false, |s: &mut AppState| s.cloud_diff_prompt = None)
+        .child(card)
+}
+
 /// Lists every existing Steam library + every mounted data disk without a Steam library yet
 /// (automatically creating `<mount>/SteamLibrary` + registering via Steam CDP if selected).
 fn install_location_modal(s: &AppState, gp: GamePalette) -> El {
@@ -1483,10 +1751,22 @@ fn install_location_modal(s: &AppState, gp: GamePalette) -> El {
     };
     let needed_gb = (prompt.install_mb as f32 / 1024.0).max(0.1);
     let chosen = prompt.drives.get(prompt.selected_drive_idx);
-    let has_enough_space = chosen.is_some_and(|d| d.free_gb >= needed_gb);
+    let chosen_is_current = chosen.is_some_and(|d| {
+        prompt.is_move
+            && prompt
+                .current_library
+                .as_ref()
+                .is_some_and(|cur| *cur == d.library_path)
+    });
+    let has_enough_space = chosen.is_some_and(|d| d.free_gb >= needed_gb) && !chosen_is_current;
 
     let mut list = col().w_full().gap(8.0);
     for (i, d) in prompt.drives.iter().enumerate() {
+        let is_current = prompt.is_move
+            && prompt
+                .current_library
+                .as_ref()
+                .is_some_and(|cur| *cur == d.library_path);
         let active = i == prompt.selected_drive_idx;
         let fits = d.free_gb >= needed_gb;
         let used_frac = if d.total_gb > 0.0 {
@@ -1509,7 +1789,21 @@ fn install_location_modal(s: &AppState, gp: GamePalette) -> El {
             || d.fs_type.eq_ignore_ascii_case("fuseblk");
 
         let mut badges = row().gap(6.0).center_y();
-        if d.library_index.is_some() {
+        if is_current {
+            badges = badges.child(
+                row()
+                    .px(7.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .fill(palette::UPDATE_AMBER_BG)
+                    .border(1.0, palette::UPDATE_AMBER.alpha(0.5))
+                    .child(
+                        text("CURRENT")
+                            .font(typo::BADGE)
+                            .color(palette::UPDATE_AMBER),
+                    ),
+            );
+        } else if d.library_index.is_some() {
             badges = badges.child(
                 row()
                     .px(7.0)
@@ -1585,8 +1879,10 @@ fn install_location_modal(s: &AppState, gp: GamePalette) -> El {
             )
             .hover(gp.accent_soft)
             .on_press(move |s: &mut AppState| {
-                if let Some(p) = &mut s.install_prompt {
-                    p.selected_drive_idx = i;
+                if !is_current {
+                    if let Some(p) = &mut s.install_prompt {
+                        p.selected_drive_idx = i;
+                    }
                 }
             })
             .child(
@@ -1651,10 +1947,26 @@ fn install_location_modal(s: &AppState, gp: GamePalette) -> El {
         list = list.child(drive_row);
     }
 
-    let cta_label = match chosen {
-        Some(d) if d.library_index.is_none() => format!("Create Library & Install on {}", d.label),
-        Some(d) => format!("Install on {}", d.label),
-        None => "Install".into(),
+    let cta_label = if prompt.is_move {
+        match chosen {
+            Some(_d) if chosen_is_current => "Already Here".into(),
+            Some(d) if d.library_index.is_none() => format!("Create Library & Move to {}", d.label),
+            Some(d) => format!("Move Here ({})", d.label),
+            None => "Move Here".into(),
+        }
+    } else {
+        match chosen {
+            Some(d) if d.library_index.is_none() => {
+                format!("Create Library & Install on {}", d.label)
+            }
+            Some(d) => format!("Install on {}", d.label),
+            None => "Install".into(),
+        }
+    };
+    let header_title = if prompt.is_move {
+        "MOVE INSTALL FOLDER"
+    } else {
+        "CHOOSE INSTALL LOCATION"
     };
 
     let modal = col()
@@ -1677,7 +1989,7 @@ fn install_location_modal(s: &AppState, gp: GamePalette) -> El {
                         .center_y()
                         .child(svg(&icons::DOWNLOAD, 15.0, gp.primary))
                         .child(
-                            text("CHOOSE INSTALL LOCATION")
+                            text(header_title)
                                 .font(typo::LABEL)
                                 .color(gp.primary),
                         ),
@@ -4426,8 +4738,9 @@ fn mod_bisector_modal(s: &AppState, gp: GamePalette) -> El {
                             };
                             let mut right_meta = row().gap(6.0).center_y();
                             if m.suggested_pin && !is_pinned {
+                                let badge_lbl = m.pin_reason.as_deref().unwrap_or("Framework");
                                 right_meta = right_meta.child(
-                                    text("framework")
+                                    text(badge_lbl)
                                         .font(typo::BADGE)
                                         .color(palette::UPDATE_AMBER),
                                 );
