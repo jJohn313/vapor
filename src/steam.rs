@@ -2260,15 +2260,114 @@ pub fn save_user_overrides(map: &HashMap<u32, UserGameOverride>) {
 }
 
 /// Open a local directory or external URL (`https://...`) via `xdg-open`.
+fn desktop_entry_is_terminal(desktop_id: &str) -> bool {
+    let candidates = [
+        home_dir().join(".local/share/applications").join(desktop_id),
+        PathBuf::from("/usr/local/share/applications").join(desktop_id),
+        PathBuf::from("/usr/share/applications").join(desktop_id),
+    ];
+    for p in candidates {
+        if let Ok(raw) = fs::read_to_string(&p) {
+            return raw.lines().any(|l| {
+                let t = l.trim();
+                t.eq_ignore_ascii_case("Terminal=true")
+            });
+        }
+    }
+    false
+}
+
+fn find_on_path(bin: &str) -> bool {
+    Command::new("which")
+        .arg(bin)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 pub fn open_path_or_url(target: &str) {
     let expanded = if let Some(rest) = target.strip_prefix("~/") {
         home_dir().join(rest).to_string_lossy().into_owned()
     } else {
         target.to_string()
     };
-    if !expanded.starts_with("http://") && !expanded.starts_with("https://") {
-        let _ = fs::create_dir_all(&expanded);
+    if expanded.starts_with("http://") || expanded.starts_with("https://") {
+        let _ = Command::new("xdg-open")
+            .arg(&expanded)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        return;
     }
+
+    let _ = fs::create_dir_all(&expanded);
+
+    // 1. Honor explicit user override in ~/.config/vapor/config.env (`FILE_MANAGER=dolphin`)
+    if let Some(custom) = read_config_key("FILE_MANAGER") {
+        let fm = custom.trim();
+        if !fm.is_empty() && find_on_path(fm) {
+            let _ = Command::new(fm)
+                .arg(&expanded)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            return;
+        }
+    }
+
+    // 2. Use xdg-open ONLY when default inode/directory handler isn't a Terminal=true CLI app (like yazi)
+    let default_desktop = Command::new("xdg-mime")
+        .args(["query", "default", "inode/directory"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    if !default_desktop.is_empty() && !desktop_entry_is_terminal(&default_desktop) {
+        let _ = Command::new("xdg-open")
+            .arg(&expanded)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        return;
+    }
+
+    // 3. Auto-discover common GUI file managers (avoids silently failing on terminal-only defaults)
+    for gui in [
+        "dolphin",
+        "nautilus",
+        "thunar",
+        "nemo",
+        "pcmanfm-qt",
+        "pcmanfm",
+        "cosmic-files",
+        "caja",
+    ] {
+        if find_on_path(gui) {
+            let _ = Command::new(gui)
+                .arg(&expanded)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            return;
+        }
+    }
+
+    // 4. Fallback: open terminal-based manager (e.g. yazi) inside an available terminal emulator
+    if default_desktop.contains("yazi") && find_on_path("yazi") {
+        for term in ["kitty", "alacritty", "foot", "wezterm", "konsole"] {
+            if find_on_path(term) {
+                let _ = Command::new(term)
+                    .args(["-e", "yazi", &expanded])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                return;
+            }
+        }
+    }
+
     let _ = Command::new("xdg-open")
         .arg(&expanded)
         .stdout(Stdio::null())
@@ -6520,6 +6619,58 @@ pub fn build_verify_app_js(appid: u32) -> String {
     )
 }
 
+/// Parse the latest validation outcome for `appid` from Steam's `logs/content_log.txt`.
+pub fn parse_latest_verify_result(appid: u32) -> String {
+    let log_path = steam_root().join("logs/content_log.txt");
+    let Ok(mut f) = fs::File::open(&log_path) else {
+        return "integrity verified".to_string();
+    };
+    use std::io::{Read, Seek, SeekFrom};
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let tail_start = len.saturating_sub(192 * 1024);
+    let _ = f.seek(SeekFrom::Start(tail_start));
+    let mut raw = String::new();
+    let _ = f.read_to_string(&mut raw);
+    parse_verify_result_from_log(appid, &raw)
+}
+
+pub fn parse_verify_result_from_log(appid: u32, raw: &str) -> String {
+    let start_needle = format!("Start validating appID {appid}");
+    let Some(start_idx) = raw.rfind(&start_needle) else {
+        return "integrity verified".to_string();
+    };
+    let section = &raw[start_idx..];
+    let app_prefix = format!("AppID {appid} ");
+    let mut redownloaded = false;
+    let mut result_msg: Option<String> = None;
+
+    for line in section.lines().skip(1) {
+        if !line.contains(&app_prefix) {
+            continue;
+        }
+        if line.contains("Downloading") || line.contains("Preallocating") {
+            redownloaded = true;
+        }
+        if line.contains("scheduler finished") {
+            if let Some(pos) = line.find("result ") {
+                let rest = &line[pos + "result ".len()..];
+                let msg = rest.split([',', ')']).next().unwrap_or("OK").trim();
+                result_msg = Some(msg.to_string());
+            }
+            break;
+        }
+    }
+
+    match (redownloaded, result_msg.as_deref()) {
+        (true, Some("No Error")) => "repaired & redownloaded missing/corrupt files (No Error)".into(),
+        (false, Some("No Error")) => "0 corrupt files (No Error)".into(),
+        (true, Some(r)) => format!("repaired files ({r})"),
+        (false, Some(r)) => format!("verified ({r})"),
+        (true, None) => "repaired & redownloaded missing/corrupt files".into(),
+        (false, None) => "integrity verified".into(),
+    }
+}
+
 /// Trigger game file integrity verification via headless Steam CDP (isolated inside Vapor's cgroup v2).
 /// Falls back to `steam://validate/<appid>` only if the CDP API is unavailable or errors.
 pub fn dispatch_verify_game_files(appid: u32) {
@@ -6650,6 +6801,89 @@ fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn copy_file_range(
+        fd_in: std::os::raw::c_int,
+        off_in: *mut i64,
+        fd_out: std::os::raw::c_int,
+        off_out: *mut i64,
+        len: usize,
+        flags: std::os::raw::c_uint,
+    ) -> isize;
+}
+
+/// Copy a single file using Linux zero-copy `copy_file_range()` (falling back transparently to
+/// buffered 16 MiB `read`/`write` on any filesystem or kernel where `copy_file_range` is unsupported).
+fn copy_file_fast(
+    src: &Path,
+    dst: &Path,
+    expected_len: u64,
+    done_atomic: &std::sync::atomic::AtomicU64,
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
+    let mut reader = fs::File::open(src).map_err(|e| format!("open {}: {e}", src.display()))?;
+    let meta = reader.metadata().map_err(|e| e.to_string())?;
+    let mut writer = fs::File::create(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+
+    #[cfg(target_os = "linux")]
+    let mut use_cfr = true;
+    #[cfg(not(target_os = "linux"))]
+    let use_cfr = false;
+
+    const CHUNK: usize = 16 * 1024 * 1024;
+    let mut remaining = expected_len;
+
+    #[cfg(target_os = "linux")]
+    if use_cfr && expected_len > 0 {
+        use std::os::unix::io::AsRawFd;
+        let fd_in = reader.as_raw_fd();
+        let fd_out = writer.as_raw_fd();
+        while remaining > 0 {
+            let ask = remaining.min(CHUNK as u64) as usize;
+            let n = unsafe {
+                copy_file_range(fd_in, std::ptr::null_mut(), fd_out, std::ptr::null_mut(), ask, 0)
+            };
+            if n > 0 {
+                let got = n as u64;
+                remaining = remaining.saturating_sub(got);
+                done_atomic.fetch_add(got, Ordering::Relaxed);
+            } else if n == 0 {
+                break;
+            } else {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                // EINTR = 4: retry; EXDEV=18, ENOSYS=38, EINVAL=22, EOPNOTSUPP=95 -> buffered fallback
+                if errno == 4 {
+                    continue;
+                }
+                use_cfr = false;
+                break;
+            }
+        }
+    }
+
+    if !use_cfr {
+        let mut buf = vec![0u8; 4 * 1024 * 1024];
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            done_atomic.fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+
+    let _ = writer.set_permissions(meta.permissions());
+    let copied_len = writer.metadata().map(|m| m.len()).unwrap_or(0);
+    if copied_len != expected_len {
+        return Err(format!("Size mismatch on {}", dst.display()));
+    }
+    Ok(())
+}
+
 fn copy_dir_native_with_progress(
     src: &Path,
     dst: &Path,
@@ -6660,10 +6894,12 @@ fn copy_dir_native_with_progress(
     appid: u32,
     on_progress: &mut impl FnMut(MoveProgress),
 ) -> Result<(), String> {
-    use std::io::{Read, Write};
-    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
+    // Pass 1: create directory structure, recreate symlinks, and queue regular files
+    let mut files: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((cur_src, cur_dst)) = stack.pop() {
         fs::create_dir_all(&cur_dst).map_err(|e| format!("mkdir {}: {e}", cur_dst.display()))?;
         let rd = fs::read_dir(&cur_src).map_err(|e| format!("readdir {}: {e}", cur_src.display()))?;
@@ -6679,36 +6915,68 @@ fn copy_dir_native_with_progress(
                 let _ = fs::remove_file(&dp);
                 std::os::unix::fs::symlink(target, &dp).map_err(|e| e.to_string())?;
             } else if ft.is_file() {
-                let meta = fs::metadata(&sp).map_err(|e| e.to_string())?;
-                let mut reader = fs::File::open(&sp).map_err(|e| e.to_string())?;
-                let mut writer = fs::File::create(&dp).map_err(|e| e.to_string())?;
-                loop {
-                    let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
-                    if n == 0 {
-                        break;
-                    }
-                    writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-                    *done = done.saturating_add(n as u64);
-                    if last_emit.elapsed().as_millis() >= 150 {
-                        let secs = start.elapsed().as_secs_f32().max(0.05);
-                        let speed = (*done as f64 / 1_048_576.0) as f32 / secs;
-                        *last_emit = std::time::Instant::now();
-                        on_progress(MoveProgress {
-                            appid,
-                            bytes_done: *done,
-                            bytes_total: total,
-                            speed_mb_s: speed,
-                            phase: "Moving files…".into(),
-                            done: None,
-                        });
-                    }
-                }
-                let _ = writer.set_permissions(meta.permissions());
-                let copied_len = writer.metadata().map(|m| m.len()).unwrap_or(0);
-                if copied_len != meta.len() {
-                    return Err(format!("Size mismatch on {}", dp.display()));
-                }
+                let len = fs::metadata(&sp).map_err(|e| e.to_string())?.len();
+                files.push((sp, dp, len));
             }
+        }
+    }
+
+    // Copy largest files first so all 4 NVMe workers stay saturated without tail stalls
+    files.sort_by(|a, b| b.2.cmp(&a.2));
+    let done_atomic = Arc::new(AtomicU64::new(*done));
+    let finished = Arc::new(AtomicBool::new(false));
+    let queue = Arc::new(Mutex::new(files));
+    let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    let workers = 4usize;
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let q = Arc::clone(&queue);
+        let da = Arc::clone(&done_atomic);
+        let err_slot = Arc::clone(&first_err);
+        handles.push(std::thread::spawn(move || loop {
+            if err_slot.lock().ok().is_some_and(|g| g.is_some()) {
+                break;
+            }
+            let next = q.lock().ok().and_then(|mut v| v.pop());
+            let Some((sp, dp, len)) = next else { break };
+            if let Err(e) = copy_file_fast(&sp, &dp, len, &da) {
+                if let Ok(mut g) = err_slot.lock() {
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
+                }
+                break;
+            }
+        }));
+    }
+
+    // Poll progress cleanly until all workers exit
+    while !handles.iter().all(|h| h.is_finished()) {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let cur = done_atomic.load(Ordering::Relaxed);
+        if last_emit.elapsed().as_millis() >= 120 {
+            let secs = start.elapsed().as_secs_f32().max(0.05);
+            let speed = (cur as f64 / 1_048_576.0) as f32 / secs;
+            *last_emit = std::time::Instant::now();
+            on_progress(MoveProgress {
+                appid,
+                bytes_done: cur,
+                bytes_total: total,
+                speed_mb_s: speed,
+                phase: "Moving files…".into(),
+                done: None,
+            });
+        }
+    }
+    finished.store(true, Ordering::Relaxed);
+    for h in handles {
+        let _ = h.join();
+    }
+    *done = done_atomic.load(Ordering::Relaxed);
+    if let Ok(mut g) = first_err.lock() {
+        if let Some(err) = g.take() {
+            return Err(err);
         }
     }
     Ok(())

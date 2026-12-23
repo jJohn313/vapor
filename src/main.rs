@@ -981,6 +981,22 @@ mod tests {
     }
 
     #[test]
+    fn verify_log_result_parser_distinguishes_clean_and_repaired() {
+        let clean = "[2026-12-23 21:51:40] Start validating appID 1422450 on BuildID 27627554\n\
+                     [2026-12-23 21:51:40] AppID 1422450 App update changed : Running Update,Verifying Installed,\n\
+                     [2026-12-23 21:52:14] AppID 1422450 scheduler finished : removed from schedule (result No Error, state 0xc)\n";
+        assert_eq!(steam::parse_verify_result_from_log(1422450, clean), "0 corrupt files (No Error)");
+
+        let repaired = "[2026-12-23 21:51:40] Start validating appID 730 on BuildID 100\n\
+                        [2026-12-23 21:51:45] AppID 730 App update changed : Running Update,Downloading,\n\
+                        [2026-12-23 21:52:14] AppID 730 scheduler finished : removed from schedule (result No Error, state 0xc)\n";
+        assert_eq!(
+            steam::parse_verify_result_from_log(730, repaired),
+            "repaired & redownloaded missing/corrupt files (No Error)"
+        );
+    }
+
+    #[test]
     fn verify_and_move_cdp_js_builders() {
         let v_js = steam::build_verify_app_js(730);
         assert!(v_js.contains("SteamClient.Apps.VerifyApp(730)"));

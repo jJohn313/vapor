@@ -1410,14 +1410,16 @@ fn overview_tab(s: &AppState, idx: usize, gp: GamePalette) -> El {
         EngineMode::SteamStubRequired { .. } => "Headless Steam",
     };
 
-    let mut right = col()
-        .key("overview-right")
-        .grow(1.0)
-        .h_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .gap(14.0)
-        .scroll(ScrollSpec { stick_bottom: false })
+    let mut right = super::attach_smooth_scroll(
+        col()
+            .grow(1.0)
+            .h_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .gap(14.0),
+        "overview-right",
+        false,
+    )
         .child(
             col()
                 .gap(6.0)
@@ -2691,9 +2693,8 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
     let mod_scroll_dirty = s.mod_list_scroll_dirty.clone();
     let mod_waker = std::sync::Arc::clone(&s.worker_waker);
     left_col = left_col.child(filter_bar).child(
-        list.key("workshop-list-scroll")
-            .scroll(ScrollSpec { stick_bottom: false })
-            .on_scroll_offset(move |pos: ScrollPos| {
+        super::attach_smooth_scroll(list, "workshop-list-scroll", false)
+            .chain_scroll_offset(move |pos: ScrollPos| {
                 let y = pos.offset[1].max(0.0);
                 mod_scroll_y.store(y.to_bits(), Ordering::Relaxed);
                 let row = (y / MOD_ROW_STRIDE) as u32;
@@ -3463,8 +3464,8 @@ fn achievements_tab(s: &AppState, gp: GamePalette) -> El {
         .child(summary_bar)
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE_SOFT))
         .child(
-            list.scroll(ScrollSpec { stick_bottom: false })
-                .on_scroll_offset(move |pos: ScrollPos| {
+            super::attach_smooth_scroll(list, "ach-list-scroll", false)
+                .chain_scroll_offset(move |pos: ScrollPos| {
                     ach_scroll_y.store(pos.offset[1].to_bits(), Ordering::Relaxed);
                 })
                 .grow(1.0)

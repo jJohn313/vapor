@@ -300,11 +300,11 @@ fn landing_view(s: &AppState, gp: GamePalette) -> El {
             );
     }
 
-    col()
-        .key("store-landing-scroll")
-        .w_full()
-        .h_full()
-        .scroll(ScrollSpec { stick_bottom: false })
+    super::attach_smooth_scroll(
+        col().w_full().h_full(),
+        "store-landing-scroll",
+        false,
+    )
         .child(stage01_spotlight(s, gp))
         .child(el().w_full().h(92.0))
         .child(stage02_weekly_deals(s, gp))
@@ -1152,14 +1152,16 @@ fn search_view(s: &AppState, gp: GamePalette) -> El {
         }
     }
 
-    col()
-        .key("store-search-view")
-        .w_full()
-        .h_full()
-        .px(42.0)
-        .py(24.0)
-        .gap(16.0)
-        .scroll(ScrollSpec { stick_bottom: false })
+    super::attach_smooth_scroll(
+        col()
+            .w_full()
+            .h_full()
+            .px(42.0)
+            .py(24.0)
+            .gap(16.0),
+        "store-search-view",
+        false,
+    )
         .child(
             row()
                 .w_full()
@@ -1361,15 +1363,17 @@ fn wishlist_view(s: &AppState, gp: GamePalette) -> El {
         .child(el().w_full().h(1.0).fill(palette::HAIRLINE))
         .child(list);
 
-    col()
-        .key("store-wishlist-view")
-        .w_full()
-        .h_full()
-        .px(42.0)
-        .py(24.0)
-        .items_center()
-        .scroll(ScrollSpec { stick_bottom: false })
-        .on_scroll_offset(move |pos: ScrollPos| {
+    super::attach_smooth_scroll(
+        col()
+            .w_full()
+            .h_full()
+            .px(42.0)
+            .py(24.0)
+            .items_center(),
+        "store-wishlist-view",
+        false,
+    )
+        .chain_scroll_offset(move |pos: ScrollPos| {
             wl_scroll_y.store(pos.offset[1].to_bits(), Ordering::Relaxed);
         })
         .child(stage)
@@ -1797,13 +1801,15 @@ fn dossier_view(s: &AppState, gp: GamePalette) -> El {
         .child(bg_hero)
         .child(bg_scrim)
         .child(
-            col()
-                .key("dossier-scroll")
-                .w_full()
-                .h_full()
-                .px(28.0)
-                .py(18.0)
-                .scroll(ScrollSpec { stick_bottom: false })
+            super::attach_smooth_scroll(
+                col()
+                    .w_full()
+                    .h_full()
+                    .px(28.0)
+                    .py(18.0),
+                "dossier-scroll",
+                false,
+            )
                 .child(
                     col()
                         .w_full()

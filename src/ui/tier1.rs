@@ -319,7 +319,7 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
         .child(search_bar)
         .child(controls)
         .child(
-            list.scroll(ScrollSpec { stick_bottom: false })
+            super::attach_smooth_scroll(list, "library-list-scroll", false)
                 .grow(1.0)
                 .min_h(0.0),
         )

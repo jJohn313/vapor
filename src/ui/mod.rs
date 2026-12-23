@@ -16,6 +16,54 @@ use rune::{
 use std::borrow::Cow;
 use std::rc::Rc;
 
+/// Attach airy, spring-decelerated mouse-wheel scrolling to any Rune viewport.
+/// Trackpad pixel-delta gestures (`ev.precise`) pass straight through untouched for 1:1 momentum.
+pub fn attach_smooth_scroll(el: El, key: &'static str, stick_bottom: bool) -> El {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static STATES: OnceLock<Mutex<HashMap<&'static str, (f32, f32, Option<f32>)>>> =
+        OnceLock::new();
+    let states = STATES.get_or_init(|| Mutex::new(HashMap::new()));
+
+    el.key(key)
+        .scroll(ScrollSpec { stick_bottom })
+        .chain_scroll_offset(move |at: rune::ScrollPos| {
+            if let Ok(mut map) = states.lock() {
+                let entry = map.entry(key).or_insert((0.0, 0.0, None));
+                entry.0 = at.offset[1];
+                entry.1 = at.max[1];
+                if let Some(t) = entry.2 {
+                    if (at.offset[1] - t).abs() < 0.8 {
+                        entry.2 = None;
+                    }
+                }
+            }
+        })
+        .on_wheel(move |_s: &mut AppState, ev: rune::WheelEvent, tx: &mut rune::Tx| {
+            if ev.precise || ev.dy == 0.0 || ev.mods.ctrl {
+                return false;
+            }
+            let Ok(mut map) = states.lock() else {
+                return false;
+            };
+            let entry = map.entry(key).or_insert((0.0, 0.0, None));
+            let (cur, max_y, tgt) = *entry;
+            if max_y <= 0.5 {
+                return false;
+            }
+            let base = tgt.unwrap_or(cur);
+            let base = if (ev.dy < 0.0 && base < cur) || (ev.dy > 0.0 && base > cur) {
+                cur
+            } else {
+                base
+            };
+            let next = (base - ev.dy * 1.2).clamp(0.0, max_y);
+            entry.2 = Some(next);
+            tx.scroll_to_with(key, 0.0, next, rune::Spring::from_motion(0.32, 0.0));
+            true
+        })
+}
+
 pub fn root_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let gp = s.active_palette();
     let stage = match s.app_mode {
@@ -4737,12 +4785,16 @@ fn mod_bisector_modal(s: &AppState, gp: GamePalette) -> El {
                                 BisectModKind::Workshop => "Workshop",
                             };
                             let mut right_meta = row().gap(6.0).center_y();
-                            if m.suggested_pin && !is_pinned {
+                            if m.suggested_pin {
                                 let badge_lbl = m.pin_reason.as_deref().unwrap_or("Framework");
                                 right_meta = right_meta.child(
                                     text(badge_lbl)
                                         .font(typo::BADGE)
-                                        .color(palette::UPDATE_AMBER),
+                                        .color(if is_pinned {
+                                            gp.primary.alpha(0.85)
+                                        } else {
+                                            palette::UPDATE_AMBER
+                                        }),
                                 );
                             }
                             right_meta = right_meta

@@ -380,10 +380,13 @@ pub fn estimate_rig_performance(
             .clamp(15.0, 360.0)
     });
 
-    // Apply VRAM penalty if rig is short on recommended VRAM
-    let vram_factor = match vram_status {
-        FitStatus::Short => 0.72,
-        FitStatus::Tight => 0.90,
+    // Apply VRAM penalty if rig is short on recommended VRAM (modest 12/16 GB gap is far milder than <8 GB)
+    let vram_factor = match (vram_status, req_vram) {
+        (FitStatus::Short, Some(req)) if rig.gpu_vram_gb >= 10.0 && req - rig.gpu_vram_gb <= 4.5 => {
+            0.90
+        }
+        (FitStatus::Short, _) => 0.72,
+        (FitStatus::Tight, _) => 0.90,
         _ => 1.0,
     };
 
@@ -995,6 +998,10 @@ fn parse_required_vram_gb(specs: &[(String, String)]) -> Option<f32> {
             let low = v.to_lowercase();
             if low.contains("4080") || low.contains("7900") || low.contains("6800") {
                 return Some(16.0);
+            } else if low.contains("3080 ti") {
+                return Some(12.0);
+            } else if low.contains("3080") {
+                return Some(10.0);
             } else if low.contains("4070") || low.contains("3060") || low.contains("6700") {
                 return Some(12.0);
             } else if low.contains("3070")

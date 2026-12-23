@@ -68,7 +68,8 @@ use crate::steam::{
     load_owned_games_for_account, load_owned_package_appids, load_primary_steamid64,
     load_steam_accounts, load_steam_shortcuts_vdf, load_user_overrides,
     log_indicates_shim_drm_failure, manifest_needs_update, measure_game_linux_disk_bloat, open_path_or_url,
-    pause_or_stop_download_on_steam, pick_executable_dialog, poll_live_download_telemetry,
+    pause_or_stop_download_on_steam, pick_executable_dialog, parse_latest_verify_result,
+    poll_live_download_telemetry,
     query_gpu_vram_mb, read_cached_drm_meta, read_config_key, read_disabled_dlcs_for_app,
     read_game_crash_log_tail, read_manifest_name, running_steam_is_offline, save_config_keys,
     save_custom_non_steam_games, save_download_region_cell_id, save_primary_steamid64,
@@ -7579,7 +7580,8 @@ impl AppState {
                     });
                 }
                 let toast_msg = if done.is_verify {
-                    format!("{} — integrity verified", done.title)
+                    let summary = parse_latest_verify_result(done.appid);
+                    format!("{} — {summary}", done.title)
                 } else {
                     format!("{} ready to play", done.title)
                 };
