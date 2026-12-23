@@ -20,25 +20,18 @@
   ],
   "1091500": [
     "cyber engine tweaks",
+    "cyber_engine_tweaks",
     "cet",
     "red4ext",
     "redscript",
     "archivexl",
     "tweakxl",
     "codeware",
-    "equipment-ex",
-    "equipmentex",
-    "mod settings",
-    "native settings",
     "input loader",
-    "browser extension",
-    "audioware",
-    "virtual atelier",
+    "input_loader",
     "reddata",
     "redfilesystem",
-    "redhottools",
-    "appearance menu mod",
-    "material and texture override"
+    "redhttpclient"
   ],
   "489830": [
     "skse",

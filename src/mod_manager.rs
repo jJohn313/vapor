@@ -2469,30 +2469,25 @@ pub fn is_likely_baseline_mod(name: &str, _root_label: &str) -> bool {
     let clean_stem = stem
         .trim_start_matches(|c: char| c.is_ascii_digit() || c == '_' || c == '-' || c == ' ');
 
-    if clean_stem == "cet" || clean_stem == "mcm" || clean_stem == "amm" {
+    if clean_stem == "cet" || clean_stem == "mcm" {
         return true;
     }
 
-    // Tokens that clothing/addon mods often append as suffixes (e.g. `Outfit_ArchiveXL.archive`):
-    // only match when the mod's own stem starts with or equals the framework name!
+    // Strict core runtime loaders/extenders only (never feature/content mods like EquipmentEx or
+    // anything containing the generic word "framework" — those belong in the bisect pool!).
     const PREFIX_FRAMEWORKS: &[&str] = &[
         "archivexl",
         "tweakxl",
         "codeware",
         "red4ext",
         "redscript",
-        "equipment-ex",
-        "equipmentex",
-        "virtual atelier",
-        "audioware",
         "cyber engine tweaks",
-        "mod settings",
-        "native settings",
+        "cyber_engine_tweaks",
         "input loader",
-        "browser extension",
+        "input_loader",
         "reddata",
         "redfilesystem",
-        "redhottools",
+        "redhttpclient",
     ];
     for tok in PREFIX_FRAMEWORKS {
         if let Some(rest) = clean_stem.strip_prefix(tok) {
@@ -2506,7 +2501,7 @@ pub fn is_likely_baseline_mod(name: &str, _root_label: &str) -> bool {
         }
     }
 
-    // Unambiguous engine/loader framework keywords safe for substring matching
+    // Unambiguous engine/loader binaries safe for substring matching (no generic "framework"!)
     const CONTAINS_FRAMEWORKS: &[&str] = &[
         "bepinex",
         "ue4ss",
@@ -2526,16 +2521,8 @@ pub fn is_likely_baseline_mod(name: &str, _root_label: &str) -> bool {
         "mod loader",
         "dinput8",
         "engine fixes",
-        "unofficial patch",
         "corelib",
         "core lib",
-        "framework",
-        "skyui",
-        "mod configuration menu",
-        "uiextensions",
-        "base mod",
-        "material and texture override",
-        "appearance menu mod",
     ];
     CONTAINS_FRAMEWORKS.iter().any(|n| clean_stem.contains(n))
 }
@@ -3014,7 +3001,19 @@ mod bisect_tests {
     fn baseline_db_and_local_dep_scanners_auto_pin_dependencies() {
         let cp_stems = load_baseline_mod_stems(1091500);
         assert!(cp_stems.contains("archivexl"));
+        assert!(cp_stems.contains("tweakxl"));
+        assert!(cp_stems.contains("codeware"));
+        assert!(cp_stems.contains("redscript"));
+        assert!(cp_stems.contains("red4ext"));
         assert!(cp_stems.contains("bepinex"));
+        assert!(!cp_stems.contains("equipmentex"));
+        assert!(!is_likely_baseline_mod("EquipmentEx.archive", "Archives"));
+        assert!(!is_likely_baseline_mod("Magazine_Framework.archive", "Archives"));
+        assert!(!is_likely_baseline_mod("008_UV_Framework.archive", "Archives"));
+        assert!(is_likely_baseline_mod("ArchiveXL", "RED4ext"));
+        assert!(is_likely_baseline_mod("TweakXL", "RED4ext"));
+        assert!(is_likely_baseline_mod("Codeware", "RED4ext"));
+        assert!(is_likely_baseline_mod("cyber_engine_tweaks.asi", "Plugins"));
 
         let stardew = r#"{"Name":"Test","Dependencies":[{"UniqueID":"Pathoschild.ContentPatcher","IsRequired":true}]}"#;
         let sd_deps = parse_json_manifest_dependencies(stardew);
