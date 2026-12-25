@@ -354,7 +354,8 @@ pub struct SystemLaunchProfile {
 
 impl SystemLaunchProfile {
     pub fn detect() -> Self {
-        let (monitor_w, monitor_h, refresh_hz, hdr_capable, vrr_capable) = detect_primary_monitor();
+        let (monitor_w, monitor_h, refresh_hz, hdr_capable, vrr_capable, monitor_scale) =
+            detect_primary_monitor_with_scale();
         let (gpu_vendor, is_hybrid_gpu) = detect_gpu_profile();
         let is_wayland = detect_is_wayland();
         let is_battery_device = detect_is_battery_device();
@@ -367,7 +368,6 @@ impl SystemLaunchProfile {
         let has_taskset = cmd_exists("taskset");
         let pcore_mask = detect_hybrid_pcore_mask();
         let vulkan_layers = discover_vulkan_layers();
-        let monitor_scale = crate::launch_classifier::detect_monitor_scale();
         let (has_lsfg_vk, lossless_dll_path) = crate::launch_classifier::detect_lsfg_vk_and_dll();
 
         Self {
@@ -1076,13 +1076,7 @@ fn extract_first_json_kv(body: &str) -> Option<(String, String)> {
 }
 
 fn cmd_exists(bin: &str) -> bool {
-    Command::new("which")
-        .arg(bin)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    crate::steam::has_cli_on_path(bin)
 }
 
 fn detect_is_wayland() -> bool {
@@ -1152,9 +1146,9 @@ fn detect_gpu_profile() -> (String, bool) {
 /// General-purpose Linux display discovery across Hyprland, wlroots (`wlr-randr`), KDE (`kscreen-doctor`), and X11 (`xrandr`).
 /// Parse `hyprctl monitors -j` selecting the focused (or highest-refresh real) monitor,
 /// ignoring virtual `HEADLESS-*` outputs, and reading the true `"vrr"` boolean instead of guessing.
-pub fn parse_hyprland_monitors_json(json: &str) -> Option<(u32, u32, u32, bool, bool)> {
+pub fn parse_hyprland_monitors_with_scale(json: &str) -> Option<(u32, u32, u32, bool, bool, f32)> {
     // Split top-level monitor objects `{ ... }` in `hyprctl monitors -j`
-    let mut best: Option<(bool, u32, u32, u32, bool, bool)> = None; // (focused, hz, w, h, hdr, vrr)
+    let mut best: Option<(bool, u32, u32, u32, bool, bool, f32)> = None; // (focused, hz, w, h, hdr, vrr, scale)
     let bytes = json.as_bytes();
     let mut depth = 0i32;
     let mut in_str = false;
@@ -1210,14 +1204,18 @@ pub fn parse_hyprland_monitors_json(json: &str) -> Option<(u32, u32, u32, bool, 
                             || obj.contains("HDR")
                             || obj.contains("2101010")
                             || obj.contains("10bit");
+                        let scale = extract_json_num(obj, "\"scale\":")
+                            .map(|s| s as f32)
+                            .filter(|&s| s > 0.1)
+                            .unwrap_or(1.0);
                         let replace = match best {
                             None => true,
-                            Some((b_foc, b_hz, _, _, _, _)) => {
+                            Some((b_foc, b_hz, _, _, _, _, _)) => {
                                 (focused && !b_foc) || (focused == b_foc && hz > b_hz)
                             }
                         };
                         if replace {
-                            best = Some((focused, hz.max(60), w, h, hdr, vrr));
+                            best = Some((focused, hz.max(60), w, h, hdr, vrr, scale));
                         }
                     }
                 }
@@ -1226,7 +1224,11 @@ pub fn parse_hyprland_monitors_json(json: &str) -> Option<(u32, u32, u32, bool, 
         }
     }
 
-    best.map(|(_, hz, w, h, hdr, vrr)| (w, h, hz, hdr, vrr))
+    best.map(|(_, hz, w, h, hdr, vrr, scale)| (w, h, hz, hdr, vrr, scale))
+}
+
+pub fn parse_hyprland_monitors_json(json: &str) -> Option<(u32, u32, u32, bool, bool)> {
+    parse_hyprland_monitors_with_scale(json).map(|(w, h, hz, hdr, vrr, _)| (w, h, hz, hdr, vrr))
 }
 
 /// Detect Intel hybrid CPU P-core CPU list from Linux sysfs (`/sys/devices/cpu_core/cpus`).
@@ -1243,8 +1245,8 @@ fn detect_hybrid_pcore_mask() -> Option<String> {
     }
 }
 
-fn detect_primary_monitor() -> (u32, u32, u32, bool, bool) {
-    // 1. Hyprland
+fn detect_primary_monitor_with_scale() -> (u32, u32, u32, bool, bool, f32) {
+    // 1. Hyprland (single IPC call yields geometry, refresh rate, HDR, VRR, and fractional scale)
     if let Ok(out) = Command::new("hyprctl")
         .args(["monitors", "-j"])
         .stdin(Stdio::null())
@@ -1253,7 +1255,7 @@ fn detect_primary_monitor() -> (u32, u32, u32, bool, bool) {
     {
         if out.status.success() {
             let json = String::from_utf8_lossy(&out.stdout);
-            if let Some(res) = parse_hyprland_monitors_json(&json) {
+            if let Some(res) = parse_hyprland_monitors_with_scale(&json) {
                 return res;
             }
         }
@@ -1267,8 +1269,17 @@ fn detect_primary_monitor() -> (u32, u32, u32, bool, bool) {
     {
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
-            if let Some(res) = parse_wlr_randr_output(&txt) {
-                return res;
+            if let Some((w, h, hz, hdr, vrr)) = parse_wlr_randr_output(&txt) {
+                let scale = txt
+                    .lines()
+                    .find_map(|line| {
+                        line.trim()
+                            .strip_prefix("Scale:")
+                            .and_then(|rest| rest.trim().parse::<f32>().ok())
+                            .filter(|&v| v > 0.1)
+                    })
+                    .unwrap_or(1.0);
+                return (w, h, hz, hdr, vrr, scale);
             }
         }
     }
@@ -1282,8 +1293,8 @@ fn detect_primary_monitor() -> (u32, u32, u32, bool, bool) {
     {
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
-            if let Some(res) = parse_kscreen_output(&txt) {
-                return res;
+            if let Some((w, h, hz, hdr, vrr)) = parse_kscreen_output(&txt) {
+                return (w, h, hz, hdr, vrr, 1.0);
             }
         }
     }
@@ -1297,13 +1308,13 @@ fn detect_primary_monitor() -> (u32, u32, u32, bool, bool) {
     {
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
-            if let Some(res) = parse_xrandr_output(&txt) {
-                return res;
+            if let Some((w, h, hz, hdr, vrr)) = parse_xrandr_output(&txt) {
+                return (w, h, hz, hdr, vrr, 1.0);
             }
         }
     }
 
-    (1920, 1080, 60, false, false)
+    (1920, 1080, 60, false, false, 1.0)
 }
 
 fn parse_wlr_randr_output(txt: &str) -> Option<(u32, u32, u32, bool, bool)> {

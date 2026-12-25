@@ -47,13 +47,13 @@ use crate::patch_chainer::{
     run_patch_chain, save_baseline_manifest,
 };
 use crate::steam::{
-    CachedStoreMeta, CloudFileDiff, CloudStateRaw, CloudSyncReport, DOWNLOAD_REGIONS, GameDlcEntry,
+    CachedBinaryInspection, CachedStoreMeta, CloudFileDiff, CloudStateRaw, CloudSyncReport, DOWNLOAD_REGIONS, GameDlcEntry,
     InstallDriveOption, LaunchContext, LiveDownloadTelemetry, LocalModEntry, MoveProgress,
     NonSteamGame,
     OrphanBloatEntry, OwnedGameStub, ProtonInstallOutcome, ProtonReleaseInfo, ShortcutSyncOutcome,
     SteamAccount, SystemReadiness, UserGameOverride, WorkshopSyncEvent,
     acknowledge_steam_interstitials_and_check_active, any_account_owned_cache_stale, app_data_dir,
-    apply_download_region_live_cdp, check_remote_updates_cached, delete_orphan_dir, detect_system_readiness,
+    apply_download_region_live_cdp, awacy_cache_mtime_secs, check_remote_updates_cached, delete_orphan_dir, detect_system_readiness,
     discover_install_drives, discover_proton_runtimes, dispatch_move_install_folder,
     dispatch_real_download, dispatch_real_game_launch, dispatch_real_uninstall,
     dispatch_toggle_dlc, dispatch_verify_game_files, download_region_name,
@@ -61,18 +61,18 @@ use crate::steam::{
     format_relative_timestamp, generate_non_steam_id, hide_non_steam_shortcut_id, home_dir,
     inspect_cloud_file_diffs, inspect_install_binary_and_ac, inspect_steam_cloud_and_saves,
     install_ge_proton_release_with_progress, install_workshop_mod_real, is_game_or_launcher_alive,
-    is_proton_runtime_installed, launch_non_steam_game, launch_official_steam_add_account,
+    is_known_native_vac_appid, is_proton_runtime_installed, launch_non_steam_game, launch_official_steam_add_account,
     launch_official_steam_login, launch_winetricks_in_prefix, list_game_executables,
-    load_appinfo_dlc_catalog, load_awacy_anticheat_map, load_cached_workshop_details,
+    load_appinfo_dlc_catalog, load_awacy_anticheat_map, load_binary_inspect_cache, load_cached_workshop_details,
     load_custom_non_steam_games, load_download_region_cell_id, load_goldberg_unlocked_achievements,
     load_local_achievements, load_local_app_configs, load_owned_games_catalog_ext,
     load_owned_games_for_account, load_owned_package_appids, load_primary_steamid64,
     load_steam_accounts, load_steam_shortcuts_vdf, load_user_overrides,
     log_indicates_shim_drm_failure, manifest_needs_update, measure_game_linux_disk_bloat, open_path_or_url,
-    pause_or_stop_download_on_steam, pick_executable_dialog, parse_latest_verify_result,
+    path_mtime_secs, pause_or_stop_download_on_steam, pick_executable_dialog, parse_latest_verify_result,
     poll_live_download_telemetry,
     query_gpu_vram_mb, read_cached_drm_meta, read_config_key, read_disabled_dlcs_for_app,
-    read_game_crash_log_tail, read_manifest_name, running_steam_is_offline, save_config_keys,
+    read_game_crash_log_tail, read_manifest_name, running_steam_is_offline, save_binary_inspect_cache, save_config_keys,
     save_custom_non_steam_games, save_download_region_cell_id, save_primary_steamid64,
     save_user_overrides, scan_installed_manifests, scan_orphaned_linux_bloat,
     set_loginusers_offline_mode, shutdown_steam_if_idle,
@@ -284,7 +284,60 @@ pub struct GameEntry {
     pub non_steam_exe: Option<String>,
     pub from_steam_shortcuts: bool,
     pub recommended_proton: Option<ProtonRecommendation>,
+    pub details_hydrated: bool,
     pub palette: GamePalette,
+}
+
+#[derive(Clone)]
+struct HydrateJobSpec {
+    appid: u32,
+    title: String,
+    install_path: PathBuf,
+    library_root: PathBuf,
+    saves_path: String,
+    build_id: u64,
+    dir_mtime: u64,
+    awacy_mtime: u64,
+    owner_uid32: Option<u32>,
+    is_non_steam: bool,
+    is_native_hint: bool,
+    has_explicit_runtime: bool,
+    mods_dir_override: Option<String>,
+    custom_dirs: Vec<(String, String)>,
+    cached_drm_notice: Option<String>,
+    cached_is_online_only: bool,
+    shim_blocked: bool,
+    binary_cache_hit: bool,
+    owned_package_appids: Arc<HashSet<u32>>,
+}
+
+struct GameHydrationResult {
+    appid: u32,
+    is_non_steam: bool,
+    has_explicit_runtime: bool,
+    binary_updated: bool,
+    is_native_linux: bool,
+    engine_mode: Option<EngineMode>,
+    mods_dir: String,
+    mod_engine_hint: Option<String>,
+    mod_roots: Vec<ModRoot>,
+    local_mods: Vec<LocalModEntry>,
+    workshop_supported: Option<bool>,
+    workshop_mods: Vec<WorkshopMod>,
+    achievements: Vec<Achievement>,
+    cloud_status: Option<CloudStatus>,
+    cloud_detail: Option<String>,
+    dlcs: Vec<GameDlcEntry>,
+    hltb_hours: Option<f32>,
+}
+
+#[derive(Default)]
+struct HydrateQueueState {
+    queue: VecDeque<HydrateJobSpec>,
+    queued_ids: HashSet<u32>,
+    specs_by_id: HashMap<u32, HydrateJobSpec>,
+    hydrated_ids: HashSet<u32>,
+    reset_gen: u64,
 }
 
 impl GameEntry {
@@ -1053,14 +1106,22 @@ pub struct AppState {
     last_lib_sync_t: f64,
     lib_sync_in_flight: bool,
     pub fetched_appids: HashSet<u32>,
+    workshop_meta_fetched: HashSet<u32>,
+    hydrate_specs: HashMap<u32, HydrateJobSpec>,
+    hydrate_worker: Arc<(Mutex<HydrateQueueState>, Condvar)>,
+    hydrate_rx: Receiver<GameHydrationResult>,
+    hydrate_tx: Sender<GameHydrationResult>,
 }
 
 impl AppState {
     pub fn new() -> Self {
+        let prof_boot = std::env::var_os("VAPOR_PROFILE_BOOT").is_some();
+        let t_total = std::time::Instant::now();
         sync_awacy_if_stale();
         sync_baseline_mods_db_if_stale();
         ensure_thunderstore_cache_async();
         // Run independent startup probes concurrently instead of blocking frame 1 serially
+        let t_probes = std::time::Instant::now();
         let (
             accounts,
             available_runtimes,
@@ -1069,12 +1130,14 @@ impl AppState {
             system_readiness,
             overrides,
             custom_mod_roots,
+            binary_inspect_cache,
         ) = std::thread::scope(|s| {
             let h_acc = s.spawn(load_steam_accounts);
             let h_rt = s.spawn(discover_proton_runtimes);
             let h_pkg = s.spawn(load_owned_package_appids);
             let h_sys = s.spawn(SystemLaunchProfile::detect);
             let h_ready = s.spawn(detect_system_readiness);
+            let h_bin = s.spawn(load_binary_inspect_cache);
             let overrides = load_user_overrides();
             let custom_mod_roots = load_custom_mod_roots();
             (
@@ -1085,8 +1148,12 @@ impl AppState {
                 h_ready.join().unwrap_or_default(),
                 overrides,
                 custom_mod_roots,
+                h_bin.join().unwrap_or_default(),
             )
         });
+        if prof_boot {
+            eprintln!("[vapor-boot] probes={}ms", t_probes.elapsed().as_millis());
+        }
         let saved_primary = load_primary_steamid64();
         let primary_idx = saved_primary
             .and_then(|sid| accounts.iter().position(|a| a.steamid64 == sid))
@@ -1103,14 +1170,16 @@ impl AppState {
         let has_steam_api_key = read_config_key("STEAM_API_KEY").is_some();
         let has_sgdb_api_key = read_config_key("STEAMGRIDDB_API_KEY").is_some();
 
-        let real_games = build_real_library(
+        let (real_games, hydrate_specs) = build_real_library(
             &accounts,
             primary_idx,
             &overrides,
             &custom_mod_roots,
             &available_runtimes,
             &owned_package_appids,
+            &binary_inspect_cache,
             false,
+            prof_boot,
         );
         let mut games = if real_games.is_empty() {
             build_fallback_library(&available_runtimes)
@@ -1119,6 +1188,7 @@ impl AppState {
         };
 
         // Decode ONLY the single currently selected game's artwork into fixed-size reused active slots
+        let t_art = std::time::Instant::now();
         let active_banner = Pixels::new();
         let active_logo = Pixels::new();
         let mut active_logo_visible = false;
@@ -1141,6 +1211,9 @@ impl AppState {
                 data: decoded,
             });
             release_freed_heap_to_os();
+        }
+        if prof_boot {
+            eprintln!("[vapor-boot] first_art={}ms", t_art.elapsed().as_millis());
         }
 
         let init_pal = games[0].palette;
@@ -1210,8 +1283,34 @@ impl AppState {
         let (net_io_tx, net_io_rx) = channel::<NetIoJob>();
         let (probe_io_tx, probe_io_rx) = channel::<ProbeIoJob>();
         let (bloat_tx, bloat_rx) = channel::<(u32, f32, f32)>();
+        let (hydrate_tx, hydrate_rx) = channel::<GameHydrationResult>();
+        let mut init_hydrate_q = VecDeque::new();
+        let mut init_hydrate_ids = HashSet::new();
+        for g in &games {
+            if let Some(spec) = hydrate_specs.get(&g.appid) {
+                if init_hydrate_ids.insert(g.appid) {
+                    init_hydrate_q.push_back(spec.clone());
+                }
+            }
+        }
+        let hydrate_worker = Arc::new((
+            Mutex::new(HydrateQueueState {
+                queue: init_hydrate_q,
+                queued_ids: init_hydrate_ids,
+                specs_by_id: hydrate_specs.clone(),
+                hydrated_ids: HashSet::new(),
+                reset_gen: 0,
+            }),
+            Condvar::new(),
+        ));
         let store_art_worker = Arc::new((Mutex::new(StoreArtQueue::default()), Condvar::new()));
         if !cfg!(test) {
+            spawn_game_hydrate_worker(
+                Arc::clone(&hydrate_worker),
+                hydrate_tx.clone(),
+                Arc::clone(&worker_waker),
+                binary_inspect_cache,
+            );
             spawn_store_art_worker(
                 Arc::clone(&store_art_worker),
                 store_art_tx,
@@ -1398,6 +1497,11 @@ impl AppState {
             last_lib_sync_t: -100.0,
             lib_sync_in_flight: false,
             fetched_appids: HashSet::new(),
+            workshop_meta_fetched: HashSet::new(),
+            hydrate_specs,
+            hydrate_worker,
+            hydrate_rx,
+            hydrate_tx,
         };
         if !cfg!(test) {
             let ptx = s.proton_update_tx.clone();
@@ -1423,6 +1527,9 @@ impl AppState {
         }
         s.enqueue_neighbor_prefetch(0);
         s.request_live_telemetry_for_selected();
+        if prof_boot {
+            eprintln!("[vapor-boot] total={}ms (games={})", t_total.elapsed().as_millis(), s.games.len());
+        }
         s
     }
 
@@ -2911,9 +3018,237 @@ impl AppState {
                 .or_else(|| self.games[idx].local_mods.first().map(|m| m.id));
             self.aurora_target_colors = self.games[idx].palette.aurora_rgb;
             self.aurora_dirty = true;
+            if !self.games[idx].details_hydrated {
+                if !self.games[idx].is_installed() {
+                    self.hydrate_uninstalled_game_cached(idx);
+                } else {
+                    self.prioritize_game_hydration(idx);
+                }
+            }
             self.request_art_async(idx, false);
             self.request_live_telemetry_for_selected();
         }
+    }
+
+    fn hydrate_uninstalled_game_cached(&mut self, idx: usize) {
+        let Some(g) = self.games.get_mut(idx) else {
+            return;
+        };
+        if g.is_installed() || g.details_hydrated {
+            return;
+        }
+        let cached = fetch_cached_meta_only(g.appid);
+        if g.developer.is_none() {
+            g.developer = cached.developer;
+        }
+        if g.release_year.is_none() {
+            g.release_year = cached.release_year;
+        }
+        if let Some(desc) = cached.short_desc {
+            g.description = desc;
+        }
+        if let Some(p) = cached.live_players {
+            g.live_players = p;
+        }
+        if let Some(ws) = cached.has_workshop {
+            g.workshop_supported = ws;
+        }
+        if g.hltb_hours.is_none() {
+            g.hltb_hours = fetch_cached_hltb_only(g.appid);
+        }
+        g.details_hydrated = true;
+    }
+
+    fn prioritize_game_hydration(&self, idx: usize) {
+        if cfg!(test) {
+            return;
+        }
+        let mut priority_ids = Vec::with_capacity(3);
+        if let Some(g) = self.games.get(idx) {
+            if g.is_installed() && !g.details_hydrated {
+                priority_ids.push(g.appid);
+            }
+        }
+        if let Some(next) = self.games.get(idx + 1) {
+            if next.is_installed() && !next.details_hydrated {
+                priority_ids.push(next.appid);
+            }
+        }
+        if idx > 0 {
+            if let Some(prev) = self.games.get(idx - 1) {
+                if prev.is_installed() && !prev.details_hydrated {
+                    priority_ids.push(prev.appid);
+                }
+            }
+        }
+        if priority_ids.is_empty() {
+            return;
+        }
+        let (lock, cvar) = &*self.hydrate_worker;
+        if let Ok(mut st) = lock.lock() {
+            let mut moved = false;
+            for appid in priority_ids.into_iter().rev() {
+                if st.hydrated_ids.contains(&appid) {
+                    continue;
+                }
+                let Some(spec) = st.specs_by_id.get(&appid).cloned() else {
+                    continue;
+                };
+                if st.queued_ids.contains(&appid) {
+                    st.queue.retain(|q| q.appid != appid);
+                } else {
+                    st.queued_ids.insert(appid);
+                }
+                st.queue.push_front(spec);
+                moved = true;
+            }
+            if moved {
+                cvar.notify_one();
+            }
+        }
+    }
+
+    pub fn ensure_game_hydrated_sync(&mut self, idx: usize) {
+        let Some(appid) = self.games.get(idx).map(|g| g.appid) else {
+            return;
+        };
+        if !self.games[idx].is_installed() {
+            self.hydrate_uninstalled_game_cached(idx);
+            return;
+        }
+        if self.games[idx].details_hydrated {
+            return;
+        }
+        let Some(spec) = self.hydrate_specs.get(&appid).cloned() else {
+            self.games[idx].details_hydrated = true;
+            return;
+        };
+        let mut awacy_cache = None;
+        let mut dlc_cache = None;
+        let mut bin_cache = if !spec.binary_cache_hit {
+            load_binary_inspect_cache()
+        } else {
+            HashMap::new()
+        };
+        let mut dirty_bin = false;
+        let res = compute_game_hydration(
+            &spec,
+            &mut awacy_cache,
+            &mut dlc_cache,
+            &mut bin_cache,
+            &mut dirty_bin,
+        );
+        if dirty_bin && !cfg!(test) {
+            save_binary_inspect_cache(&bin_cache);
+        }
+        let (lock, _) = &*self.hydrate_worker;
+        if let Ok(mut st) = lock.lock() {
+            st.hydrated_ids.insert(appid);
+            st.queued_ids.remove(&appid);
+            st.queue.retain(|q| q.appid != appid);
+        }
+        self.apply_game_hydration(res);
+    }
+
+    fn apply_game_hydration(&mut self, res: GameHydrationResult) -> bool {
+        let Some(gidx) = self.games.iter().position(|g| g.appid == res.appid) else {
+            return false;
+        };
+        let is_selected = gidx == self.selected_idx;
+        let mut ws_needs_meta = false;
+        {
+            let g = &mut self.games[gidx];
+            if res.binary_updated {
+                g.is_native_linux = res.is_native_linux;
+                if let Some(em) = res.engine_mode {
+                    g.engine_mode = em;
+                }
+                if !res.has_explicit_runtime {
+                    if res.is_native_linux && g.runtime != "Native Linux" {
+                        g.runtime = "Native Linux".to_string();
+                    } else if !res.is_native_linux && g.runtime == "Native Linux" {
+                        g.runtime = self
+                            .available_runtimes
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "Steam Default".to_string());
+                    }
+                }
+            }
+            if !self.overrides.contains_key(&res.appid)
+                || self
+                    .overrides
+                    .get(&res.appid)
+                    .and_then(|o| o.mods_dir.as_deref())
+                    .is_none()
+            {
+                g.mods_dir = res.mods_dir;
+            }
+            g.mod_engine_hint = res.mod_engine_hint;
+            g.mod_roots = res.mod_roots;
+            g.local_mods = res.local_mods;
+            if let Some(ws) = res.workshop_supported {
+                g.workshop_supported = ws;
+            }
+            if !res.is_non_steam {
+                g.mods = res.workshop_mods;
+                g.achievements = res.achievements;
+                if let Some(cs) = res.cloud_status {
+                    g.cloud_status = cs;
+                }
+                if let Some(cd) = res.cloud_detail {
+                    g.cloud_detail = cd;
+                }
+                g.dlcs = res.dlcs;
+            }
+            if g.hltb_hours.is_none() {
+                g.hltb_hours = res.hltb_hours;
+            }
+            g.details_hydrated = true;
+            if is_selected && !g.mods.is_empty() {
+                ws_needs_meta = true;
+            }
+        }
+        if is_selected {
+            if !self.editing_mods_dir {
+                self.mods_dir_input = TextEdit::new(&self.games[gidx].mods_dir);
+            }
+            if self.selected_mod_id.is_none() {
+                self.selected_mod_id = self.games[gidx]
+                    .mods
+                    .first()
+                    .map(|m| m.id)
+                    .or_else(|| self.games[gidx].local_mods.first().map(|m| m.id));
+            }
+            if self.tier == ViewTier::Tier2 {
+                self.merge_goldberg_achievements_for_game(gidx);
+                self.request_achievement_emblems_async(gidx);
+                self.hydrate_bisect_for_selected();
+            }
+            if ws_needs_meta
+                && self.fetched_appids.contains(&res.appid)
+                && self.workshop_meta_fetched.insert(res.appid)
+                && !cfg!(test)
+            {
+                let g = &self.games[gidx];
+                let workshop_ids: Vec<u64> = g
+                    .mods
+                    .iter()
+                    .filter(|m| m.installed)
+                    .map(|m| m.id)
+                    .collect();
+                if !workshop_ids.is_empty() {
+                    let steamid64 = self.active_account().map(|a| a.steamid64);
+                    let _ = self.net_io_tx.send(NetIoJob::Telemetry {
+                        appid: g.appid,
+                        title: g.title.clone(),
+                        steamid64,
+                        workshop_ids,
+                    });
+                }
+            }
+        }
+        true
     }
 
     pub fn request_live_telemetry_for_selected(&mut self) {
@@ -2934,6 +3269,9 @@ impl AppState {
         };
         if !self.fetched_appids.insert(appid) {
             return;
+        }
+        if !workshop_ids.is_empty() {
+            self.workshop_meta_fetched.insert(appid);
         }
         let steamid64 = self.active_account().map(|a| a.steamid64);
         let _ = self.net_io_tx.send(NetIoJob::Telemetry {
@@ -3240,6 +3578,7 @@ impl AppState {
     }
 
     pub fn open_cloud_diff_resolver(&mut self, idx: usize) {
+        self.ensure_game_hydrated_sync(idx);
         let Some(game) = self.games.get(idx).cloned() else {
             return;
         };
@@ -3659,6 +3998,7 @@ impl AppState {
     }
 
     pub fn launch_game(&mut self, idx: usize, force_official: bool) {
+        self.ensure_game_hydrated_sync(idx);
         let Some(game) = self.games.get(idx) else {
             return;
         };
@@ -4317,6 +4657,8 @@ impl AppState {
     }
 
     pub fn open_mod_bisector(&mut self) {
+        let sel = self.selected_idx;
+        self.ensure_game_hydrated_sync(sel);
         let appid = self.selected_game().appid;
         if self.active_bisect.as_ref().is_some_and(|b| b.appid == appid) {
             self.mod_bisector_search = TextEdit::new("");
@@ -4943,24 +5285,48 @@ impl AppState {
     fn reload_library_for_active_account(&mut self, force_owned_refresh: bool) {
         let prev_appid = self.games.get(self.selected_idx).map(|g| g.appid);
         self.owned_package_appids = load_owned_package_appids();
-        let real = build_real_library(
+        let bin_cache = load_binary_inspect_cache();
+        let (real, hydrate_specs) = build_real_library(
             &self.accounts,
             self.active_account_idx,
             &self.overrides,
             &self.custom_mod_roots,
             &self.available_runtimes,
             &self.owned_package_appids,
+            &bin_cache,
             force_owned_refresh,
+            false,
         );
         if !real.is_empty() {
             self.games = real;
+            self.hydrate_specs = hydrate_specs;
             self.fetched_appids.clear();
+            self.workshop_meta_fetched.clear();
             self.art_lru.clear();
             let next_idx = prev_appid
                 .and_then(|id| self.games.iter().position(|g| g.appid == id))
                 .unwrap_or(0);
             self.selected_idx = next_idx.min(self.games.len().saturating_sub(1));
             self.active_art_appid = 0;
+            {
+                let (lock, cvar) = &*self.hydrate_worker;
+                if let Ok(mut st) = lock.lock() {
+                    st.queue.clear();
+                    st.queued_ids.clear();
+                    st.hydrated_ids.clear();
+                    st.specs_by_id = self.hydrate_specs.clone();
+                    st.reset_gen += 1;
+                    for g in &self.games {
+                        if let Some(spec) = self.hydrate_specs.get(&g.appid) {
+                            if st.queued_ids.insert(g.appid) {
+                                st.queue.push_back(spec.clone());
+                            }
+                        }
+                    }
+                    cvar.notify_one();
+                }
+            }
+            self.prioritize_game_hydration(self.selected_idx);
             if self.app_mode == AppMode::Library {
                 self.request_art_async(self.selected_idx, false);
             }
@@ -5190,6 +5556,7 @@ impl AppState {
     /// Launch the dynamic step-by-step Launch Options Walkthrough for the active game.
     pub fn open_launch_wizard(&mut self) {
         let idx = self.selected_idx;
+        self.ensure_game_hydrated_sync(idx);
         let Some(game) = self.games.get(idx) else {
             return;
         };
@@ -6356,13 +6723,22 @@ impl AppState {
         };
 
         let seed = (self.games.len() + 1) as u32;
-        let built = build_non_steam_game_entry(
+        let (built, spec) = build_non_steam_game_entry(
             entry,
             &self.overrides,
             &self.custom_mod_roots,
             &runtime,
             seed,
+            Arc::new(self.owned_package_appids.clone()),
         );
+        self.hydrate_specs.insert(built.appid, spec.clone());
+        {
+            let (lock, _) = &*self.hydrate_worker;
+            if let Ok(mut st) = lock.lock() {
+                st.hydrated_ids.remove(&built.appid);
+                st.specs_by_id.insert(built.appid, spec);
+            }
+        }
         self.games.retain(|g| g.appid != id);
         self.games.insert(0, built);
         self.add_game_modal_open = false;
@@ -6695,6 +7071,11 @@ impl AppState {
         let mut changed = false;
         if self.mod_list_scroll_dirty.swap(false, Ordering::Relaxed) {
             changed = true;
+        }
+        while let Ok(res) = self.hydrate_rx.try_recv() {
+            if self.apply_game_hydration(res) {
+                changed = true;
+            }
         }
 
         // 0. Drain off-thread decoded hero/logo art (drop stale rapid-scroll generations, cache in 6-slot LRU)
@@ -8184,26 +8565,27 @@ fn build_real_library(
     custom_mod_roots: &HashMap<u32, Vec<(String, String)>>,
     available_runtimes: &[String],
     owned_package_appids: &HashSet<u32>,
+    binary_inspect_cache: &HashMap<u32, CachedBinaryInspection>,
     force_owned_refresh: bool,
-) -> Vec<GameEntry> {
+    prof_boot: bool,
+) -> (Vec<GameEntry>, HashMap<u32, HydrateJobSpec>) {
     if cfg!(test) {
-        return Vec::new();
+        return (Vec::new(), HashMap::new());
     }
-    // Run heavy disk scans concurrently (manifests + AWACY JSON + multi-MB binary appinfo.vdf)
-    let (manifests, awacy_map, dlc_catalog) = std::thread::scope(|s| {
-        let h_mf = s.spawn(scan_installed_manifests);
-        let h_awacy = s.spawn(load_awacy_anticheat_map);
-        let h_dlc = s.spawn(load_appinfo_dlc_catalog);
-        (
-            h_mf.join().unwrap_or_default(),
-            h_awacy.join().unwrap_or_default(),
-            h_dlc.join().unwrap_or_default(),
-        )
-    });
+    let t_mf = std::time::Instant::now();
+    let manifests = scan_installed_manifests();
+    if prof_boot {
+        eprintln!(
+            "[vapor-boot] manifests={} ({}ms)",
+            manifests.len(),
+            t_mf.elapsed().as_millis()
+        );
+    }
     let primary_acc = accounts.get(primary_idx).or_else(|| accounts.first());
     let primary_sid64 = primary_acc.map(|a| a.steamid64);
 
     // Load per-account localconfigs & owned catalogs across ALL linked accounts
+    let t_acc = std::time::Instant::now();
     let mut per_acc_configs: HashMap<u64, HashMap<u32, crate::steam::LocalAppConfig>> =
         HashMap::new();
     let mut per_acc_catalogs: Vec<(SteamAccount, Vec<OwnedGameStub>)> = Vec::new();
@@ -8212,7 +8594,7 @@ fn build_real_library(
     if accounts.is_empty() {
         let fallback_cat = load_owned_games_catalog_ext(None, force_owned_refresh);
         if manifests.is_empty() && fallback_cat.is_empty() {
-            return Vec::new();
+            return (Vec::new(), HashMap::new());
         }
     } else {
         // Order: Primary first, then every linked alt
@@ -8248,10 +8630,13 @@ fn build_real_library(
             per_acc_catalogs.push((acc.clone(), cat));
         }
     }
+    if prof_boot {
+        eprintln!("[vapor-boot] accounts_cfgs={}ms", t_acc.elapsed().as_millis());
+    }
 
     let total_catalog_len: usize = per_acc_catalogs.iter().map(|(_, c)| c.len()).sum();
     if manifests.is_empty() && total_catalog_len == 0 {
-        return Vec::new();
+        return (Vec::new(), HashMap::new());
     }
 
     let primary_configs = primary_sid64
@@ -8265,97 +8650,42 @@ fn build_real_library(
 
     let mut installed_ids: HashSet<u32> = manifests.iter().map(|mf| mf.appid).collect();
     let mut entries = Vec::with_capacity(manifests.len() + total_catalog_len);
+    let mut hydrate_specs: HashMap<u32, HydrateJobSpec> = HashMap::with_capacity(manifests.len());
+    let shared_pkg_appids = Arc::new(owned_package_appids.clone());
+    let awacy_mtime = awacy_cache_mtime_secs();
 
-    // 1. Installed games (parallelized across bounded worker threads via std::thread::scope
-    //    so PE/DRM/mod/achievement/cloud disk scans finish ~4-6x faster while preserving order)
-    let indexed_manifests: Vec<(usize, _)> = manifests.into_iter().enumerate().collect();
-    let worker_count = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 6);
-    let chunk_size = indexed_manifests.len().div_ceil(worker_count).max(1);
-
-    let per_acc_configs_ref = &per_acc_configs;
-    let per_acc_owned_ids_ref = &per_acc_owned_ids;
-    let primary_configs_ref = &primary_configs;
-    let awacy_map_ref = &awacy_map;
-    let dlc_catalog_ref = &dlc_catalog;
-    let default_proton_ref = &default_proton;
-
-    let mut built_installed: Vec<(usize, GameEntry)> = if indexed_manifests.len() <= 2 {
-        let mut out = Vec::with_capacity(indexed_manifests.len());
-        for (idx, mf) in indexed_manifests {
-            let entry = build_installed_game_entry(
-                idx,
-                mf,
-                accounts,
-                primary_acc,
-                primary_sid64,
-                per_acc_configs_ref,
-                per_acc_owned_ids_ref,
-                primary_configs_ref,
-                overrides,
-                custom_mod_roots,
-                awacy_map_ref,
-                dlc_catalog_ref,
-                owned_package_appids,
-                default_proton_ref,
-            );
-            out.push((idx, entry));
-        }
-        out
-    } else {
-        let mut chunks: Vec<Vec<(usize, crate::steam::InstalledManifest)>> = Vec::new();
-        let mut iter = indexed_manifests.into_iter();
-        loop {
-            let batch: Vec<_> = iter.by_ref().take(chunk_size).collect();
-            if batch.is_empty() {
-                break;
-            }
-            chunks.push(batch);
-        }
-        std::thread::scope(|s| {
-            let handles: Vec<_> = chunks
-                .into_iter()
-                .map(|batch| {
-                    s.spawn(move || {
-                        let mut local = Vec::with_capacity(batch.len());
-                        for (idx, mf) in batch {
-                            let entry = build_installed_game_entry(
-                                idx,
-                                mf,
-                                accounts,
-                                primary_acc,
-                                primary_sid64,
-                                per_acc_configs_ref,
-                                per_acc_owned_ids_ref,
-                                primary_configs_ref,
-                                overrides,
-                                custom_mod_roots,
-                                awacy_map_ref,
-                                dlc_catalog_ref,
-                                owned_package_appids,
-                                default_proton_ref,
-                            );
-                            local.push((idx, entry));
-                        }
-                        local
-                    })
-                })
-                .collect();
-            let mut merged = Vec::new();
-            for h in handles {
-                if let Ok(part) = h.join() {
-                    merged.extend(part);
-                }
-            }
-            merged
-        })
-    };
-    built_installed.sort_by_key(|(idx, _)| *idx);
-    entries.extend(built_installed.into_iter().map(|(_, e)| e));
+    // 1. Installed games (Phase A fast path: manifests + cached binary inspect only;
+    //    heavy mods/workshop/achievements/cloud/DLC hydrate eagerly on background worker post-Frame-1)
+    let t_inst = std::time::Instant::now();
+    for (idx, mf) in manifests.into_iter().enumerate() {
+        let (entry, spec) = build_installed_game_entry(
+            idx,
+            mf,
+            accounts,
+            primary_acc,
+            primary_sid64,
+            &per_acc_configs,
+            &per_acc_owned_ids,
+            &primary_configs,
+            overrides,
+            custom_mod_roots,
+            binary_inspect_cache,
+            awacy_mtime,
+            Arc::clone(&shared_pkg_appids),
+            &default_proton,
+        );
+        hydrate_specs.insert(entry.appid, spec);
+        entries.push(entry);
+    }
+    if prof_boot {
+        eprintln!(
+            "[vapor-boot] installed_entries={}ms",
+            t_inst.elapsed().as_millis()
+        );
+    }
 
     // 1b. Non-Steam Games (imported from Steam's `shortcuts.vdf` + custom entries in `non_steam.tsv`)
+    let t_ns = std::time::Instant::now();
     let mut non_steam_list = load_custom_non_steam_games();
     let mut seen_non_steam: HashSet<u32> = non_steam_list.iter().map(|g| g.id).collect();
     for sc in load_steam_shortcuts_vdf(primary_acc.map(|a| a.account_id32)) {
@@ -8378,16 +8708,23 @@ fn build_real_library(
             }
         }
         let seed = (entries.len() + ns_idx + 1) as u32;
-        entries.push(build_non_steam_game_entry(
+        let (entry, spec) = build_non_steam_game_entry(
             ns,
             overrides,
             custom_mod_roots,
             &default_proton,
             seed,
-        ));
+            Arc::clone(&shared_pkg_appids),
+        );
+        hydrate_specs.insert(entry.appid, spec);
+        entries.push(entry);
+    }
+    if prof_boot {
+        eprintln!("[vapor-boot] non_steam={}ms", t_ns.elapsed().as_millis());
     }
 
     // 2. Uninstalled owned Steam games across Primary + all linked alts (Primary takes precedence)
+    let t_un = std::time::Instant::now();
     let mut seen_uninstalled = installed_ids;
     for (acc, cat) in per_acc_catalogs {
         let is_alt = primary_sid64.is_some_and(|psid| acc.steamid64 != psid);
@@ -8408,8 +8745,11 @@ fn build_real_library(
             ));
         }
     }
+    if prof_boot {
+        eprintln!("[vapor-boot] uninstalled={}ms", t_un.elapsed().as_millis());
+    }
 
-    entries
+    (entries, hydrate_specs)
 }
 
 fn build_uninstalled_game_entry(
@@ -8424,8 +8764,6 @@ fn build_uninstalled_game_entry(
     let appid = owned.appid;
     let cfg = app_configs.get(&appid);
     let ov = overrides.get(&appid);
-    let cached = fetch_cached_meta_only(appid);
-    let hltb_hours = fetch_cached_hltb_only(appid);
     let mins = cfg
         .map(|c| c.playtime_mins)
         .filter(|&m| m > 0)
@@ -8446,8 +8784,8 @@ fn build_uninstalled_game_entry(
     GameEntry {
         appid,
         title: owned.name,
-        developer: cached.developer,
-        release_year: cached.release_year,
+        developer: None,
+        release_year: None,
         is_native_linux: false,
         install_state: InstallState::Uninstalled { install_mb: 0 },
         storage_gb: 0.0,
@@ -8465,13 +8803,11 @@ fn build_uninstalled_game_entry(
         mods_dir: format!("~/.local/share/vapor/mods/{appid}"),
         mod_engine_hint: None,
         mod_roots: Vec::new(),
-        description: cached.short_desc.unwrap_or_else(|| {
-            "Owned in your Steam library (not currently installed on disk). Select to sync live store synopsis and artwork.".into()
-        }),
-        live_players: cached.live_players.unwrap_or(0),
-        hltb_hours,
+        description: "Owned in your Steam library (not currently installed on disk). Select to sync live store synopsis and artwork.".into(),
+        live_players: 0,
+        hltb_hours: None,
         achievements: Vec::new(),
-        workshop_supported: cached.has_workshop.unwrap_or(false),
+        workshop_supported: false,
         mods: Vec::new(),
         local_mods: Vec::new(),
         dlcs: Vec::new(),
@@ -8482,6 +8818,7 @@ fn build_uninstalled_game_entry(
         non_steam_exe: None,
         from_steam_shortcuts: false,
         recommended_proton: None,
+        details_hydrated: false,
         palette,
     }
 }
@@ -8492,7 +8829,8 @@ fn build_non_steam_game_entry(
     custom_mod_roots: &HashMap<u32, Vec<(String, String)>>,
     default_proton: &str,
     seed: u32,
-) -> GameEntry {
+    owned_package_appids: Arc<HashSet<u32>>,
+) -> (GameEntry, HydrateJobSpec) {
     let appid = ns.id;
     let ov = overrides.get(&appid);
     let is_exe = ns
@@ -8501,6 +8839,7 @@ fn build_non_steam_game_entry(
         .and_then(|e| e.to_str())
         .map(|e| matches!(e.to_ascii_lowercase().as_str(), "exe" | "msi" | "bat"))
         .unwrap_or(false);
+    let has_explicit_runtime = ov.and_then(|o| o.runtime.as_deref()).is_some() || !ns.runtime.is_empty();
     let runtime = ov
         .and_then(|o| o.runtime.clone())
         .or_else(|| (!ns.runtime.is_empty()).then(|| ns.runtime.clone()))
@@ -8525,20 +8864,11 @@ fn build_non_steam_game_entry(
     };
     let custom_dirs = custom_mod_roots
         .get(&appid)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let mod_layout = resolve_game_mod_layout(
-        appid,
-        &game_dir,
-        ov.and_then(|o| o.mods_dir.as_deref()),
-        custom_dirs,
-    );
-    let mods_dir = mod_layout
-        .roots
-        .first()
-        .map(|r| r.abs_path.to_string_lossy().into_owned())
+        .cloned()
+        .unwrap_or_default();
+    let mods_dir = ov
+        .and_then(|o| o.mods_dir.clone())
         .unwrap_or_else(|| game_dir.join("mods").to_string_lossy().into_owned());
-    let local_mods = scan_game_local_mods(appid, &game_dir, &mod_layout);
     let saves_path = format!("{}/pfx", ns.compat_data_path.to_string_lossy());
     let install_dir_name = game_dir
         .file_name()
@@ -8551,8 +8881,29 @@ fn build_non_steam_game_entry(
         "Never".into()
     };
     let palette = make_fallback_palette(default_seed_colors(seed));
+    let spec = HydrateJobSpec {
+        appid,
+        title: ns.title.clone(),
+        install_path: game_dir.clone(),
+        library_root: PathBuf::new(),
+        saves_path: saves_path.clone(),
+        build_id: 0,
+        dir_mtime: 0,
+        awacy_mtime: 0,
+        owner_uid32: None,
+        is_non_steam: true,
+        is_native_hint: is_native,
+        has_explicit_runtime,
+        mods_dir_override: ov.and_then(|o| o.mods_dir.clone()),
+        custom_dirs,
+        cached_drm_notice: None,
+        cached_is_online_only: false,
+        shim_blocked: false,
+        binary_cache_hit: true,
+        owned_package_appids,
+    };
 
-    GameEntry {
+    let entry = GameEntry {
         appid,
         title: ns.title,
         developer: Some(if ns.from_steam_shortcuts {
@@ -8576,18 +8927,18 @@ fn build_non_steam_game_entry(
         game_path: game_dir.to_string_lossy().into_owned(),
         saves_path,
         mods_dir,
-        mod_engine_hint: mod_layout.engine_hint,
-        mod_roots: mod_layout.roots,
+        mod_engine_hint: None,
+        mod_roots: Vec::new(),
         description: format!(
             "Non-Steam executable launched directly via Proton/Native with 0 MB Steam overhead.\nTarget: {}",
             ns.exe_path.display()
         ),
         live_players: 0,
-        hltb_hours: fetch_cached_hltb_only(appid),
+        hltb_hours: None,
         achievements: Vec::new(),
         workshop_supported: false,
         mods: Vec::new(),
-        local_mods,
+        local_mods: Vec::new(),
         dlcs: Vec::new(),
         owner_steamid64: None,
         owner_persona: None,
@@ -8596,8 +8947,10 @@ fn build_non_steam_game_entry(
         non_steam_exe: Some(ns.exe_path.to_string_lossy().into_owned()),
         from_steam_shortcuts: ns.from_steam_shortcuts,
         recommended_proton: None,
+        details_hydrated: false,
         palette,
-    }
+    };
+    (entry, spec)
 }
 
 fn fetch_cached_hltb_only(appid: u32) -> Option<f32> {
@@ -8620,11 +8973,11 @@ fn build_installed_game_entry(
     primary_configs: &HashMap<u32, crate::steam::LocalAppConfig>,
     overrides: &HashMap<u32, UserGameOverride>,
     custom_mod_roots: &HashMap<u32, Vec<(String, String)>>,
-    awacy_map: &HashMap<String, String>,
-    dlc_catalog: &crate::steam::AppInfoDlcCatalog,
-    owned_package_appids: &HashSet<u32>,
+    binary_inspect_cache: &HashMap<u32, CachedBinaryInspection>,
+    awacy_mtime: u64,
+    owned_package_appids: Arc<HashSet<u32>>,
     default_proton: &str,
-) -> GameEntry {
+) -> (GameEntry, HydrateJobSpec) {
     let appid = mf.appid;
 
     let owner_acc: Option<&SteamAccount> = if let Some(p_sid) = primary_sid64 {
@@ -8666,25 +9019,40 @@ fn build_installed_game_entry(
         .or_else(|| primary_configs.get(&appid));
     let ov = overrides.get(&appid);
 
-    let insp = inspect_install_binary_and_ac(appid, &mf.name, &mf.install_path, awacy_map);
-    let is_native = insp.is_native;
+    let dir_mtime = path_mtime_secs(&mf.install_path);
+    let cached_bin = binary_inspect_cache.get(&appid).filter(|c| {
+        c.build_id == mf.build_id && c.dir_mtime == dir_mtime && c.awacy_mtime == awacy_mtime
+    });
+    let binary_cache_hit = cached_bin.is_some();
+    let (is_native, steamstub_drm, anticheat) = if let Some(c) = cached_bin {
+        (
+            c.inspection.is_native,
+            c.inspection.steamstub_drm,
+            c.inspection.anticheat.clone(),
+        )
+    } else {
+        (is_known_native_vac_appid(appid), None, None)
+    };
     let cached = fetch_cached_meta_only(appid);
-    let engine_mode = if ov.and_then(|o| o.shim_compat.as_deref()) == Some("blocked") {
+    let shim_blocked = ov.and_then(|o| o.shim_compat.as_deref()) == Some("blocked");
+    let engine_mode = if shim_blocked {
         EngineMode::SteamStubRequired {
             reason: "0 MB Shim failed previously — using Official Steam",
         }
-    } else if let Some(reason) = insp.steamstub_drm {
+    } else if let Some(reason) = steamstub_drm {
         EngineMode::SteamStubRequired { reason }
     } else if let Some(reason) =
         store_meta_shim_block_reason(cached.drm_notice.as_deref(), cached.is_online_only)
     {
         EngineMode::SteamStubRequired { reason }
-    } else if let Some(reason) = insp.anticheat {
+    } else if let Some(reason) = anticheat {
         EngineMode::AntiCheatOptionalOffline { reason }
     } else {
         EngineMode::ShimZeroMb
     };
 
+    let has_explicit_runtime = ov.and_then(|o| o.runtime.as_deref()).is_some()
+        || cfg.and_then(|c| c.compat_tool.as_deref()).is_some();
     let runtime = ov
         .and_then(|o| o.runtime.clone())
         .or_else(|| cfg.and_then(|c| c.compat_tool.clone()))
@@ -8733,86 +9101,39 @@ fn build_installed_game_entry(
             appid
         )
     };
+    let mods_dir = ov
+        .and_then(|o| o.mods_dir.clone())
+        .unwrap_or_else(|| format!("{game_path_str}/mods"));
     let custom_dirs = custom_mod_roots
         .get(&appid)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let mod_layout = resolve_game_mod_layout(
+        .cloned()
+        .unwrap_or_default();
+    let spec = HydrateJobSpec {
         appid,
-        &mf.install_path,
-        ov.and_then(|o| o.mods_dir.as_deref()),
-        custom_dirs,
-    );
-    let mods_dir = mod_layout
-        .roots
-        .first()
-        .map(|r| r.abs_path.to_string_lossy().into_owned())
-        .unwrap_or_else(|| format!("{game_path_str}/mods"));
-    let local_mods = scan_game_local_mods(appid, &mf.install_path, &mod_layout);
-
-    let raw_achs = load_local_achievements(appid, owner_uid32);
-    let achievements: Vec<Achievement> = raw_achs
-        .into_iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let id = (i + 1) as u32;
-            Achievement {
-                id,
-                internal_name: r.internal_name,
-                title: r.title,
-                desc: r.desc,
-                unlocked: r.unlocked,
-                rarity_pct: r.rarity_pct,
-                icon_hash: r.icon_hash,
-                icon_gray_hash: r.icon_gray_hash,
-                emblem: None,
-            }
-        })
-        .collect();
-
-    let cloud_report = inspect_steam_cloud_and_saves(
-        appid,
+        title: mf.name.clone(),
+        install_path: mf.install_path,
+        library_root: mf.library_root,
+        saves_path: saves_path_str.clone(),
+        build_id: mf.build_id,
+        dir_mtime,
+        awacy_mtime,
         owner_uid32,
-        &mf.install_path,
-        &saves_path_str,
-        is_native,
-    );
-    let cloud_status = CloudStatus::from_raw(&cloud_report.state);
-    let cloud_detail = cloud_report.detail_note;
-
-    let hltb_hours = fetch_cached_hltb_only(appid);
-    let workshop_dir = mf
-        .library_root
-        .join("steamapps/workshop/content")
-        .join(appid.to_string());
-    let workshop_supported = cached.has_workshop.unwrap_or_else(|| workshop_dir.is_dir());
-    let workshop_mods = scan_subscribed_workshop_items(appid, &workshop_dir);
-    let manifest_path = mf
-        .library_root
-        .join(format!("steamapps/appmanifest_{appid}.acf"));
-    let disabled_dlcs = read_disabled_dlcs_for_app(&manifest_path);
-    let mut dlcs: Vec<GameDlcEntry> = dlc_catalog
-        .game_dlcs
-        .get(&appid)
-        .into_iter()
-        .flatten()
-        .filter(|dlc_id| owned_package_appids.contains(dlc_id))
-        .map(|&dlc_id| GameDlcEntry {
-            appid: dlc_id,
-            name: dlc_catalog
-                .dlc_names
-                .get(&dlc_id)
-                .cloned()
-                .unwrap_or_else(|| format!("DLC {dlc_id}")),
-            enabled: !disabled_dlcs.contains(&dlc_id),
-        })
-        .collect();
-    dlcs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        is_non_steam: false,
+        is_native_hint: is_native,
+        has_explicit_runtime,
+        mods_dir_override: ov.and_then(|o| o.mods_dir.clone()),
+        custom_dirs,
+        cached_drm_notice: cached.drm_notice.clone(),
+        cached_is_online_only: cached.is_online_only,
+        shim_blocked,
+        binary_cache_hit,
+        owned_package_appids,
+    };
 
     let seed = (idx as u32) + 1;
     let palette = make_fallback_palette(default_seed_colors(seed));
 
-    GameEntry {
+    let entry = GameEntry {
         appid,
         title: mf.name,
         developer: cached.developer,
@@ -8822,8 +9143,8 @@ fn build_installed_game_entry(
         storage_gb,
         last_played,
         hours_played,
-        cloud_status,
-        cloud_detail,
+        cloud_status: CloudStatus::Synced,
+        cloud_detail: "Checking Steam Cloud…".into(),
         runtime,
         engine_mode,
         launch_toggles: parse_launch_tokens(&launch_options),
@@ -8832,18 +9153,18 @@ fn build_installed_game_entry(
         game_path: game_path_str,
         saves_path: saves_path_str,
         mods_dir,
-        mod_engine_hint: mod_layout.engine_hint,
-        mod_roots: mod_layout.roots,
+        mod_engine_hint: None,
+        mod_roots: Vec::new(),
         description: cached.short_desc.unwrap_or_else(|| {
             "Installed locally in Steam library. Synopsis, live players, and global achievement rarity sync automatically on selection.".into()
         }),
         live_players: cached.live_players.unwrap_or(0),
-        hltb_hours,
-        achievements,
-        workshop_supported,
-        mods: workshop_mods,
-        local_mods,
-        dlcs,
+        hltb_hours: None,
+        achievements: Vec::new(),
+        workshop_supported: cached.has_workshop.unwrap_or(false),
+        mods: Vec::new(),
+        local_mods: Vec::new(),
+        dlcs: Vec::new(),
         owner_steamid64: owner_acc.map(|a| a.steamid64),
         owner_persona: owner_acc.map(|a| a.persona_name.clone()),
         is_alt_owned,
@@ -8851,8 +9172,10 @@ fn build_installed_game_entry(
         non_steam_exe: None,
         from_steam_shortcuts: false,
         recommended_proton: None,
+        details_hydrated: false,
         palette,
-    }
+    };
+    (entry, spec)
 }
 
 fn fetch_cached_meta_only(appid: u32) -> CachedStoreMeta {
@@ -8935,6 +9258,13 @@ fn scan_subscribed_workshop_items(appid: u32, ws_dir: &PathBuf) -> Vec<WorkshopM
                 continue;
             };
             let p = e.path();
+            let dir_mtime = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
             let bytes = fs::read_dir(&p)
                 .ok()
                 .into_iter()
@@ -8943,12 +9273,6 @@ fn scan_subscribed_workshop_items(appid: u32, ws_dir: &PathBuf) -> Vec<WorkshopM
                 .filter_map(|f| f.metadata().ok().map(|m| m.len()))
                 .sum::<u64>();
             let size_mb = ((bytes / (1024 * 1024)) as u32).max(1);
-            let dir_mtime = fs::metadata(&p)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
             let mut item = WorkshopMod {
                 id: wid,
                 title: format!("Workshop Item #{wid}"),
@@ -9233,6 +9557,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             non_steam_exe: None,
             from_steam_shortcuts: false,
             recommended_proton: None,
+            details_hydrated: true,
             palette: pal1,
         },
         GameEntry {
@@ -9275,6 +9600,7 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             non_steam_exe: None,
             from_steam_shortcuts: false,
             recommended_proton: None,
+            details_hydrated: true,
             palette: pal2,
         },
         GameEntry {
@@ -9334,9 +9660,266 @@ fn build_fallback_library(available_runtimes: &[String]) -> Vec<GameEntry> {
             non_steam_exe: None,
             from_steam_shortcuts: false,
             recommended_proton: None,
+            details_hydrated: true,
             palette: pal3,
         },
     ]
+}
+
+fn compute_game_hydration(
+    spec: &HydrateJobSpec,
+    awacy_cache: &mut Option<HashMap<String, String>>,
+    dlc_cache: &mut Option<crate::steam::AppInfoDlcCatalog>,
+    bin_cache: &mut HashMap<u32, CachedBinaryInspection>,
+    dirty_bin: &mut bool,
+) -> GameHydrationResult {
+    let mut binary_updated = false;
+    let mut is_native_linux = spec.is_native_hint;
+    let mut engine_mode = None;
+
+    if !spec.is_non_steam && !spec.binary_cache_hit {
+        let awacy_map = awacy_cache.get_or_insert_with(load_awacy_anticheat_map);
+        let insp = inspect_install_binary_and_ac(
+            spec.appid,
+            &spec.title,
+            &spec.install_path,
+            awacy_map,
+        );
+        is_native_linux = insp.is_native;
+        engine_mode = Some(if spec.shim_blocked {
+            EngineMode::SteamStubRequired {
+                reason: "0 MB Shim failed previously — using Official Steam",
+            }
+        } else if let Some(reason) = insp.steamstub_drm {
+            EngineMode::SteamStubRequired { reason }
+        } else if let Some(reason) = store_meta_shim_block_reason(
+            spec.cached_drm_notice.as_deref(),
+            spec.cached_is_online_only,
+        ) {
+            EngineMode::SteamStubRequired { reason }
+        } else if let Some(reason) = insp.anticheat.clone() {
+            EngineMode::AntiCheatOptionalOffline { reason }
+        } else {
+            EngineMode::ShimZeroMb
+        });
+        bin_cache.insert(
+            spec.appid,
+            CachedBinaryInspection {
+                build_id: spec.build_id,
+                dir_mtime: spec.dir_mtime,
+                awacy_mtime: spec.awacy_mtime,
+                inspection: insp,
+            },
+        );
+        *dirty_bin = true;
+        binary_updated = true;
+    }
+
+    let mod_layout = resolve_game_mod_layout(
+        spec.appid,
+        &spec.install_path,
+        spec.mods_dir_override.as_deref(),
+        &spec.custom_dirs,
+    );
+    let mods_dir = mod_layout
+        .roots
+        .first()
+        .map(|r| r.abs_path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| {
+            format!("{}/mods", spec.install_path.to_string_lossy())
+        });
+    let local_mods = scan_game_local_mods(spec.appid, &spec.install_path, &mod_layout);
+    let hltb_hours = fetch_cached_hltb_only(spec.appid);
+
+    if spec.is_non_steam {
+        return GameHydrationResult {
+            appid: spec.appid,
+            is_non_steam: true,
+            has_explicit_runtime: spec.has_explicit_runtime,
+            binary_updated: false,
+            is_native_linux,
+            engine_mode: None,
+            mods_dir,
+            mod_engine_hint: mod_layout.engine_hint,
+            mod_roots: mod_layout.roots,
+            local_mods,
+            workshop_supported: None,
+            workshop_mods: Vec::new(),
+            achievements: Vec::new(),
+            cloud_status: None,
+            cloud_detail: None,
+            dlcs: Vec::new(),
+            hltb_hours,
+        };
+    }
+
+    let raw_achs = load_local_achievements(spec.appid, spec.owner_uid32);
+    let achievements: Vec<Achievement> = raw_achs
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| Achievement {
+            id: (i + 1) as u32,
+            internal_name: r.internal_name,
+            title: r.title,
+            desc: r.desc,
+            unlocked: r.unlocked,
+            rarity_pct: r.rarity_pct,
+            icon_hash: r.icon_hash,
+            icon_gray_hash: r.icon_gray_hash,
+            emblem: None,
+        })
+        .collect();
+
+    let cloud_report = inspect_steam_cloud_and_saves(
+        spec.appid,
+        spec.owner_uid32,
+        &spec.install_path,
+        &spec.saves_path,
+        is_native_linux,
+    );
+    let cloud_status = Some(CloudStatus::from_raw(&cloud_report.state));
+    let cloud_detail = Some(cloud_report.detail_note);
+
+    let workshop_dir = spec
+        .library_root
+        .join("steamapps/workshop/content")
+        .join(spec.appid.to_string());
+    let workshop_supported = workshop_dir.is_dir().then_some(true);
+    let workshop_mods = scan_subscribed_workshop_items(spec.appid, &workshop_dir);
+
+    let dlc_catalog = dlc_cache.get_or_insert_with(load_appinfo_dlc_catalog);
+    let manifest_path = spec
+        .library_root
+        .join(format!("steamapps/appmanifest_{}.acf", spec.appid));
+    let disabled_dlcs = read_disabled_dlcs_for_app(&manifest_path);
+    let mut dlcs: Vec<GameDlcEntry> = dlc_catalog
+        .game_dlcs
+        .get(&spec.appid)
+        .into_iter()
+        .flatten()
+        .filter(|dlc_id| spec.owned_package_appids.contains(dlc_id))
+        .map(|&dlc_id| GameDlcEntry {
+            appid: dlc_id,
+            name: dlc_catalog
+                .dlc_names
+                .get(&dlc_id)
+                .cloned()
+                .unwrap_or_else(|| format!("DLC {dlc_id}")),
+            enabled: !disabled_dlcs.contains(&dlc_id),
+        })
+        .collect();
+    dlcs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+    GameHydrationResult {
+        appid: spec.appid,
+        is_non_steam: false,
+        has_explicit_runtime: spec.has_explicit_runtime,
+        binary_updated,
+        is_native_linux,
+        engine_mode,
+        mods_dir,
+        mod_engine_hint: mod_layout.engine_hint,
+        mod_roots: mod_layout.roots,
+        local_mods,
+        workshop_supported,
+        workshop_mods,
+        achievements,
+        cloud_status,
+        cloud_detail,
+        dlcs,
+        hltb_hours,
+    }
+}
+
+/// Single persistent background worker for Phase B eager game hydration (binary inspection misses,
+/// local mods, Workshop items, achievements, Cloud status, DLCs) — zero per-game thread spawns.
+fn spawn_game_hydrate_worker(
+    worker: Arc<(Mutex<HydrateQueueState>, Condvar)>,
+    tx: Sender<GameHydrationResult>,
+    waker: Arc<Mutex<Option<Waker>>>,
+    mut bin_cache: HashMap<u32, CachedBinaryInspection>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("vapor-hydrate".into())
+        .spawn(move || {
+            let wake_ui = || {
+                if let Ok(guard) = waker.lock() {
+                    if let Some(ref w) = *guard {
+                        w();
+                    }
+                }
+            };
+            let mut awacy_cache: Option<HashMap<String, String>> = None;
+            let mut dlc_cache: Option<crate::steam::AppInfoDlcCatalog> = None;
+            let mut dirty_bin = false;
+            let mut dirty_count = 0usize;
+            let mut last_gen = 0u64;
+
+            loop {
+                let spec = {
+                    let (lock, cvar) = &*worker;
+                    let Ok(mut st) = lock.lock() else {
+                        return;
+                    };
+                    loop {
+                        if st.reset_gen != last_gen {
+                            last_gen = st.reset_gen;
+                            awacy_cache = None;
+                            dlc_cache = None;
+                        }
+                        if let Some(next) = st.queue.pop_front() {
+                            st.queued_ids.remove(&next.appid);
+                            if st.hydrated_ids.contains(&next.appid) {
+                                continue;
+                            }
+                            break next;
+                        }
+                        if dirty_bin {
+                            save_binary_inspect_cache(&bin_cache);
+                            dirty_bin = false;
+                            dirty_count = 0;
+                        }
+                        release_freed_heap_to_os();
+                        st = match cvar.wait(st) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                };
+
+                let prev_dirty = dirty_bin;
+                let res = compute_game_hydration(
+                    &spec,
+                    &mut awacy_cache,
+                    &mut dlc_cache,
+                    &mut bin_cache,
+                    &mut dirty_bin,
+                );
+                if dirty_bin && !prev_dirty {
+                    dirty_count = 1;
+                } else if dirty_bin {
+                    dirty_count += 1;
+                }
+                if dirty_count >= 8 {
+                    save_binary_inspect_cache(&bin_cache);
+                    dirty_bin = false;
+                    dirty_count = 0;
+                }
+                {
+                    let (lock, _) = &*worker;
+                    if let Ok(mut st) = lock.lock() {
+                        st.hydrated_ids.insert(res.appid);
+                    }
+                }
+                if tx.send(res).is_err() {
+                    if dirty_bin {
+                        save_binary_inspect_cache(&bin_cache);
+                    }
+                    return;
+                }
+                wake_ui();
+            }
+        });
 }
 
 /// Single persistent latest-wins Store artwork worker (avoids per-hover 64 MB glibc thread arenas

@@ -1234,6 +1234,148 @@ const KNOWN_NATIVE_LINUX_VAC_APPIDS: &[u32] = &[
     4000, // Garry's Mod
 ];
 
+pub(crate) fn is_known_native_vac_appid(appid: u32) -> bool {
+    KNOWN_NATIVE_LINUX_VAC_APPIDS.contains(&appid)
+}
+
+pub(crate) fn path_mtime_secs(p: &Path) -> u64 {
+    fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub(crate) fn awacy_cache_mtime_secs() -> u64 {
+    path_mtime_secs(&app_cache_dir().join("awacy.json"))
+}
+
+fn binary_inspect_cache_path() -> PathBuf {
+    app_cache_dir().join("binary_inspect.tsv")
+}
+
+#[derive(Clone, Debug)]
+pub struct CachedBinaryInspection {
+    pub build_id: u64,
+    pub dir_mtime: u64,
+    pub awacy_mtime: u64,
+    pub inspection: BinaryInspection,
+}
+
+fn drm_reason_to_code(reason: Option<&'static str>) -> &'static str {
+    match reason {
+        Some("Valve SteamStub DRM") => "steamstub",
+        Some("Denuvo Anti-Tamper DRM") => "denuvo",
+        Some("Ubisoft Connect Launcher DRM") => "ubisoft",
+        Some("EA App / Origin Launcher DRM") => "ea",
+        Some("Rockstar Games Launcher DRM") => "rockstar",
+        _ => "",
+    }
+}
+
+fn code_to_drm_reason(code: &str) -> Option<&'static str> {
+    match code {
+        "steamstub" => Some("Valve SteamStub DRM"),
+        "denuvo" => Some("Denuvo Anti-Tamper DRM"),
+        "ubisoft" => Some("Ubisoft Connect Launcher DRM"),
+        "ea" => Some("EA App / Origin Launcher DRM"),
+        "rockstar" => Some("Rockstar Games Launcher DRM"),
+        _ => None,
+    }
+}
+
+pub fn format_binary_inspect_cache_tsv(cache: &HashMap<u32, CachedBinaryInspection>) -> String {
+    let mut keys: Vec<u32> = cache.keys().copied().collect();
+    keys.sort_unstable();
+    let mut out = String::new();
+    for appid in keys {
+        let entry = &cache[&appid];
+        let native = u8::from(entry.inspection.is_native);
+        let drm = drm_reason_to_code(entry.inspection.steamstub_drm);
+        let ac = entry
+            .inspection
+            .anticheat
+            .as_deref()
+            .unwrap_or("")
+            .replace(['\t', '\n', '\r'], " ");
+        out.push_str(&format!(
+            "{appid}\t{}\t{}\t{}\t{native}\t{drm}\t{ac}\n",
+            entry.build_id, entry.dir_mtime, entry.awacy_mtime
+        ));
+    }
+    out
+}
+
+pub fn parse_binary_inspect_cache_tsv(raw: &str) -> HashMap<u32, CachedBinaryInspection> {
+    let mut map = HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut cols = trimmed.split('\t');
+        let Some(appid) = cols.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(build_id) = cols.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let Some(dir_mtime) = cols.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let Some(awacy_mtime) = cols.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let Some(native_str) = cols.next() else {
+            continue;
+        };
+        let drm_code = cols.next().unwrap_or("");
+        let ac_str = cols.next().unwrap_or("");
+        map.insert(
+            appid,
+            CachedBinaryInspection {
+                build_id,
+                dir_mtime,
+                awacy_mtime,
+                inspection: BinaryInspection {
+                    is_native: native_str == "1",
+                    steamstub_drm: code_to_drm_reason(drm_code),
+                    anticheat: if ac_str.is_empty() {
+                        None
+                    } else {
+                        Some(ac_str.to_string())
+                    },
+                },
+            },
+        );
+    }
+    map
+}
+
+pub fn load_binary_inspect_cache() -> HashMap<u32, CachedBinaryInspection> {
+    if cfg!(test) {
+        return HashMap::new();
+    }
+    fs::read_to_string(binary_inspect_cache_path())
+        .map(|s| parse_binary_inspect_cache_tsv(&s))
+        .unwrap_or_default()
+}
+
+pub fn save_binary_inspect_cache(cache: &HashMap<u32, CachedBinaryInspection>) {
+    if cfg!(test) {
+        return;
+    }
+    let path = binary_inspect_cache_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("tsv.tmp");
+    if fs::write(&tmp, format_binary_inspect_cache_tsv(cache)).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
 pub fn inspect_install_binary_and_ac(
     appid: u32,
     game_title: &str,
@@ -2993,19 +3135,29 @@ pub fn any_account_owned_cache_stale(accounts: &[SteamAccount]) -> bool {
     if accounts.is_empty() {
         let own_cache = app_cache_dir().join("owned_games.json");
         return fs::metadata(&own_cache)
-            .and_then(|m| m.modified())
             .ok()
-            .and_then(|t| t.elapsed().ok())
-            .map(|age| age.as_secs() > 6 * 3600)
+            .map(|m| {
+                m.len() < 10
+                    || m.modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .map(|age| age.as_secs() > 6 * 3600)
+                        .unwrap_or(true)
+            })
             .unwrap_or(true);
     }
     accounts.iter().any(|acc| {
         let p = account_apps_cache_path(acc.steamid64);
         fs::metadata(&p)
-            .and_then(|m| m.modified())
             .ok()
-            .and_then(|t| t.elapsed().ok())
-            .map(|age| age.as_secs() > 6 * 3600)
+            .map(|m| {
+                m.len() < 10
+                    || m.modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .map(|age| age.as_secs() > 6 * 3600)
+                        .unwrap_or(true)
+            })
             .unwrap_or(true)
     })
 }
@@ -3039,9 +3191,9 @@ pub fn load_owned_games_for_account(
         }
     }
 
-    // Refresh via Steam Web API only when cache is empty or explicitly forced (background sync
-    // refreshes stale >6h caches asynchronously after the window opens).
-    if by_id.is_empty() || force_refresh {
+    // Refresh via Steam Web API only when explicitly forced (background LibrarySync handles
+    // empty/stale caches asynchronously after the window opens so startup never blocks on curl).
+    if force_refresh {
         if let Some(api_key) = read_optional_steam_api_key() {
             let url = format!(
                 "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?key={api_key}&steamid={sid64}&include_appinfo=1&include_played_free_games=1"

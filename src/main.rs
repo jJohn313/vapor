@@ -359,6 +359,7 @@ fn main() {
                 .iter()
                 .position(|g| g.appid == 814380)
                 .unwrap_or(0);
+            s.ensure_game_hydrated_sync(idx);
             s.open_tier2(idx);
             s.detail_tab = DetailTab::Overview;
             // Synchronously hydrate live telemetry (SteamGridDB + HLTB + real achievement icons) for verification
@@ -397,8 +398,17 @@ fn main() {
                 .games
                 .iter()
                 .position(|g| g.appid == 221100)
-                .or_else(|| s.games.iter().position(|g| g.workshop_supported && !g.mods.is_empty()))
                 .unwrap_or(0);
+            s.ensure_game_hydrated_sync(idx);
+            let idx = if s.games.get(idx).is_some_and(|g| g.appid == 221100) {
+                idx
+            } else {
+                s.games
+                    .iter()
+                    .position(|g| g.workshop_supported && !g.mods.is_empty())
+                    .unwrap_or(0)
+            };
+            s.ensure_game_hydrated_sync(idx);
             s.open_tier2(idx);
             s.load_active_art(idx);
             s.detail_tab = DetailTab::Workshop;
@@ -447,6 +457,7 @@ fn main() {
             );
         }),
         ("tier2-local-mods", |s| {
+            s.ensure_game_hydrated_sync(0);
             s.open_tier2(0); // Sekiro: non-Workshop -> Universal Local / Nexus Mod Folder
             s.detail_tab = DetailTab::Workshop;
         }),
@@ -456,6 +467,7 @@ fn main() {
                 .iter()
                 .position(|g| g.appid == 1091500)
                 .unwrap_or(0);
+            s.ensure_game_hydrated_sync(idx);
             s.open_tier2(idx);
             s.detail_tab = DetailTab::Workshop;
             s.load_active_art(idx);
@@ -473,6 +485,7 @@ fn main() {
                 .iter()
                 .position(|g| g.appid == 1091500)
                 .unwrap_or(0);
+            s.ensure_game_hydrated_sync(idx);
             s.open_tier2(idx);
             s.detail_tab = DetailTab::Workshop;
             s.load_active_art(idx);
@@ -487,6 +500,7 @@ fn main() {
             s.bisect_pin_all_suggested();
         }),
         ("tier2-mod-page", |s| {
+            s.ensure_game_hydrated_sync(0);
             s.open_tier2(0);
             s.detail_tab = DetailTab::Workshop;
             s.mod_page_open = true;
@@ -497,10 +511,12 @@ fn main() {
                 .iter()
                 .position(|g| g.appid == 814380)
                 .unwrap_or(0);
+            s.ensure_game_hydrated_sync(idx);
             s.open_tier2(idx);
             s.uninstall_game(idx);
         }),
         ("tier2-achievements", |s| {
+            s.ensure_game_hydrated_sync(0);
             s.open_tier2(0);
             s.load_active_art(0);
             s.ensure_active_achievement_emblems(0);
@@ -1070,6 +1086,53 @@ mod tests {
         assert_eq!(parsed.len(), 5);
         assert_eq!(parsed[0].syncstate, 4);
         assert_eq!(parsed[4].remote_size, 5);
+    }
+
+    #[test]
+    fn binary_inspect_cache_tsv_roundtrip() {
+        let mut cache = std::collections::HashMap::new();
+        cache.insert(
+            730,
+            steam::CachedBinaryInspection {
+                build_id: 123456,
+                dir_mtime: 1_760_000_000,
+                awacy_mtime: 1_759_999_000,
+                inspection: steam::BinaryInspection {
+                    is_native: true,
+                    steamstub_drm: None,
+                    anticheat: Some("Valve Anti-Cheat (VAC)".into()),
+                },
+            },
+        );
+        cache.insert(
+            1091500,
+            steam::CachedBinaryInspection {
+                build_id: 987654,
+                dir_mtime: 1_760_001_000,
+                awacy_mtime: 1_759_999_000,
+                inspection: steam::BinaryInspection {
+                    is_native: false,
+                    steamstub_drm: Some("Denuvo Anti-Tamper DRM"),
+                    anticheat: None,
+                },
+            },
+        );
+        let tsv = steam::format_binary_inspect_cache_tsv(&cache);
+        let parsed = steam::parse_binary_inspect_cache_tsv(&tsv);
+        assert_eq!(parsed.len(), 2);
+        let cs2 = &parsed[&730];
+        assert_eq!(cs2.build_id, 123456);
+        assert_eq!(cs2.dir_mtime, 1_760_000_000);
+        assert!(cs2.inspection.is_native);
+        assert_eq!(cs2.inspection.steamstub_drm, None);
+        assert_eq!(
+            cs2.inspection.anticheat.as_deref(),
+            Some("Valve Anti-Cheat (VAC)")
+        );
+        let cp = &parsed[&1091500];
+        assert!(!cp.inspection.is_native);
+        assert_eq!(cp.inspection.steamstub_drm, Some("Denuvo Anti-Tamper DRM"));
+        assert_eq!(cp.inspection.anticheat, None);
     }
 
     #[test]

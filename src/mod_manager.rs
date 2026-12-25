@@ -83,30 +83,37 @@ fn stable_local_mod_id(tag: &str) -> u64 {
 }
 
 fn compute_entry_size_mb(p: &Path) -> u32 {
-    fn walk_bytes(p: &Path, depth: u8, budget: &mut usize) -> u64 {
-        if *budget == 0 {
-            return 0;
-        }
-        *budget -= 1;
-        if p.is_file() {
-            return fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-        }
-        if depth == 0 {
+    fn walk_dir_bytes(dir: &Path, depth: u8, budget: &mut usize) -> u64 {
+        if *budget == 0 || depth == 0 {
             return 0;
         }
         let mut total = 0u64;
-        if let Ok(rd) = fs::read_dir(p) {
+        if let Ok(rd) = fs::read_dir(dir) {
             for e in rd.flatten() {
                 if *budget == 0 {
                     break;
                 }
-                total = total.saturating_add(walk_bytes(&e.path(), depth - 1, budget));
+                *budget -= 1;
+                let Ok(ft) = e.file_type() else {
+                    continue;
+                };
+                if ft.is_file() {
+                    total = total.saturating_add(e.metadata().map(|m| m.len()).unwrap_or(0));
+                } else if ft.is_dir() && depth > 1 {
+                    total = total.saturating_add(walk_dir_bytes(&e.path(), depth - 1, budget));
+                }
             }
         }
         total
     }
+    let Ok(meta) = fs::metadata(p) else {
+        return 1;
+    };
+    if meta.is_file() {
+        return ((meta.len() / (1024 * 1024)) as u32).max(1);
+    }
     let mut budget = 256usize;
-    let bytes = walk_bytes(p, 4, &mut budget);
+    let bytes = walk_dir_bytes(p, 4, &mut budget);
     ((bytes / (1024 * 1024)) as u32).max(1)
 }
 
@@ -1073,8 +1080,13 @@ pub fn scan_game_local_mods(
         .collect();
 
     // 2. Loose entries across every ModRoot
+    let need_norm = all_roots_norm.len() > 1 || !deployed_owned.is_empty();
     for root in &layout.roots {
-        let root_norm = normalize_path(&root.abs_path);
+        let root_norm = if need_norm {
+            normalize_path(&root.abs_path)
+        } else {
+            PathBuf::new()
+        };
         // Active entries
         if let Ok(rd) = fs::read_dir(&root.abs_path) {
             for e in rd.flatten() {
@@ -1084,25 +1096,40 @@ pub fn scan_game_local_mods(
                     continue;
                 }
                 let p = e.path();
-                let p_norm = normalize_path(&p);
-                // Skip if this path is another ModRoot or an ancestor of another ModRoot
-                if all_roots_norm
-                    .iter()
-                    .any(|other| other != &root_norm && (other == &p_norm || other.starts_with(&p_norm)))
-                {
-                    continue;
+                if need_norm {
+                    let p_norm = normalize_path(&p);
+                    // Skip if this path is another ModRoot or an ancestor of another ModRoot
+                    if all_roots_norm
+                        .iter()
+                        .any(|other| other != &root_norm && (other == &p_norm || other.starts_with(&p_norm)))
+                    {
+                        continue;
+                    }
+                    // Skip if owned by an enabled staged package
+                    if is_path_fully_owned_by_staged(&p_norm, &deployed_owned) {
+                        continue;
+                    }
                 }
-                // Skip if owned by an enabled staged package
-                if is_path_fully_owned_by_staged(&p_norm, &deployed_owned) {
-                    continue;
-                }
+                let meta = e.metadata().ok();
+                let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                let modified_ts = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let size_mb = if is_dir {
+                    compute_entry_size_mb(&p)
+                } else {
+                    ((meta.map(|m| m.len()).unwrap_or(0) / (1024 * 1024)) as u32).max(1)
+                };
                 entries.push(LocalModEntry {
                     id: stable_local_mod_id(&format!("loose:{}:{name}", root.key)),
                     name: name.to_string(),
-                    size_mb: compute_entry_size_mb(&p),
+                    size_mb,
                     enabled: true,
-                    is_dir: p.is_dir(),
-                    modified_ts: mtime_secs(&p),
+                    is_dir,
+                    modified_ts,
                     path: p,
                     root_key: root.key.clone(),
                     root_label: root.label.clone(),
@@ -1122,13 +1149,26 @@ pub fn scan_game_local_mods(
                     continue;
                 }
                 let p = e.path();
+                let meta = e.metadata().ok();
+                let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                let modified_ts = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let size_mb = if is_dir {
+                    compute_entry_size_mb(&p)
+                } else {
+                    ((meta.map(|m| m.len()).unwrap_or(0) / (1024 * 1024)) as u32).max(1)
+                };
                 entries.push(LocalModEntry {
                     id: stable_local_mod_id(&format!("loose:{}:{name}", root.key)),
                     name: name.to_string(),
-                    size_mb: compute_entry_size_mb(&p),
+                    size_mb,
                     enabled: false,
-                    is_dir: p.is_dir(),
-                    modified_ts: mtime_secs(&p),
+                    is_dir,
+                    modified_ts,
                     path: p,
                     root_key: root.key.clone(),
                     root_label: root.label.clone(),
