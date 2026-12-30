@@ -55,7 +55,7 @@ use crate::steam::{
     acknowledge_steam_interstitials_and_check_active, any_account_owned_cache_stale, app_data_dir,
     apply_download_region_live_cdp, awacy_cache_mtime_secs, check_remote_updates_cached, delete_orphan_dir, detect_system_readiness,
     discover_install_drives, discover_proton_runtimes, dispatch_move_install_folder,
-    dispatch_real_download, dispatch_real_game_launch, dispatch_real_uninstall,
+    dispatch_real_download_gen, dispatch_real_game_launch, dispatch_real_uninstall,
     dispatch_toggle_dlc, dispatch_verify_game_files, download_region_name,
     ensure_steam_library_skeleton, fetch_latest_ge_proton_release, fetch_live_steam_telemetry,
     format_relative_timestamp, generate_non_steam_id, hide_non_steam_shortcut_id, home_dir,
@@ -69,7 +69,7 @@ use crate::steam::{
     load_owned_games_for_account, load_owned_package_appids, load_primary_steamid64,
     load_steam_accounts, load_steam_shortcuts_vdf, load_user_overrides,
     log_indicates_shim_drm_failure, manifest_needs_update, measure_game_linux_disk_bloat, open_path_or_url,
-    path_mtime_secs, pause_or_stop_download_on_steam, pick_executable_dialog, parse_latest_verify_result,
+    path_mtime_secs, current_download_cmd_gen, next_download_cmd_gen, pause_or_stop_download_on_steam_ex, pick_executable_dialog, parse_latest_verify_result,
     poll_live_download_telemetry,
     query_gpu_vram_mb, read_cached_drm_meta, read_config_key, read_disabled_dlcs_for_app,
     read_game_crash_log_tail, read_manifest_name, running_steam_is_offline, save_binary_inspect_cache, save_config_keys,
@@ -1111,6 +1111,54 @@ pub struct AppState {
     hydrate_worker: Arc<(Mutex<HydrateQueueState>, Condvar)>,
     hydrate_rx: Receiver<GameHydrationResult>,
     hydrate_tx: Sender<GameHydrationResult>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontDispatch {
+    Skip,
+    Download,
+    Verify,
+}
+
+/// Pure classifier deciding whether the front queue job should be dispatched right now.
+pub fn classify_front_dispatch(
+    downloads_paused: bool,
+    dispatched: bool,
+    is_move: bool,
+    is_verify: bool,
+) -> FrontDispatch {
+    if downloads_paused || dispatched || is_move {
+        FrontDispatch::Skip
+    } else if is_verify {
+        FrontDispatch::Verify
+    } else {
+        FrontDispatch::Download
+    }
+}
+
+/// Pure completion predicate with consecutive-idle debounce so transient CDP dips or preempted
+/// background updates never trigger false completion + premature Steam shutdown.
+pub fn should_complete_download_job(
+    downloads_paused: bool,
+    is_verify: bool,
+    is_move: bool,
+    cdp_active_for_app: bool,
+    installed_on_disk: bool,
+    state_flags: u32,
+    saw_active_bytes: bool,
+    is_install: bool,
+    bytes_to_download: u64,
+    bytes_downloaded: u64,
+    idle_polls: u8,
+) -> bool {
+    if downloads_paused || is_verify || is_move || cdp_active_for_app {
+        return false;
+    }
+    installed_on_disk
+        && state_flags == 4
+        && (saw_active_bytes || !is_install)
+        && bytes_to_download <= bytes_downloaded
+        && idle_polls >= 3
 }
 
 impl AppState {
@@ -3660,6 +3708,12 @@ impl AppState {
             return;
         };
         if prompt.is_move {
+            if !self.download_queue.is_empty() || self.moving_appid.is_some() || self.workshop_sync_appid.is_some() {
+                self.toast(
+                    "Wait for active download, move, or Workshop sync to finish before moving a game".into(),
+                );
+                return;
+            }
             if prompt
                 .current_library
                 .as_ref()
@@ -3779,9 +3833,9 @@ impl AppState {
                 .is_some_and(|((_, sid, _), psid)| *sid != psid);
         let owner_account = owner_acc.as_ref().map(|(acc, sid, _)| (acc.clone(), *sid));
 
-        if is_alt_account && self.active_session.is_some() {
+        if is_alt_account && (self.active_session.is_some() || self.workshop_sync_appid.is_some()) {
             self.toast(
-                "Stop active game before switching accounts to install an alt-owned game".into(),
+                "Stop active game/Workshop sync before switching accounts to install an alt-owned game".into(),
             );
             return;
         }
@@ -3815,7 +3869,8 @@ impl AppState {
             user_requested: true,
         });
         if is_front && !self.downloads_paused && !cfg!(test) {
-            dispatch_real_download(appid, is_install, target_library, owner_account);
+            let cmd_gen = next_download_cmd_gen();
+            dispatch_real_download_gen(appid, is_install, target_library, owner_account, cmd_gen);
         }
         let pos = self.download_queue.len() - 1;
         if pos == 0 {
@@ -3867,18 +3922,41 @@ impl AppState {
 
     pub fn toggle_pause_downloads(&mut self) {
         self.downloads_paused = !self.downloads_paused;
+        let cmd_gen = next_download_cmd_gen();
         if let Some(front) = self.download_queue.front_mut() {
-            if !cfg!(test) {
-                if self.downloads_paused {
-                    pause_or_stop_download_on_steam(front.appid, false);
-                } else {
-                    front.dispatched = true;
-                    dispatch_real_download(
-                        front.appid,
-                        front.is_install,
-                        front.target_library.clone(),
-                        front.owner_account.clone(),
-                    );
+            if self.downloads_paused {
+                if !front.is_move {
+                    front.dispatched = false;
+                    if !cfg!(test) {
+                        pause_or_stop_download_on_steam_ex(front.appid, false, front.is_verify, None, cmd_gen);
+                    }
+                }
+            } else {
+                match classify_front_dispatch(
+                    self.downloads_paused,
+                    front.dispatched,
+                    front.is_move,
+                    front.is_verify,
+                ) {
+                    FrontDispatch::Verify => {
+                        front.dispatched = true;
+                        if !cfg!(test) {
+                            dispatch_verify_game_files(front.appid);
+                        }
+                    }
+                    FrontDispatch::Download => {
+                        front.dispatched = true;
+                        if !cfg!(test) {
+                            dispatch_real_download_gen(
+                                front.appid,
+                                front.is_install,
+                                front.target_library.clone(),
+                                front.owner_account.clone(),
+                                cmd_gen,
+                            );
+                        }
+                    }
+                    FrontDispatch::Skip => {}
                 }
             }
         }
@@ -3915,34 +3993,52 @@ impl AppState {
 
     pub fn cancel_current_download(&mut self) {
         if let Some(job) = self.download_queue.pop_front() {
+            if job.is_move {
+                self.download_queue.push_front(job);
+                self.toast("Cannot cancel an active folder move mid-copy".into());
+                return;
+            }
             let empty_now = self.download_queue.is_empty();
             if empty_now {
                 self.downloads_paused = false;
             }
+            let cmd_gen = next_download_cmd_gen();
             if !cfg!(test) {
-                pause_or_stop_download_on_steam(job.appid, empty_now);
-                if empty_now && job.is_alt_account && self.active_session.is_none() {
-                    if let Some(primary) = self
-                        .active_account()
+                let restore_primary = if empty_now && job.is_alt_account && self.active_session.is_none() {
+                    self.active_account()
                         .map(|a| (a.account_name.clone(), a.steamid64))
-                    {
-                        std::thread::spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_secs(2));
-                            if shutdown_steam_if_idle() {
-                                let _ = switch_steam_autologin_on_disk(&primary.0, primary.1);
-                            }
-                        });
-                    }
-                }
+                } else {
+                    None
+                };
+                pause_or_stop_download_on_steam_ex(
+                    job.appid,
+                    empty_now,
+                    job.is_verify,
+                    restore_primary,
+                    cmd_gen,
+                );
                 if let Some(next) = self.download_queue.front_mut() {
-                    if !self.downloads_paused && !next.dispatched {
-                        next.dispatched = true;
-                        dispatch_real_download(
-                            next.appid,
-                            next.is_install,
-                            next.target_library.clone(),
-                            next.owner_account.clone(),
-                        );
+                    match classify_front_dispatch(
+                        self.downloads_paused,
+                        next.dispatched,
+                        next.is_move,
+                        next.is_verify,
+                    ) {
+                        FrontDispatch::Verify => {
+                            next.dispatched = true;
+                            dispatch_verify_game_files(next.appid);
+                        }
+                        FrontDispatch::Download => {
+                            next.dispatched = true;
+                            dispatch_real_download_gen(
+                                next.appid,
+                                next.is_install,
+                                next.target_library.clone(),
+                                next.owner_account.clone(),
+                                cmd_gen,
+                            );
+                        }
+                        FrontDispatch::Skip => {}
                     }
                 }
             }
@@ -3981,6 +4077,15 @@ impl AppState {
         let Some(prompt) = self.uninstall_prompt.take() else {
             return;
         };
+        if self.moving_appid.as_ref().is_some_and(|(id, _)| *id == prompt.appid)
+            || self.workshop_sync_appid == Some(prompt.appid)
+        {
+            self.toast(format!(
+                "Wait for {} move/Workshop sync to finish before uninstalling",
+                prompt.title
+            ));
+            return;
+        }
         if !cfg!(test) {
             dispatch_real_uninstall(prompt.appid);
         }
@@ -4096,13 +4201,18 @@ impl AppState {
             .unwrap_or_else(|| ("Player".into(), 0, 0, String::new(), false));
         let is_alt_launch =
             game.is_alt_owned && primary_sid64.is_some_and(|psid| psid != steamid64 && steamid64 != 0);
-        // Safeguard: never collide Play (Steam) with an active download belonging to a different account
-        if !use_shim && !self.downloads_paused {
+        // Safeguard: never collide Play (Steam) with a paused/active download for another account
+        // or an in-flight Workshop sync.
+        if !use_shim {
+            if self.workshop_sync_appid.is_some() {
+                self.toast("Wait for Workshop sync to finish before launching via Steam".into());
+                return;
+            }
             if let Some(front_dl) = self.download_queue.front() {
                 if let Some((dl_acc, dl_sid)) = &front_dl.owner_account {
                     if steamid64 != 0 && *dl_sid != steamid64 {
                         self.toast(format!(
-                            "Wait for/pause {} (@{dl_acc}) download first — or use Play (Shim · Offline)",
+                            "Finish/cancel {} (@{dl_acc}) download first — or use Play (Shim · Offline)",
                             front_dl.title
                         ));
                         return;
@@ -7809,6 +7919,9 @@ impl AppState {
             // explicitly requested a different front job, so Steam background updates cannot
             // hijack Vapor's queue order.
             if dl.active_appid != 0 && !dl.active_paused {
+                let blocked_by_workshop_sync = self
+                    .workshop_sync_appid
+                    .is_some_and(|ws| ws != dl.active_appid);
                 let front_user_locked = self
                     .download_queue
                     .front()
@@ -7817,7 +7930,7 @@ impl AppState {
                     .download_queue
                     .front()
                     .is_some_and(|f| f.appid == dl.active_appid);
-                if !already_front && !front_user_locked {
+                if !already_front && !front_user_locked && !blocked_by_workshop_sync {
                     if let Some(pos) = self
                         .download_queue
                         .iter()
@@ -7865,7 +7978,7 @@ impl AppState {
                             dispatched: true,
                             prev_bytes: 0,
                             prev_poll_t: self.last_poll_t,
-                            saw_active_bytes: true,
+                            saw_active_bytes: false,
                             probe_in_flight: false,
                             user_requested: false,
                         });
@@ -7917,20 +8030,42 @@ impl AppState {
                         {
                             front.verify_saw_active = true;
                             front.verify_idle_polls = 0;
-                        } else if front.verify_saw_active {
+                        } else if front.verify_saw_active && !self.downloads_paused {
                             front.verify_idle_polls = front.verify_idle_polls.saturating_add(1);
                             if front.verify_idle_polls >= 5 {
                                 completed = true;
                             }
                         }
-                    } else if !front.is_move
-                        && !dl.cdp_active_for_app
-                        && dl.manifest.installed_on_disk
-                        && dl.manifest.state_flags == 4
-                        && (front.saw_active_bytes || !front.is_install)
-                        && dl.manifest.bytes_to_download <= dl.manifest.bytes_downloaded
-                    {
-                        completed = true;
+                    } else if !front.is_move {
+                        if dl.cdp_active_for_app
+                            || (dl.manifest.state_flags & (1024 | 512 | 256)) != 0
+                            || self.downloads_paused
+                        {
+                            front.verify_idle_polls = 0;
+                        } else if dl.manifest.installed_on_disk
+                            && dl.manifest.state_flags == 4
+                            && (front.saw_active_bytes || !front.is_install)
+                            && dl.manifest.bytes_to_download <= dl.manifest.bytes_downloaded
+                        {
+                            front.verify_idle_polls = front.verify_idle_polls.saturating_add(1);
+                            if should_complete_download_job(
+                                self.downloads_paused,
+                                front.is_verify,
+                                front.is_move,
+                                dl.cdp_active_for_app,
+                                dl.manifest.installed_on_disk,
+                                dl.manifest.state_flags,
+                                front.saw_active_bytes,
+                                front.is_install,
+                                dl.manifest.bytes_to_download,
+                                dl.manifest.bytes_downloaded,
+                                front.verify_idle_polls,
+                            ) {
+                                completed = true;
+                            }
+                        } else {
+                            front.verify_idle_polls = 0;
+                        }
                     }
                     changed = true;
                 }
@@ -7939,20 +8074,31 @@ impl AppState {
                 let done = self.download_queue.pop_front().unwrap();
                 self.rehydrate_installed_game(done.appid, done.total_mb);
                 if let Some(next) = self.download_queue.front_mut() {
-                    if !next.dispatched {
-                        next.dispatched = true;
-                        if next.is_verify {
+                    match classify_front_dispatch(
+                        self.downloads_paused,
+                        next.dispatched,
+                        next.is_move,
+                        next.is_verify,
+                    ) {
+                        FrontDispatch::Verify => {
+                            next.dispatched = true;
                             dispatch_verify_game_files(next.appid);
-                        } else {
-                            dispatch_real_download(
+                        }
+                        FrontDispatch::Download => {
+                            next.dispatched = true;
+                            let cmd_gen = next_download_cmd_gen();
+                            dispatch_real_download_gen(
                                 next.appid,
                                 next.is_install,
                                 next.target_library.clone(),
                                 next.owner_account.clone(),
+                                cmd_gen,
                             );
                         }
+                        FrontDispatch::Skip => {}
                     }
-                } else if self.active_session.is_none() {
+                } else if self.active_session.is_none() && self.workshop_sync_appid.is_none() {
+                    let cmd_gen = next_download_cmd_gen();
                     let restore_primary = if done.is_alt_account {
                         self.active_account()
                             .map(|a| (a.account_name.clone(), a.steamid64))
@@ -7962,7 +8108,9 @@ impl AppState {
                     std::thread::spawn(move || {
                         if shutdown_steam_if_idle() {
                             if let Some((acc, sid)) = restore_primary {
-                                let _ = switch_steam_autologin_on_disk(&acc, sid);
+                                if current_download_cmd_gen() == cmd_gen {
+                                    let _ = switch_steam_autologin_on_disk(&acc, sid);
+                                }
                             }
                         }
                     });
@@ -8496,21 +8644,37 @@ impl AppState {
 
         if !cfg!(test) {
             if let Some(front) = self.download_queue.front_mut() {
-                if !self.downloads_paused && !front.is_move {
-                    if !front.dispatched {
+                match classify_front_dispatch(
+                    self.downloads_paused,
+                    front.dispatched,
+                    front.is_move,
+                    front.is_verify,
+                ) {
+                    FrontDispatch::Verify => {
                         front.dispatched = true;
-                        dispatch_real_download(
+                        dispatch_verify_game_files(front.appid);
+                    }
+                    FrontDispatch::Download => {
+                        front.dispatched = true;
+                        let cmd_gen = next_download_cmd_gen();
+                        dispatch_real_download_gen(
                             front.appid,
                             front.is_install,
                             front.target_library.clone(),
                             front.owner_account.clone(),
+                            cmd_gen,
                         );
                     }
-                    if !front.probe_in_flight && (t - front.prev_poll_t) >= 1.0 {
-                        front.prev_poll_t = t;
-                        front.probe_in_flight = true;
-                        let _ = self.probe_io_tx.send(ProbeIoJob::Download { appid: front.appid });
-                    }
+                    FrontDispatch::Skip => {}
+                }
+                if !self.downloads_paused
+                    && !front.is_move
+                    && !front.probe_in_flight
+                    && (t - front.prev_poll_t) >= 1.0
+                {
+                    front.prev_poll_t = t;
+                    front.probe_in_flight = true;
+                    let _ = self.probe_io_tx.send(ProbeIoJob::Download { appid: front.appid });
                 }
             } else if !self.external_dl_probe_in_flight && (t - self.last_external_dl_poll_t) >= 4.0
             {

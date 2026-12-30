@@ -3709,8 +3709,27 @@ fn save_owned_cache_json(items: &[OwnedGameStub]) {
     let _ = fs::write(dir.join("owned_games.json"), buf);
 }
 
+/// Monotonic generation bumped on every Steam spawn/shutdown so delayed webhelper reclaim
+/// threads from an older Steam session exit cleanly without touching a new session.
+static STEAM_RECLAIM_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic generation bumped on pause/resume/cancel so stale background download commands
+/// cannot execute out of order (e.g., rapid Pause -> Resume letting Pause land last).
+static DOWNLOAD_CMD_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub fn next_download_cmd_gen() -> u64 {
+    DOWNLOAD_CMD_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
+pub fn current_download_cmd_gen() -> u64 {
+    DOWNLOAD_CMD_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Gracefully shut down Valve's Steam client and reclaim all GPU VRAM / RAM.
 pub fn shutdown_steam_reclaim_vram() {
+    STEAM_RECLAIM_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     let steam_running = Command::new("pgrep")
         .args(["-x", "steam"])
         .stdout(Stdio::null())
@@ -3770,12 +3789,32 @@ pub fn active_steam_download_appid() -> Option<u32> {
                 });
                 setTimeout(() => { if (!done) { done = true; try { u.unregister(); } catch(e) {} res(null); } }, 400);
             });
-            if (!ov) return '';
-            return JSON.stringify({
-                appid: ov.update_appid || 0,
-                state: ov.update_state || '',
-                paused: !!ov.paused
-            });
+            if (ov && ov.update_appid && ov.update_state && ov.update_state !== 'None') {
+                return JSON.stringify({
+                    appid: ov.update_appid || 0,
+                    state: ov.update_state || '',
+                    paused: !!ov.paused
+                });
+            }
+            if (typeof SteamClient.Apps === 'object' && typeof SteamClient.Apps.GetGameActionDetails === 'function') {
+                const keys = Object.keys(window).filter(k => k.startsWith('__vaporVerifyAction_'));
+                for (const k of keys) {
+                    const id = Number(window[k] || 0);
+                    if (!id) continue;
+                    const d = await new Promise(res => {
+                        let done = false;
+                        SteamClient.Apps.GetGameActionDetails(id, info => { if (!done) { done = true; res(info); } });
+                        setTimeout(() => { if (!done) { done = true; res(null); } }, 300);
+                    });
+                    const cur = d ? (parseInt(d.strNumDone || '0', 10) || 0) : 0;
+                    const tot = d ? (parseInt(d.strNumTotal || '0', 10) || 0) : 0;
+                    if (tot > 0 && cur < tot) {
+                        const appid = parseInt(k.slice('__vaporVerifyAction_'.length), 10) || 0;
+                        if (appid) return JSON.stringify({ appid, state: 'Verifying', paused: false });
+                    }
+                }
+            }
+            return '';
         } catch(e) { return ''; }
     })()"#;
     let raw = cdp_eval_shared(js)?;
@@ -3787,9 +3826,25 @@ pub fn active_steam_download_appid() -> Option<u32> {
     }
 }
 
-/// Shut down Steam only when it is not actively downloading/updating an app (including auto-updates).
-/// Returns `true` if Steam was shut down, or `false` if kept alive for an active download.
+/// Set while a headless Workshop sync owns the Steam daemon so background auto-shutdowns
+/// cannot kill Steam mid-reconciliation.
+static WORKSHOP_SYNC_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct WorkshopSyncGuard;
+impl Drop for WorkshopSyncGuard {
+    fn drop(&mut self) {
+        WORKSHOP_SYNC_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Shut down Steam only when it is not actively downloading/updating an app (including auto-updates)
+/// and no headless Workshop sync is currently running.
+/// Returns `true` if Steam was shut down, or `false` if kept alive for an active download/sync.
 pub fn shutdown_steam_if_idle() -> bool {
+    if WORKSHOP_SYNC_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     if active_steam_download_appid().is_some() {
         return false;
     }
@@ -4033,7 +4088,7 @@ pub fn apply_download_region_live_cdp(cell_id: u32) -> bool {
     }
     let b64 = encode_download_region_setting_b64(cell_id);
     let js = format!(
-        "(async () => {{ try {{ if (typeof SteamClient !== 'undefined' && SteamClient.Settings && SteamClient.Settings.SetSetting) {{ await SteamClient.Settings.SetSetting('{b64}'); try {{ if (SteamClient.Downloads && SteamClient.Downloads.EnableAllDownloads) SteamClient.Downloads.EnableAllDownloads(true, '0'); }} catch(_) {{}} return 'ok'; }} return 'no-api'; }} catch(e) {{ return 'err:' + e; }} }})()"
+        "(async () => {{ try {{ if (typeof SteamClient !== 'undefined' && SteamClient.Settings && SteamClient.Settings.SetSetting) {{ await SteamClient.Settings.SetSetting('{b64}'); return 'ok'; }} return 'no-api'; }} catch(e) {{ return 'err:' + e; }} }})()"
     );
     cdp_eval_shared(&js)
         .map(|r| r.contains("ok"))
@@ -4080,9 +4135,16 @@ pub fn ensure_headless_steam_ready(offline: bool) -> bool {
                             let _ = apply_download_region_live_cdp(saved_region);
                         }
                         let _ = reclaim_steamwebhelper_cgroup(false);
-                        // Second reclaim pass once secondary CEF renderers finish init
-                        std::thread::spawn(|| {
+                        // Second reclaim pass once secondary CEF renderers finish init, guarded
+                        // by generation so a restarted/stopped Steam session is never touched.
+                        let reclaim_gen = STEAM_RECLAIM_GEN.load(std::sync::atomic::Ordering::Acquire);
+                        std::thread::spawn(move || {
                             std::thread::sleep(std::time::Duration::from_secs(8));
+                            if STEAM_RECLAIM_GEN.load(std::sync::atomic::Ordering::Acquire)
+                                != reclaim_gen
+                            {
+                                return;
+                            }
                             let _ = isolate_steamwebhelper_pids();
                             let _ = reclaim_steamwebhelper_cgroup(false);
                         });
@@ -4165,6 +4227,7 @@ fn find_steam_delegated_cgroup_root(steam_pids: &[u32]) -> Option<PathBuf> {
 /// - `webhelper/` (`cpu.weight = 10`): target for one-shot proactive `memory.reclaim` into zram0.
 /// Falls back cleanly to direct `/usr/bin/steam` spawn on non-systemd hosts.
 pub fn spawn_headless_steam_in_cgroup(offline: bool) {
+    STEAM_RECLAIM_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     let _ = fs::remove_file(home_dir().join(".steampid"));
     let _ = set_loginusers_offline_mode(offline);
     let mut steam_args = vec![
@@ -6050,6 +6113,22 @@ pub fn dispatch_real_download(
     });
 }
 
+/// Generation-guarded download dispatch so rapid Pause/Cancel supersedes stale Resume threads.
+pub fn dispatch_real_download_gen(
+    appid: u32,
+    is_install: bool,
+    target_library: Option<PathBuf>,
+    switch_to_account: Option<(String, u64)>,
+    cmd_gen: u64,
+) {
+    std::thread::spawn(move || {
+        if DOWNLOAD_CMD_GEN.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
+            return;
+        }
+        dispatch_real_download_sync(appid, is_install, target_library, switch_to_account);
+    });
+}
+
 pub fn dispatch_real_download_sync(
     appid: u32,
     is_install: bool,
@@ -6216,8 +6295,6 @@ pub fn dispatch_real_download_sync(
                     if (manager && typeof manager.ResetInstallState === 'function') {{
                         manager.ResetInstallState();
                     }}
-                    try {{ SteamClient.Downloads.EnableAllDownloads(true, '0'); }} catch(_) {{}}
-                    SteamClient.Downloads.ResumeAppUpdate({appid}, '0');
                     return status;
                 }} catch(e) {{
                     return 'err:' + e;
@@ -6234,6 +6311,9 @@ pub fn dispatch_real_download_sync(
             }})()"#
         );
         let _ = cdp_eval_shared(&js);
+        // Preempt competing auto-updates and prioritize the newly installed appid without
+        // blindly enabling all queued downloads.
+        let _ = cdp_eval_shared(&build_prioritize_download_js(appid));
     } else {
         // Retry up to 4 times so cold-start CM logon lag can never swallow the update command,
         // and preempt any competing Steam auto-update before resuming our target appid.
@@ -6712,8 +6792,25 @@ pub fn poll_manifest_download_progress(appid: u32) -> ManifestProgress {
 /// Pause or stop an active Steam download via `SteamClient.Downloads` CDP; shuts down headless
 /// Steam when the download queue is emptied.
 pub fn pause_or_stop_download_on_steam(appid: u32, shutdown_if_idle: bool) {
+    let cmd_gen = next_download_cmd_gen();
+    pause_or_stop_download_on_steam_ex(appid, shutdown_if_idle, false, None, cmd_gen);
+}
+
+/// Generation-guarded pause/stop with optional single-thread primary account restoration on exit.
+pub fn pause_or_stop_download_on_steam_ex(
+    appid: u32,
+    shutdown_if_idle: bool,
+    is_verify: bool,
+    restore_primary: Option<(String, u64)>,
+    cmd_gen: u64,
+) {
     std::thread::spawn(move || {
-        let js = if shutdown_if_idle {
+        if DOWNLOAD_CMD_GEN.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
+            return;
+        }
+        let js = if is_verify {
+            format!("try {{ SteamClient.Downloads.PauseAppUpdate({appid}, '0'); }} catch(e) {{}}")
+        } else if shutdown_if_idle {
             format!(
                 "try {{ SteamClient.Downloads.PauseAppUpdate({appid}, '0'); SteamClient.Downloads.RemoveFromDownloadList({appid}, '0'); }} catch(e) {{}}"
             )
@@ -6721,14 +6818,25 @@ pub fn pause_or_stop_download_on_steam(appid: u32, shutdown_if_idle: bool) {
             format!("try {{ SteamClient.Downloads.PauseAppUpdate({appid}, '0'); }} catch(e) {{}}")
         };
         let _ = cdp_eval_shared(&js);
-        let _ = Command::new(find_steam_binary())
-            .args(["-silent", "+app_stop", &appid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        if !is_verify {
+            let _ = Command::new(find_steam_binary())
+                .args(["-silent", "+app_stop", &appid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        if DOWNLOAD_CMD_GEN.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
+            return;
+        }
         if shutdown_if_idle {
-            shutdown_steam_if_idle();
+            if shutdown_steam_if_idle() {
+                if let Some((acc, sid)) = restore_primary {
+                    if DOWNLOAD_CMD_GEN.load(std::sync::atomic::Ordering::Acquire) == cmd_gen {
+                        let _ = switch_steam_autologin_on_disk(&acc, sid);
+                    }
+                }
+            }
         }
     });
 }
@@ -6744,8 +6852,8 @@ pub fn dispatch_real_uninstall(appid: u32) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        // Wait briefly for Steam to clear the manifest before shutting down
-        for _ in 0..16 {
+        // Wait up to 20s for Steam to clear the manifest before attempting idle shutdown
+        for _ in 0..40 {
             std::thread::sleep(std::time::Duration::from_millis(500));
             if !poll_manifest_download_progress(appid).installed_on_disk {
                 break;
@@ -7430,6 +7538,18 @@ pub fn sync_workshop_subscriptions_headless(
     on_event: impl Fn(WorkshopSyncEvent) + Send + 'static,
 ) {
     std::thread::spawn(move || {
+        WORKSHOP_SYNC_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+        let mut _sync_guard = Some(WorkshopSyncGuard);
+
+        let workshop_log_path = home_dir().join(".local/share/Steam/logs/workshop_log.txt");
+        let mut log_offset = fs::metadata(&workshop_log_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let acf_path = workshop_content_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|w| w.join(format!("appworkshop_{appid}.acf")));
+
         if let Some((ref alt_acc, alt_sid)) = switch_to_alt {
             on_event(WorkshopSyncEvent::Progress {
                 appid,
@@ -7447,6 +7567,7 @@ pub fn sync_workshop_subscriptions_headless(
         }
         let steam_ready = ensure_headless_steam_ready(false);
         if !steam_ready {
+            _sync_guard.take();
             let mut reclaimed = false;
             if !keep_steam_open || switch_to_alt.is_some() {
                 if shutdown_steam_if_idle() {
@@ -7467,9 +7588,8 @@ pub fn sync_workshop_subscriptions_headless(
             return;
         }
 
-        let kick_js = format!(
-            "(async () => {{ try {{ try {{ SteamClient.Downloads.EnableAllDownloads(true, '0'); }} catch(_) {{}} SteamClient.Downloads.QueueAppUpdate({appid}, '0'); SteamClient.Downloads.ResumeAppUpdate({appid}, '0'); return 'ok'; }} catch(e) {{ return 'err:' + e; }} }})()"
-        );
+        // Preempt competing auto-updates and prioritize `appid` without blindly enabling all apps.
+        let kick_js = build_prioritize_download_js(appid);
         let _ = cdp_eval_shared(&kick_js);
 
         // `<library>/steamapps/workshop/downloads/<appid>`
@@ -7493,13 +7613,74 @@ pub fn sync_workshop_subscriptions_headless(
                 .count()
         };
 
+        let read_acf_mtime = || acf_path.as_ref().and_then(|p| fs::metadata(p).ok()?.modified().ok());
+        let appid_tag = format!("[AppID {appid}]");
+
         let mut prev_count = count_entries(&workshop_content_dir);
+        let mut prev_acf_mtime = read_acf_mtime();
         let mut idle_ticks = 0u32;
-        let mut second_kick_sent = false;
+        let mut last_kick = std::time::Instant::now();
+        let mut sub_list_requested = false;
+        let mut sub_list_settled = false;
+        let mut sub_list_changed = false;
+        let mut sub_settled_at: Option<std::time::Instant> = None;
+        let mut ws_job_active = false;
+        let mut post_settle_kick_sent = false;
         let started = std::time::Instant::now();
+        let sub_wait_ceiling = std::time::Duration::from_secs(60);
         let max_wait = std::time::Duration::from_secs(20 * 60);
 
         loop {
+            // Tail Steam's own workshop_log.txt from launch offset so we do NOT kill Steam
+            // before its sequential subscription-list sweep across all installed apps reaches `appid`.
+            let mut log_activity = false;
+            if let Ok(mut f) = fs::File::open(&workshop_log_path) {
+                use std::io::{Read, Seek, SeekFrom};
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                if len < log_offset {
+                    log_offset = 0;
+                }
+                if len > log_offset && f.seek(SeekFrom::Start(log_offset)).is_ok() {
+                    let mut buf = String::new();
+                    if f.read_to_string(&mut buf).is_ok() {
+                        log_offset = len;
+                        for line in buf.lines() {
+                            if !line.contains(&appid_tag) {
+                                continue;
+                            }
+                            if line.contains("Requesting updated subscription list") {
+                                sub_list_requested = true;
+                                log_activity = true;
+                            } else if line.contains("Subscribed items did not change")
+                                || line.contains("Failed to update subscribed items")
+                            {
+                                sub_list_requested = true;
+                                sub_list_settled = true;
+                                sub_settled_at.get_or_insert_with(std::time::Instant::now);
+                            } else if line.contains("Subscribed items") {
+                                sub_list_requested = true;
+                                sub_list_settled = true;
+                                sub_list_changed = true;
+                                sub_settled_at.get_or_insert_with(std::time::Instant::now);
+                                log_activity = true;
+                            } else if line.contains("Starting Workshop download job") {
+                                ws_job_active = true;
+                                log_activity = true;
+                            } else if line.contains("Finished Workshop download job")
+                                || line.contains("Update canceled:")
+                            {
+                                ws_job_active = false;
+                            } else if line.contains("Detected workshop change")
+                                || line.contains("Reconciling full workshop")
+                                || line.contains("Full item info check")
+                            {
+                                log_activity = true;
+                            }
+                        }
+                    }
+                }
+            }
+
             let dl = poll_live_download_telemetry(appid);
             let dl_dir_busy = downloads_dir
                 .as_ref()
@@ -7507,18 +7688,29 @@ pub fn sync_workshop_subscriptions_headless(
                 .and_then(|mut rd| rd.next())
                 .is_some();
             let cur_count = count_entries(&workshop_content_dir);
-            let disk_changed = cur_count != prev_count;
+            let cur_acf_mtime = read_acf_mtime();
+            let disk_changed = cur_count != prev_count || cur_acf_mtime != prev_acf_mtime;
             prev_count = cur_count;
+            prev_acf_mtime = cur_acf_mtime;
 
+            let competing_active =
+                dl.active_appid != 0 && dl.active_appid != appid && !dl.active_paused;
             let active = dl.cdp_active_for_app
                 || dl.net_bytes_per_sec > 0
                 || dl.disc_bytes_per_sec > 0
-                || dl_dir_busy;
+                || dl_dir_busy
+                || ws_job_active
+                || log_activity;
 
-            // Valve's CM Workshop item change feed takes ~3-5s after login to queue subscribed items
-            if !active && !second_kick_sent && started.elapsed() >= std::time::Duration::from_secs(4)
-            {
-                second_kick_sent = true;
+            // Preempt competing background updates and re-kick once Steam finishes reconciling `appid`.
+            let need_rekick = competing_active
+                || (sub_list_settled && !post_settle_kick_sent && !dl.cdp_active_for_app)
+                || (!active && !sub_list_settled && started.elapsed() >= std::time::Duration::from_secs(4));
+            if need_rekick && last_kick.elapsed() >= std::time::Duration::from_secs(4) {
+                last_kick = std::time::Instant::now();
+                if sub_list_settled && !post_settle_kick_sent {
+                    post_settle_kick_sent = true;
+                }
                 let _ = cdp_eval_shared(&kick_js);
             }
 
@@ -7537,8 +7729,14 @@ pub fn sync_workshop_subscriptions_headless(
                     "Syncing · {:.1} MB/s",
                     dl.net_bytes_per_sec as f64 / 1_048_576.0
                 )
-            } else if dl_dir_busy || dl.disc_bytes_per_sec > 0 {
+            } else if dl_dir_busy || dl.disc_bytes_per_sec > 0 || ws_job_active {
                 "Applying Workshop…".into()
+            } else if competing_active {
+                "Pausing other updates…".into()
+            } else if sub_list_requested && !sub_list_settled {
+                "Syncing subscription list…".into()
+            } else if !sub_list_settled {
+                "Waiting for Steam sweep…".into()
             } else {
                 "Checking Workshop…".into()
             };
@@ -7549,9 +7747,18 @@ pub fn sync_workshop_subscriptions_headless(
                 disk_changed,
             });
 
-            if active || disk_changed {
+            let settle_grace_done = if sub_list_settled {
+                let grace = if sub_list_changed { 12 } else { 6 };
+                sub_settled_at
+                    .map(|t| t.elapsed() >= std::time::Duration::from_secs(grace))
+                    .unwrap_or(true)
+            } else {
+                started.elapsed() >= sub_wait_ceiling
+            };
+
+            if active || disk_changed || !settle_grace_done {
                 idle_ticks = 0;
-            } else if started.elapsed() >= std::time::Duration::from_secs(10) {
+            } else {
                 idle_ticks += 1;
                 if idle_ticks >= 4 {
                     break;
@@ -7563,6 +7770,7 @@ pub fn sync_workshop_subscriptions_headless(
             std::thread::sleep(std::time::Duration::from_millis(1200));
         }
 
+        _sync_guard.take();
         let mut reclaimed = false;
         if !keep_steam_open || switch_to_alt.is_some() {
             if shutdown_steam_if_idle() {
@@ -9255,5 +9463,7 @@ pub fn dispatch_toggle_dlc(base_appid: u32, dlc_appid: u32, enable: bool, offlin
             }})()"
         );
         let _ = cdp_eval_shared(&js);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        shutdown_steam_if_idle();
     });
 }

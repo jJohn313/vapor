@@ -1156,6 +1156,36 @@ mod tests {
     }
 
     #[test]
+    fn download_queue_dispatch_and_completion_guards() {
+        use model::{classify_front_dispatch, should_complete_download_job, FrontDispatch};
+
+        // Never mis-dispatch Verify or Move jobs, and never dispatch while paused/already dispatched
+        assert_eq!(classify_front_dispatch(false, false, false, false), FrontDispatch::Download);
+        assert_eq!(classify_front_dispatch(false, false, false, true), FrontDispatch::Verify);
+        assert_eq!(classify_front_dispatch(false, false, true, false), FrontDispatch::Skip);
+        assert_eq!(classify_front_dispatch(false, false, true, true), FrontDispatch::Skip);
+        assert_eq!(classify_front_dispatch(true, false, false, false), FrontDispatch::Skip);
+        assert_eq!(classify_front_dispatch(true, false, false, true), FrontDispatch::Skip);
+        assert_eq!(classify_front_dispatch(false, true, false, false), FrontDispatch::Skip);
+
+        // Require 3 consecutive idle polls and reject paused/verify/move/active states
+        assert!(!should_complete_download_job(false, false, false, false, true, 4, true, false, 0, 0, 0));
+        assert!(!should_complete_download_job(false, false, false, false, true, 4, true, false, 0, 0, 2));
+        assert!(should_complete_download_job(false, false, false, false, true, 4, true, false, 0, 0, 3));
+        assert!(!should_complete_download_job(true, false, false, false, true, 4, true, false, 0, 0, 5));
+        assert!(!should_complete_download_job(false, true, false, false, true, 4, true, false, 0, 0, 5));
+        assert!(!should_complete_download_job(false, false, true, false, true, 4, true, false, 0, 0, 5));
+        assert!(!should_complete_download_job(false, false, false, true, true, 4, true, false, 0, 0, 5));
+        assert!(!should_complete_download_job(false, false, false, false, true, 4, false, true, 0, 0, 5));
+
+        // Monotonic command generation increments cleanly
+        let g1 = steam::next_download_cmd_gen();
+        let g2 = steam::next_download_cmd_gen();
+        assert_eq!(g2, g1 + 1);
+        assert_eq!(steam::current_download_cmd_gen(), g2);
+    }
+
+    #[test]
     fn patch_compat_tool_vdf_handles_missing_name_and_section() {
         let missing_name = "\"InstallConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"CompatToolMapping\"\n\t\t\t\t{\n\t\t\t\t\t\"730\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"config\"\t\t\"\"\n\t\t\t\t\t\t\"priority\"\t\t\"250\"\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n";
         let patched = steam::patch_compat_tool_vdf(missing_name, 730, "proton_experimental").expect("patched");
