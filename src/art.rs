@@ -17,9 +17,12 @@ pub const PLATE_H: u32 = 450;
 /// Store Dossier 16:9 screenshot Media Slit slot dimensions: 4 slots (480x270) fit inside half of ONE 1024x1024 page.
 pub const MEDIA_W: u32 = 480;
 pub const MEDIA_H: u32 = 270;
-/// Store Wishlist / Search row small capsule thumbnail dimensions (24 pooled slots pack in <0.5 atlas page).
+/// Store Wishlist / Search row small capsule thumbnail dimensions (64 pooled slots pack in <1 atlas page).
 pub const THUMB_W: u32 = 216;
 pub const THUMB_H: u32 = 100;
+/// Store Dossier lightbox screenshot fixed canvas (reused in-place so Rune's ImageAtlas never leaks pages).
+pub const FULL_MEDIA_W: u32 = 1600;
+pub const FULL_MEDIA_H: u32 = 900;
 
 /// Return freed glibc heap pages (from temporary 4K PNG decodes) back to the Linux kernel.
 pub fn release_freed_heap_to_os() {
@@ -497,10 +500,13 @@ pub fn prefetch_achievement_icons_parallel(appid: u32, items: &[(String, String,
         let url = format!(
             "https://shared.fastly.steamstatic.com/community_assets/images/apps/{appid}/{hash}"
         );
-        cfg.push_str(&format!(
-            "url = \"{url}\"\noutput = \"{}\"\n",
-            dest.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"")
-        ));
+        let (Some(esc_url), Some(esc_out)) = (
+            crate::steam::curl_config_escape(&url),
+            crate::steam::curl_config_escape(&dest.to_string_lossy()),
+        ) else {
+            continue;
+        };
+        cfg.push_str(&format!("url = \"{esc_url}\"\noutput = \"{esc_out}\"\n"));
         expected.push(dest);
     }
     if expected.is_empty() {
@@ -509,6 +515,12 @@ pub fn prefetch_achievement_icons_parallel(appid: u32, items: &[(String, String,
     if let Ok(mut child) = std::process::Command::new("curl")
         .args([
             "-fsSL",
+            "--proto",
+            "=https,http",
+            "--proto-redir",
+            "=https,http",
+            "--max-filesize",
+            "16777216",
             "--parallel",
             "--parallel-max",
             "8",
@@ -1030,23 +1042,39 @@ pub fn decode_store_media_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(sized.to_rgba8().into_raw())
 }
 
-/// Decode full-resolution Steam screenshot bounded to 1600x900 (~5.7 MB max RGBA while open) preserving aspect ratio.
+/// Decode full-resolution Steam screenshot centered onto a fixed `FULL_MEDIA_W x FULL_MEDIA_H` (1600x900)
+/// RGBA canvas preserving aspect ratio so Rune's `ImageAtlas` reuses one slot without leaking pages.
 pub fn decode_store_full_media_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let img = image::load_from_memory(bytes).ok()?;
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
         return None;
     }
-    const MAX_W: u32 = 1600;
-    const MAX_H: u32 = 900;
-    let out = if w > MAX_W || h > MAX_H {
-        img.resize(MAX_W, MAX_H, image::imageops::FilterType::Triangle)
-            .to_rgba8()
-    } else {
-        img.to_rgba8()
-    };
-    let (ow, oh) = out.dimensions();
-    Some((ow, oh, out.into_raw()))
+    let scale = (FULL_MEDIA_W as f32 / w as f32)
+        .min(FULL_MEDIA_H as f32 / h as f32)
+        .min(1.0);
+    let tw = ((w as f32 * scale).round() as u32).clamp(1, FULL_MEDIA_W);
+    let th = ((h as f32 * scale).round() as u32).clamp(1, FULL_MEDIA_H);
+    let resized = img
+        .resize_exact(tw, th, image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    let mut canvas = vec![0u8; (FULL_MEDIA_W * FULL_MEDIA_H * 4) as usize];
+    for p in canvas.chunks_exact_mut(4) {
+        p[0] = 12;
+        p[1] = 15;
+        p[2] = 22;
+        p[3] = 255;
+    }
+    let ox = (FULL_MEDIA_W - tw) / 2;
+    let oy = (FULL_MEDIA_H - th) / 2;
+    let src_raw = resized.into_raw();
+    for y in 0..th {
+        let src_off = (y * tw * 4) as usize;
+        let dst_off = (((oy + y) * FULL_MEDIA_W + ox) * 4) as usize;
+        let row_bytes = (tw * 4) as usize;
+        canvas[dst_off..dst_off + row_bytes].copy_from_slice(&src_raw[src_off..src_off + row_bytes]);
+    }
+    Some((FULL_MEDIA_W, FULL_MEDIA_H, canvas))
 }
 
 /// Decode small Wishlist/Search row capsule thumbnail into exact `THUMB_W x THUMB_H` (216x100) RGBA.

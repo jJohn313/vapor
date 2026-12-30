@@ -1687,7 +1687,10 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                     },
                 )
                 .hover(palette::HOVER_WHITE)
-                .on_press(move |s: &mut AppState| s.workshop_filter = mode)
+                .on_press(move |s: &mut AppState| {
+                    s.workshop_filter = mode;
+                    s.reset_mod_list_scroll();
+                })
                 .child(
                     text(label)
                         .font(typo::BUTTON)
@@ -2165,7 +2168,10 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                 .gap(2.0)
                 .radius(4.0)
                 .hover(palette::HOVER_WHITE)
-                .on_press(|s: &mut AppState| s.mod_root_filter = None)
+                .on_press(|s: &mut AppState| {
+                    s.mod_root_filter = None;
+                    s.reset_mod_list_scroll();
+                })
                 .child(
                     text(format!("ALL ({})", game.local_mods.len()))
                         .font(typo::BADGE)
@@ -2206,7 +2212,10 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                     .gap(2.0)
                     .radius(4.0)
                     .hover(palette::HOVER_WHITE)
-                    .on_press(move |s: &mut AppState| s.mod_root_filter = Some(rk.clone()))
+                    .on_press(move |s: &mut AppState| {
+                        s.mod_root_filter = Some(rk.clone());
+                        s.reset_mod_list_scroll();
+                    })
                     .child(
                         text(lbl)
                             .font(typo::BADGE)
@@ -2231,7 +2240,10 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                         .py(1.0)
                         .radius(4.0)
                         .hover(palette::UPDATE_AMBER_BG)
-                        .on_press(move |s: &mut AppState| s.remove_custom_mod_root(&rk_rm))
+                        .on_press(move |s: &mut AppState| {
+                            s.remove_custom_mod_root(&rk_rm);
+                            s.reset_mod_list_scroll();
+                        })
                         .child(text("×").font(typo::BADGE).color(palette::TEXT_MUTED)),
                 );
             }
@@ -2242,56 +2254,117 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
         None
     };
 
-    let unified_mods = collect_display_mods(game, showing_local);
-    let q_low = s.mod_search.text.trim().to_lowercase();
-    let mut visible_mods: Vec<_> = unified_mods
-        .iter()
-        .filter(|m| {
-            let tab_ok = if showing_local {
-                match s.mod_root_filter.as_deref() {
-                    Some(rk) => m.root_key == rk,
-                    None => true,
-                }
-            } else {
-                match s.workshop_filter {
-                    WorkshopFilter::Installed => m.installed,
-                    WorkshopFilter::Discover => true,
-                    WorkshopFilter::Local => true,
-                }
-            };
-            if !tab_ok {
-                return false;
-            }
-            if q_low.is_empty() {
-                true
-            } else {
-                m.title.to_lowercase().contains(&q_low)
-                    || m.author.to_lowercase().contains(&q_low)
-                    || m.category.to_lowercase().contains(&q_low)
-                    || m.location_tag.to_lowercase().contains(&q_low)
-            }
-        })
-        .collect();
+    let q_low = s.mod_search.text.trim().to_ascii_lowercase();
     let cmp_ascii_icase = |a: &str, b: &str| -> std::cmp::Ordering {
         a.bytes()
             .map(|c| c.to_ascii_lowercase())
             .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
     };
-    match s.mod_sort {
-        ModSort::Recent => {
-            visible_mods.sort_by(|a, b| {
-                b.updated_ts
-                    .cmp(&a.updated_ts)
-                    .then_with(|| cmp_ascii_icase(&a.title, &b.title))
-            });
+    let contains_icase = |hay: &str, needle_low: &str| -> bool {
+        let nb = needle_low.as_bytes();
+        if nb.is_empty() {
+            return true;
         }
-        ModSort::NameAsc => {
-            visible_mods.sort_by(|a, b| cmp_ascii_icase(&a.title, &b.title));
+        let hb = hay.as_bytes();
+        if hb.len() < nb.len() {
+            return false;
         }
-        ModSort::NameDesc => {
-            visible_mods.sort_by(|a, b| cmp_ascii_icase(&b.title, &a.title));
+        hb.windows(nb.len())
+            .any(|w| w.iter().zip(nb).all(|(a, b)| a.to_ascii_lowercase() == *b))
+    };
+
+    // Filter & sort lightweight indices ONLY (zero per-frame DisplayMod cloning for off-screen rows).
+    let mut visible_indices: Vec<usize> = if showing_local {
+        game.local_mods
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                let tab_ok = match s.mod_root_filter.as_deref() {
+                    Some(rk) => m.root_key == rk,
+                    None => true,
+                };
+                if !tab_ok {
+                    return false;
+                }
+                if q_low.is_empty() {
+                    true
+                } else {
+                    let author = if m.staged_id.is_some() {
+                        "staged archive"
+                    } else {
+                        "local / nexus"
+                    };
+                    contains_icase(&m.name, &q_low)
+                        || contains_icase(author, &q_low)
+                        || contains_icase(&m.root_label, &q_low)
+                        || contains_icase(&m.rel_location, &q_low)
+                }
+            })
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        game.mods
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                let tab_ok = match s.workshop_filter {
+                    WorkshopFilter::Installed => m.installed,
+                    WorkshopFilter::Discover => true,
+                    WorkshopFilter::Local => true,
+                };
+                if !tab_ok {
+                    return false;
+                }
+                if q_low.is_empty() {
+                    true
+                } else {
+                    contains_icase(&m.title, &q_low)
+                        || contains_icase(&m.author, &q_low)
+                        || contains_icase(&m.category, &q_low)
+                }
+            })
+            .map(|(i, _)| i)
+            .collect()
+    };
+
+    if showing_local {
+        match s.mod_sort {
+            ModSort::Recent => visible_indices.sort_by(|&a, &b| {
+                game.local_mods[b]
+                    .modified_ts
+                    .cmp(&game.local_mods[a].modified_ts)
+                    .then_with(|| cmp_ascii_icase(&game.local_mods[a].name, &game.local_mods[b].name))
+            }),
+            ModSort::NameAsc => visible_indices.sort_by(|&a, &b| {
+                cmp_ascii_icase(&game.local_mods[a].name, &game.local_mods[b].name)
+            }),
+            ModSort::NameDesc => visible_indices.sort_by(|&a, &b| {
+                cmp_ascii_icase(&game.local_mods[b].name, &game.local_mods[a].name)
+            }),
+        }
+    } else {
+        match s.mod_sort {
+            ModSort::Recent => visible_indices.sort_by(|&a, &b| {
+                game.mods[b]
+                    .updated_ts
+                    .cmp(&game.mods[a].updated_ts)
+                    .then_with(|| cmp_ascii_icase(&game.mods[a].title, &game.mods[b].title))
+            }),
+            ModSort::NameAsc => visible_indices.sort_by(|&a, &b| {
+                cmp_ascii_icase(&game.mods[a].title, &game.mods[b].title)
+            }),
+            ModSort::NameDesc => visible_indices.sort_by(|&a, &b| {
+                cmp_ascii_icase(&game.mods[b].title, &game.mods[a].title)
+            }),
         }
     }
+    let materialize = |idx: usize| -> DisplayMod {
+        if showing_local {
+            local_mod_to_display(&game.local_mods[idx])
+        } else {
+            workshop_mod_to_display(&game.mods[idx])
+        }
+    };
 
     let mut sort_tabs = row().gap(8.0).center_y();
     for (srt, lbl) in [
@@ -2359,7 +2432,7 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
     const MOD_ROW_STRIDE: f32 = MOD_ROW_H + MOD_ROW_GAP;
 
     let mut list = col().key("workshop-list").w_full().gap(MOD_ROW_GAP);
-    if visible_mods.is_empty() {
+    if visible_indices.is_empty() {
         list = list.child(
             col()
                 .w_full()
@@ -2380,10 +2453,12 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
     } else {
         // Sliding-window virtualization: lay out ONLY the visible ~28 mod cards (plus overscan)
         // instead of all 1,600+ cards every frame, keeping Tier 2 & overlays locked at 60 FPS.
-        let total_mods = visible_mods.len();
+        let total_mods = visible_indices.len();
         let scroll_y = f32::from_bits(s.mod_list_scroll_y.load(Ordering::Relaxed)).max(0.0);
         let overscan = 8usize;
-        let first = ((scroll_y / MOD_ROW_STRIDE).floor() as usize).saturating_sub(overscan);
+        let first = ((scroll_y / MOD_ROW_STRIDE).floor() as usize)
+            .saturating_sub(overscan)
+            .min(total_mods);
         let window_len = 14usize + overscan * 2;
         let end = (first + window_len).min(total_mods);
 
@@ -2391,7 +2466,11 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
             let top_h = (first as f32 * MOD_ROW_STRIDE - MOD_ROW_GAP).max(0.0);
             list = list.child(el().w_full().h(top_h));
         }
-        for m in &visible_mods[first..end] {
+        let window_mods: Vec<DisplayMod> = visible_indices[first..end]
+            .iter()
+            .map(|&idx| materialize(idx))
+            .collect();
+        for m in &window_mods {
             let mid = m.id;
             let selected = s.selected_mod_id == Some(mid);
             list = list.child(
@@ -2479,7 +2558,10 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
                                     .padding(6.0)
                                     .radius(6.0)
                                     .hover(palette::DANGER_RED_BG)
-                                    .on_press(move |s: &mut AppState| s.uninstall_mod(mid))
+                                    .on_press(move |s: &mut AppState| {
+                                        s.uninstall_mod(mid);
+                                        s.reset_mod_list_scroll();
+                                    })
                                     .child(svg(&icons::TRASH, 12.0, palette::DANGER_RED)),
                             )
                     } else {
@@ -2504,13 +2586,31 @@ fn mods_and_workshop_tab(s: &AppState, gp: GamePalette) -> El {
         }
     }
 
-    let active_mod = s
+    let active_mod: Option<DisplayMod> = s
         .selected_mod_id
-        .and_then(|id| unified_mods.iter().find(|m| m.id == id))
-        .or_else(|| visible_mods.first().copied())
-        .or_else(|| unified_mods.first());
+        .and_then(|id| {
+            if showing_local {
+                game.local_mods
+                    .iter()
+                    .find(|m| m.id == id)
+                    .map(local_mod_to_display)
+            } else {
+                game.mods
+                    .iter()
+                    .find(|m| m.id == id)
+                    .map(workshop_mod_to_display)
+            }
+        })
+        .or_else(|| visible_indices.first().map(|&idx| materialize(idx)))
+        .or_else(|| {
+            if showing_local {
+                game.local_mods.first().map(local_mod_to_display)
+            } else {
+                game.mods.first().map(workshop_mod_to_display)
+            }
+        });
 
-    let inspector = if let Some(m) = active_mod {
+    let inspector = if let Some(ref m) = active_mod {
         let mid = m.id;
         col()
             .key("workshop-inspector")
@@ -2834,91 +2934,91 @@ struct DisplayMod {
     is_staged: bool,
 }
 
+fn local_mod_to_display(lm: &crate::steam::LocalModEntry) -> DisplayMod {
+    let is_staged = lm.staged_id.is_some();
+    let category = if is_staged {
+        format!("Staged · {}", lm.root_label)
+    } else if !lm.root_label.is_empty() {
+        lm.root_label.clone()
+    } else if lm.is_dir {
+        "Mod Folder".to_string()
+    } else {
+        "Mod File".to_string()
+    };
+    let summary = if is_staged {
+        format!(
+            "Hardlink-staged archive deployed to {}.\nToggling undeploys all files cleanly while keeping the pristine staged copy at {}.",
+            lm.rel_location,
+            lm.path.display()
+        )
+    } else {
+        format!(
+            "Managed locally in {} ({}).\nToggle moves this entry cleanly between the active folder and .disabled/ without deleting files.",
+            lm.rel_location,
+            lm.path.display()
+        )
+    };
+    DisplayMod {
+        id: lm.id,
+        title: lm.name.clone(),
+        author: if is_staged {
+            "Staged Archive".to_string()
+        } else {
+            "Local / Nexus".to_string()
+        },
+        category,
+        rating: if lm.enabled {
+            "Active".to_string()
+        } else {
+            "Disabled".to_string()
+        },
+        summary,
+        size_mb: lm.size_mb.max(1),
+        subscribers: 0,
+        favorited: 0,
+        views: 0,
+        updated_ts: lm.modified_ts,
+        updated_label: if lm.modified_ts > 0 {
+            crate::steam::format_relative_timestamp(lm.modified_ts)
+        } else {
+            "Local".to_string()
+        },
+        installed: true,
+        enabled: lm.enabled,
+        root_key: lm.root_key.clone(),
+        location_tag: lm.rel_location.clone(),
+        is_staged,
+    }
+}
+
+fn workshop_mod_to_display(m: &crate::model::WorkshopMod) -> DisplayMod {
+    DisplayMod {
+        id: m.id,
+        title: m.title.clone(),
+        author: m.author.clone(),
+        category: m.category.clone(),
+        rating: m.rating.clone(),
+        summary: m.summary.clone(),
+        size_mb: m.size_mb,
+        subscribers: m.subscribers,
+        favorited: m.favorited,
+        views: m.views,
+        updated_ts: m.updated_ts,
+        updated_label: m.updated_label.clone(),
+        installed: m.installed,
+        enabled: m.enabled,
+        root_key: String::new(),
+        location_tag: String::new(),
+        is_staged: false,
+    }
+}
+
 fn collect_display_mods(game: &crate::model::GameEntry, showing_local: bool) -> Vec<DisplayMod> {
     if showing_local {
-        return game
-            .local_mods
-            .iter()
-            .map(|lm| {
-                let is_staged = lm.staged_id.is_some();
-                let category = if is_staged {
-                    format!("Staged · {}", lm.root_label)
-                } else if !lm.root_label.is_empty() {
-                    lm.root_label.clone()
-                } else if lm.is_dir {
-                    "Mod Folder".to_string()
-                } else {
-                    "Mod File".to_string()
-                };
-                let summary = if is_staged {
-                    format!(
-                        "Hardlink-staged archive deployed to {}.\nToggling undeploys all files cleanly while keeping the pristine staged copy at {}.",
-                        lm.rel_location,
-                        lm.path.display()
-                    )
-                } else {
-                    format!(
-                        "Managed locally in {} ({}).\nToggle moves this entry cleanly between the active folder and .disabled/ without deleting files.",
-                        lm.rel_location,
-                        lm.path.display()
-                    )
-                };
-                DisplayMod {
-                    id: lm.id,
-                    title: lm.name.clone(),
-                    author: if is_staged {
-                        "Staged Archive".to_string()
-                    } else {
-                        "Local / Nexus".to_string()
-                    },
-                    category,
-                    rating: if lm.enabled {
-                        "Active".to_string()
-                    } else {
-                        "Disabled".to_string()
-                    },
-                    summary,
-                    size_mb: lm.size_mb.max(1),
-                    subscribers: 0,
-                    favorited: 0,
-                    views: 0,
-                    updated_ts: lm.modified_ts,
-                    updated_label: if lm.modified_ts > 0 {
-                        crate::steam::format_relative_timestamp(lm.modified_ts)
-                    } else {
-                        "Local".to_string()
-                    },
-                    installed: true,
-                    enabled: lm.enabled,
-                    root_key: lm.root_key.clone(),
-                    location_tag: lm.rel_location.clone(),
-                    is_staged,
-                }
-            })
-            .collect();
+        game.local_mods.iter().map(local_mod_to_display).collect()
+    } else {
+        game.mods.iter().map(workshop_mod_to_display).collect()
     }
-    game.mods
-        .iter()
-        .map(|m| DisplayMod {
-            id: m.id,
-            title: m.title.clone(),
-            author: m.author.clone(),
-            category: m.category.clone(),
-            rating: m.rating.clone(),
-            summary: m.summary.clone(),
-            size_mb: m.size_mb,
-            subscribers: m.subscribers,
-            favorited: m.favorited,
-            views: m.views,
-            updated_ts: m.updated_ts,
-            updated_label: m.updated_label.clone(),
-            installed: m.installed,
-            enabled: m.enabled,
-            root_key: String::new(),
-            location_tag: String::new(),
-            is_staged: false,
-        })
-        .collect()
 }
 
 /// Full In-App Mod Page Sheet (Screenshots banner, installation & load-order guide,

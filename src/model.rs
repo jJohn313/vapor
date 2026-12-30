@@ -1,13 +1,13 @@
 use crate::art::{
-    BANNER_H, BANNER_W, DecodedArtData, LOGO_H, LOGO_W, MEDIA_H, MEDIA_W, PLATE_H, PLATE_W,
-    THUMB_H, THUMB_W, decode_achievement_emblem_raw, decode_game_art_raw,
-    decode_store_full_media_bytes, decode_store_hero_bytes, decode_store_logo_bytes,
-    decode_store_media_bytes, decode_store_plate_bytes, decode_store_thumb_bytes,
-    drop_cold_driver_pages,
-    find_in_librarycache, generate_achievement_emblem, has_fast_hero_cache,
-    load_cached_achievement_icon, load_game_art_into, make_fallback_palette,
-    make_store_placeholder_rgba, prefetch_achievement_icons_parallel, release_freed_heap_to_os,
-    update_aurora_surface, warm_fast_hero_cache_if_needed, write_fast_hero_cache,
+    BANNER_H, BANNER_W, DecodedArtData, FULL_MEDIA_H, FULL_MEDIA_W, LOGO_H, LOGO_W, MEDIA_H,
+    MEDIA_W, PLATE_H, PLATE_W, THUMB_H, THUMB_W, decode_achievement_emblem_raw,
+    decode_game_art_raw, decode_store_full_media_bytes, decode_store_hero_bytes,
+    decode_store_logo_bytes, decode_store_media_bytes, decode_store_plate_bytes,
+    decode_store_thumb_bytes, drop_cold_driver_pages, find_in_librarycache,
+    generate_achievement_emblem, has_fast_hero_cache, load_cached_achievement_icon,
+    load_game_art_into, make_fallback_palette, make_store_placeholder_rgba,
+    prefetch_achievement_icons_parallel, release_freed_heap_to_os, update_aurora_surface,
+    warm_fast_hero_cache_if_needed, write_fast_hero_cache,
 };
 use crate::store::{
     DealsSort, DossierTab, PulseFeed, SpecTier, StoreDossierExtra, StoreDossierPatch,
@@ -49,7 +49,7 @@ use crate::patch_chainer::{
 use crate::steam::{
     CachedBinaryInspection, CachedStoreMeta, CloudFileDiff, CloudStateRaw, CloudSyncReport, DOWNLOAD_REGIONS, GameDlcEntry,
     InstallDriveOption, LaunchContext, LiveDownloadTelemetry, LocalModEntry, MoveProgress,
-    NonSteamGame,
+    NextQueueDispatch, NonSteamGame,
     OrphanBloatEntry, OwnedGameStub, ProtonInstallOutcome, ProtonReleaseInfo, ShortcutSyncOutcome,
     SteamAccount, SystemReadiness, UserGameOverride, WorkshopSyncEvent,
     acknowledge_steam_interstitials_and_check_active, any_account_owned_cache_stale, app_data_dir,
@@ -61,7 +61,7 @@ use crate::steam::{
     format_relative_timestamp, generate_non_steam_id, hide_non_steam_shortcut_id, home_dir,
     inspect_cloud_file_diffs, inspect_install_binary_and_ac, inspect_steam_cloud_and_saves,
     install_ge_proton_release_with_progress, install_workshop_mod_real, is_game_or_launcher_alive,
-    is_known_native_vac_appid, is_proton_runtime_installed, launch_non_steam_game, launch_official_steam_add_account,
+    is_known_native_vac_appid, is_proton_runtime_installed, is_workshop_sync_active, launch_non_steam_game, launch_official_steam_add_account,
     launch_official_steam_login, launch_winetricks_in_prefix, list_game_executables,
     load_appinfo_dlc_catalog, load_awacy_anticheat_map, load_binary_inspect_cache, load_cached_workshop_details,
     load_custom_non_steam_games, load_download_region_cell_id, load_goldberg_unlocked_achievements,
@@ -69,7 +69,7 @@ use crate::steam::{
     load_owned_games_for_account, load_owned_package_appids, load_primary_steamid64,
     load_steam_accounts, load_steam_shortcuts_vdf, load_user_overrides,
     log_indicates_shim_drm_failure, manifest_needs_update, measure_game_linux_disk_bloat, open_path_or_url,
-    path_mtime_secs, current_download_cmd_gen, next_download_cmd_gen, pause_or_stop_download_on_steam_ex, pick_executable_dialog, parse_latest_verify_result,
+    path_mtime_secs, current_download_cmd_gen, next_download_cmd_gen, pause_or_stop_and_maybe_dispatch_next, pause_or_stop_download_on_steam_ex, pick_executable_dialog, parse_latest_verify_result,
     poll_live_download_telemetry,
     query_gpu_vram_mb, read_cached_drm_meta, read_config_key, read_disabled_dlcs_for_app,
     read_game_crash_log_tail, read_manifest_name, running_steam_is_offline, save_binary_inspect_cache, save_config_keys,
@@ -511,6 +511,10 @@ enum NetIoJob {
     LibrarySync {
         steamid64: Option<u64>,
     },
+    PrefetchAchievementIcons {
+        appid: u32,
+        pending: Vec<(usize, u32, String, String, String, f32, bool)>,
+    },
 }
 
 /// Persistent 1s/2s lightweight process, download, and disk-bloat probe jobs (zero UI stalls).
@@ -925,6 +929,18 @@ impl StoreState {
         })
     }
 
+    pub fn ensure_full_media_slot(&mut self, seed: u32) -> &Pixels {
+        self.full_media_slot.get_or_insert_with(|| {
+            let p = Pixels::new();
+            p.set(
+                FULL_MEDIA_W,
+                FULL_MEDIA_H,
+                make_store_placeholder_rgba(FULL_MEDIA_W, FULL_MEDIA_H, seed),
+            );
+            p
+        })
+    }
+
     pub fn ensure_thumb_slots(&mut self) -> &[Pixels] {
         self.thumb_slots.get_or_insert_with(|| {
             (0..MAX_THUMB_SLOTS)
@@ -1032,6 +1048,7 @@ pub struct AppState {
     pub mod_install_busy: bool,
     pub workshop_sync_appid: Option<u32>,
     pub workshop_sync_label: String,
+    pub workshop_sync_manifests: Option<(usize, usize)>,
     pub selected_mod_id: Option<u64>,
     pub mod_page_open: bool,
     pub editing_mods_dir: bool,
@@ -1154,11 +1171,18 @@ pub fn should_complete_download_job(
     if downloads_paused || is_verify || is_move || cdp_active_for_app {
         return false;
     }
+    let required_idle = if saw_active_bytes {
+        3
+    } else if !is_install {
+        // Cold-start updates can still report stale StateFlags=4 for 5–15s until CM logon finishes.
+        15
+    } else {
+        return false;
+    };
     installed_on_disk
         && state_flags == 4
-        && (saw_active_bytes || !is_install)
         && bytes_to_download <= bytes_downloaded
-        && idle_polls >= 3
+        && idle_polls >= required_idle
 }
 
 impl AppState {
@@ -1368,6 +1392,7 @@ impl AppState {
                 net_io_rx,
                 api_tx.clone(),
                 store_net_tx.clone(),
+                Arc::clone(&art_worker),
                 Arc::clone(&worker_waker),
             );
             spawn_probe_io_worker(
@@ -1474,6 +1499,7 @@ impl AppState {
             mod_install_busy: false,
             workshop_sync_appid: None,
             workshop_sync_label: String::new(),
+            workshop_sync_manifests: None,
             selected_mod_id: first_mod,
             mod_page_open: false,
             editing_mods_dir: false,
@@ -1825,12 +1851,14 @@ impl AppState {
         self.store.pending_backdrop = None;
         self.store.active_backdrop_appid = 0;
         self.store.loaded_backdrop_appid = 0;
-        // Reclaim transient Store metadata, decoded slots, & pending art queues when returning to Library
+        // Reclaim transient Store metadata & pending art queues when returning to Library.
+        // Keep GPU Pixels slots (`media_slots`, `thumb_slots`, `full_media_slot`) allocated for app
+        // lifetime so Rune's ImageAtlas never leaks pages across Library <-> Store transitions.
         self.store.dossier_extra = None;
         self.store.dossier_cache.clear();
         self.store.active_media_idx = None;
-        self.store.media_slots = None;
-        self.store.thumb_slots = None;
+        self.store.full_media_loaded_idx = None;
+        self.store.media_loaded = [false; 4];
         self.store.thumb_appids.clear();
         self.store.thumb_slot_appids = [0; MAX_THUMB_SLOTS];
         self.store.thumb_slot_loaded = [false; MAX_THUMB_SLOTS];
@@ -1964,7 +1992,8 @@ impl AppState {
         self.store.hovered_pulse_idx = None;
         self.store.dossier_extra = None;
         self.store.active_media_idx = None;
-        self.store.media_slots = None;
+        self.store.full_media_loaded_idx = None;
+        self.store.media_loaded = [false; 4];
         release_freed_heap_to_os();
         self.restore_store_spotlight_hero();
     }
@@ -2271,7 +2300,9 @@ impl AppState {
             let shots = extra.screenshots.clone();
             self.request_store_dossier_media_page_async(aid, target_page, &shots);
         }
-        let extra = self.store.dossier_extra.as_ref().unwrap();
+        let Some(extra) = self.store.dossier_extra.as_ref() else {
+            return;
+        };
         let aid = extra.appid;
         let full_url = extra
             .screenshots_full
@@ -2282,12 +2313,19 @@ impl AppState {
         if full_url.is_empty() {
             return;
         }
-        let pix = self.store.full_media_slot.get_or_insert_with(Pixels::new);
-        if self.store.full_media_loaded_idx != Some(global_idx) {
+        let need_placeholder = self.store.full_media_loaded_idx != Some(global_idx);
+        let pix = self
+            .store
+            .ensure_full_media_slot(aid.wrapping_add(global_idx as u32 * 41));
+        if need_placeholder {
             pix.set(
-                MEDIA_W,
-                MEDIA_H,
-                make_store_placeholder_rgba(MEDIA_W, MEDIA_H, aid.wrapping_add(global_idx as u32 * 41)),
+                FULL_MEDIA_W,
+                FULL_MEDIA_H,
+                make_store_placeholder_rgba(
+                    FULL_MEDIA_W,
+                    FULL_MEDIA_H,
+                    aid.wrapping_add(global_idx as u32 * 41),
+                ),
             );
             self.store.full_media_loaded_idx = None;
         }
@@ -2324,7 +2362,6 @@ impl AppState {
 
     pub fn store_close_full_media(&mut self) {
         self.store.active_media_idx = None;
-        self.store.full_media_slot = None;
         self.store.full_media_loaded_idx = None;
         release_freed_heap_to_os();
     }
@@ -2522,7 +2559,7 @@ impl AppState {
                             fetch_store_image_cached(extra.appid, &format!("ssf{idx}"), url)
                         {
                             if let Some((w, h, rgba)) = decode_store_full_media_bytes(&bytes) {
-                                let pix = self.store.full_media_slot.get_or_insert_with(Pixels::new);
+                                let pix = self.store.ensure_full_media_slot(extra.appid);
                                 pix.set(w, h, rgba);
                                 self.store.full_media_loaded_idx = Some(idx);
                             }
@@ -2684,7 +2721,6 @@ impl AppState {
         self.store.trailer_idx = 0;
         self.store.pending_trailer_play = false;
         self.store.active_media_idx = None;
-        self.store.full_media_slot = None;
         self.store.full_media_loaded_idx = None;
         self.store.media_loaded = [false; 4];
         self.driver_trim_at_t = Some(self.last_poll_t + 2.5);
@@ -2725,9 +2761,8 @@ impl AppState {
                 self.store.view = self.store.prev_view;
                 self.store.dossier_extra = None;
                 self.store.active_media_idx = None;
-                self.store.full_media_slot = None;
                 self.store.full_media_loaded_idx = None;
-                self.store.media_slots = None;
+                self.store.media_loaded = [false; 4];
                 release_freed_heap_to_os();
                 if self.store.view == StoreView::Landing {
                     self.restore_store_spotlight_hero();
@@ -2971,11 +3006,11 @@ impl AppState {
         if pending.is_empty() || cfg!(test) {
             return;
         }
-        let (lock, cv) = &*self.art_worker;
-        if let Ok(mut st) = lock.lock() {
-            st.emblem_job = Some(EmblemDecodeJob { appid, pending });
-            cv.notify_one();
-        }
+        // Route CDN icon prefetch through `vapor-lib-net-io` so `vapor-art` never head-of-line
+        // blocks Library hero/logo decodes waiting on curl.
+        let _ = self
+            .net_io_tx
+            .send(NetIoJob::PrefetchAchievementIcons { appid, pending });
     }
 
     fn sync_achievement_emblem_window(&mut self) -> bool {
@@ -3977,10 +4012,14 @@ impl AppState {
             let _ = set_loginusers_offline_mode(offline);
             if self.active_session.is_none()
                 && self.download_queue.is_empty()
+                && self.workshop_sync_appid.is_none()
                 && running_steam_is_offline() == Some(!offline)
             {
-                std::thread::spawn(|| {
-                    let _ = shutdown_steam_if_idle();
+                let cmd_gen = current_download_cmd_gen();
+                std::thread::spawn(move || {
+                    if current_download_cmd_gen() == cmd_gen && !is_workshop_sync_active() {
+                        let _ = shutdown_steam_if_idle();
+                    }
                 });
             }
         }
@@ -4010,37 +4049,43 @@ impl AppState {
                 } else {
                     None
                 };
-                pause_or_stop_download_on_steam_ex(
+                let next_dispatch = if let Some(next) = self.download_queue.front_mut() {
+                    if self.workshop_sync_appid.is_some() {
+                        NextQueueDispatch::None
+                    } else {
+                        match classify_front_dispatch(
+                            self.downloads_paused,
+                            next.dispatched,
+                            next.is_move,
+                            next.is_verify,
+                        ) {
+                            FrontDispatch::Verify => {
+                                next.dispatched = true;
+                                NextQueueDispatch::Verify(next.appid)
+                            }
+                            FrontDispatch::Download => {
+                                next.dispatched = true;
+                                NextQueueDispatch::Download {
+                                    appid: next.appid,
+                                    is_install: next.is_install,
+                                    target_library: next.target_library.clone(),
+                                    owner_account: next.owner_account.clone(),
+                                }
+                            }
+                            FrontDispatch::Skip => NextQueueDispatch::None,
+                        }
+                    }
+                } else {
+                    NextQueueDispatch::None
+                };
+                pause_or_stop_and_maybe_dispatch_next(
                     job.appid,
                     empty_now,
                     job.is_verify,
                     restore_primary,
+                    next_dispatch,
                     cmd_gen,
                 );
-                if let Some(next) = self.download_queue.front_mut() {
-                    match classify_front_dispatch(
-                        self.downloads_paused,
-                        next.dispatched,
-                        next.is_move,
-                        next.is_verify,
-                    ) {
-                        FrontDispatch::Verify => {
-                            next.dispatched = true;
-                            dispatch_verify_game_files(next.appid);
-                        }
-                        FrontDispatch::Download => {
-                            next.dispatched = true;
-                            dispatch_real_download_gen(
-                                next.appid,
-                                next.is_install,
-                                next.target_library.clone(),
-                                next.owner_account.clone(),
-                                cmd_gen,
-                            );
-                        }
-                        FrontDispatch::Skip => {}
-                    }
-                }
             }
             self.toast(format!("Cancelled download: {}", job.title));
         }
@@ -5206,10 +5251,14 @@ impl AppState {
             None
         };
 
-        let keep_steam_open = self.active_session.is_some() || !self.download_queue.is_empty();
+        if !self.download_queue.is_empty() {
+            self.toast("Wait for active downloads to finish before syncing Workshop".into());
+            return;
+        }
+        let keep_steam_open = self.active_session.is_some();
         if alt_info.is_some() && keep_steam_open {
             self.toast(
-                "Stop active game/download before switching accounts to sync alt Workshop".into(),
+                "Stop active game before switching accounts to sync alt Workshop".into(),
             );
             return;
         }
@@ -6623,6 +6672,9 @@ impl AppState {
     pub fn toggle_game_dlc(&mut self, dlc_appid: u32) {
         let idx = self.selected_idx;
         let offline = self.offline_mode;
+        let keep_steam_open = self.active_session.is_some()
+            || !self.download_queue.is_empty()
+            || self.workshop_sync_appid.is_some();
         let mut toast_msg = None;
         if let Some(game) = self.games.get_mut(idx) {
             let base_appid = game.appid;
@@ -6630,7 +6682,7 @@ impl AppState {
                 dlc.enabled = !dlc.enabled;
                 let enable = dlc.enabled;
                 let name = dlc.name.clone();
-                dispatch_toggle_dlc(base_appid, dlc_appid, enable, offline);
+                dispatch_toggle_dlc(base_appid, dlc_appid, enable, offline, keep_steam_open);
                 toast_msg = Some(if enable {
                     format!("Enabled DLC '{name}' — Steam will install/sync")
                 } else {
@@ -7376,7 +7428,7 @@ impl AppState {
                         }
                     }
                     g.achievements
-                        .sort_by(|a, b| a.rarity_pct.partial_cmp(&b.rarity_pct).unwrap());
+                        .sort_by(|a, b| a.rarity_pct.total_cmp(&b.rarity_pct));
                 }
                 if is_selected && ach_touched {
                     self.ach_slot_loaded = [false; MAX_ACH_EMBLEM_SLOTS];
@@ -7634,6 +7686,9 @@ impl AppState {
                     logo_rgba,
                     palette,
                 } => {
+                    if self.store.palette_cache.len() >= 256 {
+                        self.store.palette_cache.clear();
+                    }
                     self.store.palette_cache.insert(appid, palette);
                     let is_spot = self
                         .store_visible_spotlights_refs()
@@ -7663,10 +7718,16 @@ impl AppState {
                     logo_rgba,
                     palette,
                 } => {
+                    if self.store.palette_cache.len() >= 256 {
+                        self.store.palette_cache.clear();
+                    }
                     self.store.palette_cache.insert(appid, palette);
                     self.cache_store_spotlight_hero(appid, banner_rgba, logo_rgba, palette);
                 }
                 StoreArtMsg::Palette { appid, palette } => {
+                    if self.store.palette_cache.len() >= 256 {
+                        self.store.palette_cache.clear();
+                    }
                     self.store.palette_cache.insert(appid, palette);
                     // Apply immediately if user is still hovering this row/plate
                     let still_hovered = self
@@ -7752,7 +7813,7 @@ impl AppState {
                             .as_ref()
                             .is_some_and(|d| d.appid == appid)
                     {
-                        let pix = self.store.full_media_slot.get_or_insert_with(Pixels::new);
+                        let pix = self.store.ensure_full_media_slot(appid);
                         pix.set(w, h, rgba);
                         self.store.full_media_loaded_idx = Some(idx);
                         changed = true;
@@ -7820,11 +7881,19 @@ impl AppState {
                 } else {
                     None
                 };
-                if !has_dls && !cfg!(test) {
+                if !has_dls && self.workshop_sync_appid.is_none() && !cfg!(test) {
+                    let cmd_gen = current_download_cmd_gen();
                     std::thread::spawn(move || {
-                        if shutdown_steam_if_idle() {
+                        if current_download_cmd_gen() == cmd_gen
+                            && !is_workshop_sync_active()
+                            && shutdown_steam_if_idle()
+                        {
                             if let Some((acc_name, sid64)) = restore_primary {
-                                let _ = switch_steam_autologin_on_disk(&acc_name, sid64);
+                                if current_download_cmd_gen() == cmd_gen
+                                    && !is_workshop_sync_active()
+                                {
+                                    let _ = switch_steam_autologin_on_disk(&acc_name, sid64);
+                                }
                             }
                         }
                     });
@@ -8074,28 +8143,30 @@ impl AppState {
                 let done = self.download_queue.pop_front().unwrap();
                 self.rehydrate_installed_game(done.appid, done.total_mb);
                 if let Some(next) = self.download_queue.front_mut() {
-                    match classify_front_dispatch(
-                        self.downloads_paused,
-                        next.dispatched,
-                        next.is_move,
-                        next.is_verify,
-                    ) {
-                        FrontDispatch::Verify => {
-                            next.dispatched = true;
-                            dispatch_verify_game_files(next.appid);
+                    if self.workshop_sync_appid.is_none() {
+                        match classify_front_dispatch(
+                            self.downloads_paused,
+                            next.dispatched,
+                            next.is_move,
+                            next.is_verify,
+                        ) {
+                            FrontDispatch::Verify => {
+                                next.dispatched = true;
+                                dispatch_verify_game_files(next.appid);
+                            }
+                            FrontDispatch::Download => {
+                                next.dispatched = true;
+                                let cmd_gen = next_download_cmd_gen();
+                                dispatch_real_download_gen(
+                                    next.appid,
+                                    next.is_install,
+                                    next.target_library.clone(),
+                                    next.owner_account.clone(),
+                                    cmd_gen,
+                                );
+                            }
+                            FrontDispatch::Skip => {}
                         }
-                        FrontDispatch::Download => {
-                            next.dispatched = true;
-                            let cmd_gen = next_download_cmd_gen();
-                            dispatch_real_download_gen(
-                                next.appid,
-                                next.is_install,
-                                next.target_library.clone(),
-                                next.owner_account.clone(),
-                                cmd_gen,
-                            );
-                        }
-                        FrontDispatch::Skip => {}
                     }
                 } else if self.active_session.is_none() && self.workshop_sync_appid.is_none() {
                     let cmd_gen = next_download_cmd_gen();
@@ -8310,9 +8381,11 @@ impl AppState {
                     appid,
                     label,
                     disk_changed,
+                    manifest_progress,
                 } => {
                     if self.workshop_sync_appid == Some(appid) {
                         self.workshop_sync_label = label;
+                        self.workshop_sync_manifests = manifest_progress;
                     }
                     if disk_changed {
                         if let Some(g) = self.games.iter_mut().find(|g| g.appid == appid) {
@@ -8346,6 +8419,7 @@ impl AppState {
                     if self.workshop_sync_appid == Some(appid) {
                         self.workshop_sync_appid = None;
                         self.workshop_sync_label.clear();
+                        self.workshop_sync_manifests = None;
                     }
                     let mut installed_count = 0usize;
                     if let Some(g) = self.games.iter_mut().find(|g| g.appid == appid) {
@@ -9528,9 +9602,11 @@ fn spawn_single_art_worker(
                                 break Work::Warm(appid);
                             }
                         } else if !st.warm_appids.is_empty() {
-                            let (g, _) = cv
-                                .wait_timeout(st, std::time::Duration::from_millis(450))
-                                .unwrap();
+                            let Ok((g, _)) =
+                                cv.wait_timeout(st, std::time::Duration::from_millis(450))
+                            else {
+                                return;
+                            };
                             st = g;
                             continue;
                         }
@@ -9561,15 +9637,6 @@ fn spawn_single_art_worker(
                         }
                     }
                     Work::Emblems(job) => {
-                        // Prefetch any missing real Steam achievement icons from CDN in parallel waves
-                        let fetch_list: Vec<(String, String, String, bool)> = job
-                            .pending
-                            .iter()
-                            .map(|(_, _, name, ih, igh, _, unlocked)| {
-                                (name.clone(), ih.clone(), igh.clone(), *unlocked)
-                            })
-                            .collect();
-                        prefetch_achievement_icons_parallel(job.appid, &fetch_list);
                         let items: Vec<(usize, u32, u32, u32, Vec<u8>)> = job
                             .pending
                             .into_iter()
@@ -10039,12 +10106,27 @@ fn spawn_game_hydrate_worker(
                             break next;
                         }
                         if dirty_bin {
+                            drop(st);
                             save_binary_inspect_cache(&bin_cache);
                             dirty_bin = false;
                             dirty_count = 0;
+                            release_freed_heap_to_os();
+                            st = match lock.lock() {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                            continue;
                         }
+                        drop(st);
                         release_freed_heap_to_os();
-                        st = match cvar.wait(st) {
+                        let Ok(st2) = lock.lock() else {
+                            return;
+                        };
+                        if !st2.queue.is_empty() || st2.reset_gen != last_gen {
+                            st = st2;
+                            continue;
+                        }
+                        st = match cvar.wait(st2) {
                             Ok(g) => g,
                             Err(_) => return,
                         };
@@ -10106,7 +10188,9 @@ fn spawn_store_art_worker(
             loop {
                 let job = {
                     let (lock, cvar) = &*worker;
-                    let mut q = lock.lock().unwrap();
+                    let Ok(mut q) = lock.lock() else {
+                        return;
+                    };
                     loop {
                         if let Some(h) = q.latest_hero.take() {
                             break h;
@@ -10129,7 +10213,10 @@ fn spawn_store_art_worker(
                         if let Some(w) = q.warm_heroes.pop_front() {
                             break w;
                         }
-                        q = cvar.wait(q).unwrap();
+                        let Ok(g) = cvar.wait(q) else {
+                            return;
+                        };
+                        q = g;
                     }
                 };
 
@@ -10324,6 +10411,7 @@ fn spawn_net_io_worker(
     rx: Receiver<NetIoJob>,
     api_tx: Sender<TelemetryUpdate>,
     store_net_tx: Sender<StoreNetMsg>,
+    art_worker: Arc<(Mutex<ArtWorkerState>, Condvar)>,
     waker: Arc<Mutex<Option<Waker>>>,
 ) {
     let (lib_tx, lib_rx) = channel::<NetIoJob>();
@@ -10336,7 +10424,9 @@ fn spawn_net_io_worker(
         .spawn(move || {
             while let Ok(job) = rx.recv() {
                 match job {
-                    NetIoJob::Telemetry { .. } | NetIoJob::LibrarySync { .. } => {
+                    NetIoJob::Telemetry { .. }
+                    | NetIoJob::LibrarySync { .. }
+                    | NetIoJob::PrefetchAchievementIcons { .. } => {
                         let _ = lib_tx.send(job);
                     }
                     NetIoJob::StoreDossier { appid, title, cc } => {
@@ -10352,6 +10442,7 @@ fn spawn_net_io_worker(
     // Dedicated Library telemetry worker
     let api_tx_lib = api_tx.clone();
     let store_tx_lib = store_net_tx.clone();
+    let art_worker_lib = Arc::clone(&art_worker);
     let waker_lib = Arc::clone(&waker);
     let _ = std::thread::Builder::new()
         .name("vapor-lib-net-io".into())
@@ -10370,20 +10461,66 @@ fn spawn_net_io_worker(
                         if matches!(next, NetIoJob::Telemetry { .. }) {
                             job = next;
                         } else {
-                            run_net_io_job(next, &api_tx_lib, &store_tx_lib, &wake_ui);
+                            run_net_io_job(next, &api_tx_lib, &store_tx_lib, &art_worker_lib, &wake_ui);
                         }
                     }
                 }
-                run_net_io_job(job, &api_tx_lib, &store_tx_lib, &wake_ui);
+                run_net_io_job(job, &api_tx_lib, &store_tx_lib, &art_worker_lib, &wake_ui);
                 release_freed_heap_to_os();
             }
         });
+
+    // Single persistent Priority Store Dossier enrich worker (latest-wins slot, avoids thread storms)
+    let dossier_gen = Arc::new(AtomicU64::new(0));
+    let enrich_slot: Arc<(Mutex<Option<(u64, u32, String)>>, Condvar)> =
+        Arc::new((Mutex::new(None), Condvar::new()));
+    {
+        let enrich_slot = Arc::clone(&enrich_slot);
+        let patch_tx = store_net_tx.clone();
+        let patch_waker = Arc::clone(&waker);
+        let patch_gen = Arc::clone(&dossier_gen);
+        let _ = std::thread::Builder::new()
+            .name("vapor-dossier-enrich".into())
+            .spawn(move || {
+                loop {
+                    let (my_gen, appid, title) = {
+                        let (lock, cvar) = &*enrich_slot;
+                        let Ok(mut g) = lock.lock() else {
+                            return;
+                        };
+                        loop {
+                            if let Some(req) = g.take() {
+                                break req;
+                            }
+                            let Ok(g2) = cvar.wait(g) else {
+                                return;
+                            };
+                            g = g2;
+                        }
+                    };
+                    if patch_gen.load(Ordering::SeqCst) != my_gen {
+                        continue;
+                    }
+                    stream_store_dossier_telemetry(appid, &title, |patch| {
+                        if patch_gen.load(Ordering::SeqCst) != my_gen {
+                            return;
+                        }
+                        let _ = patch_tx.send(StoreNetMsg::DossierPatch { appid, patch });
+                        if let Ok(guard) = patch_waker.lock() {
+                            if let Some(ref w) = *guard {
+                                w();
+                            }
+                        }
+                    });
+                    release_freed_heap_to_os();
+                }
+            });
+    }
 
     // Dedicated Priority Store Dossier worker (never head-of-line blocked by StoreFrontpage/Wishlist,
     // and Phase 2 secondary telemetry streams asynchronously in a generation-guarded background wave)
     let dossier_net_tx = store_net_tx.clone();
     let waker_dossier = Arc::clone(&waker);
-    let dossier_gen = Arc::new(AtomicU64::new(0));
     let _ = std::thread::Builder::new()
         .name("vapor-dossier-net-io".into())
         .spawn(move || {
@@ -10410,30 +10547,18 @@ fn spawn_net_io_worker(
                 let _ = dossier_net_tx.send(StoreNetMsg::Dossier(core));
                 wake_ui();
 
-                // Phase 2: Non-blocking streaming telemetry patches (never blocks next Dossier click!)
-                let patch_tx = dossier_net_tx.clone();
-                let patch_waker = Arc::clone(&waker_dossier);
-                let patch_gen = Arc::clone(&dossier_gen);
-                let _ = std::thread::Builder::new()
-                    .name("vapor-dossier-enrich".into())
-                    .spawn(move || {
-                        stream_store_dossier_telemetry(appid, &title, |patch| {
-                            if patch_gen.load(Ordering::SeqCst) != my_gen {
-                                return;
-                            }
-                            let _ = patch_tx.send(StoreNetMsg::DossierPatch { appid, patch });
-                            if let Ok(guard) = patch_waker.lock() {
-                                if let Some(ref w) = *guard {
-                                    w();
-                                }
-                            }
-                        });
-                    });
+                // Phase 2: Hand off to persistent latest-wins enrichment worker (never blocks next click)
+                let (lock, cvar) = &*enrich_slot;
+                if let Ok(mut g) = lock.lock() {
+                    *g = Some((my_gen, appid, title));
+                    cvar.notify_one();
+                }
                 release_freed_heap_to_os();
             }
         });
 
     // Dedicated Store Browse worker (Frontpage / Wishlist / Search)
+    let art_worker_store = Arc::clone(&art_worker);
     let _ = std::thread::Builder::new()
         .name("vapor-store-net-io".into())
         .spawn(move || {
@@ -10450,11 +10575,11 @@ fn spawn_net_io_worker(
                         if matches!(next, NetIoJob::StoreSearch { .. }) {
                             job = next;
                         } else {
-                            run_net_io_job(next, &api_tx, &store_net_tx, &wake_ui);
+                            run_net_io_job(next, &api_tx, &store_net_tx, &art_worker_store, &wake_ui);
                         }
                     }
                 }
-                run_net_io_job(job, &api_tx, &store_net_tx, &wake_ui);
+                run_net_io_job(job, &api_tx, &store_net_tx, &art_worker_store, &wake_ui);
                 release_freed_heap_to_os();
             }
         });
@@ -10464,6 +10589,7 @@ fn run_net_io_job(
     job: NetIoJob,
     api_tx: &Sender<TelemetryUpdate>,
     store_net_tx: &Sender<StoreNetMsg>,
+    art_worker: &Arc<(Mutex<ArtWorkerState>, Condvar)>,
     wake_ui: &impl Fn(),
 ) {
     match job {
@@ -10508,10 +10634,22 @@ fn run_net_io_job(
             let _ = store_net_tx.send(StoreNetMsg::Wishlist(res));
             wake_ui();
         }
-        NetIoJob::StoreDossier { appid, title, cc } => {
-            let extra = fetch_store_dossier_core(appid, &title, &cc);
-            let _ = store_net_tx.send(StoreNetMsg::Dossier(extra));
-            wake_ui();
+        NetIoJob::StoreDossier { .. } => {
+            // Handled directly by the priority `vapor-dossier-net-io` lane in the router.
+        }
+        NetIoJob::PrefetchAchievementIcons { appid, pending } => {
+            let fetch_list: Vec<(String, String, String, bool)> = pending
+                .iter()
+                .map(|(_, _, name, ih, igh, _, unlocked)| {
+                    (name.clone(), ih.clone(), igh.clone(), *unlocked)
+                })
+                .collect();
+            prefetch_achievement_icons_parallel(appid, &fetch_list);
+            let (lock, cv) = &**art_worker;
+            if let Ok(mut st) = lock.lock() {
+                st.emblem_job = Some(EmblemDecodeJob { appid, pending });
+                cv.notify_one();
+            }
         }
         NetIoJob::LibrarySync { steamid64 } => {
             let accounts = load_steam_accounts();

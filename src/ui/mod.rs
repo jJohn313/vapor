@@ -817,11 +817,7 @@ fn add_non_steam_modal(s: &AppState, gp: GamePalette) -> El {
     let mut rt_row = row().w_full().gap(6.0).center_y();
     for (i, rt) in s.available_runtimes.iter().take(6).enumerate() {
         let on = s.add_game_runtime_idx == i;
-        let short = if rt.len() > 20 {
-            format!("{}…", &rt[..19])
-        } else {
-            rt.clone()
-        };
+        let short = truncate_runtime_label(rt, 20);
         rt_row = rt_row.child(
             row()
                 .key(format!("add-rt-{i}"))
@@ -1526,8 +1522,19 @@ fn patch_chainer_modal(s: &AppState, gp: GamePalette) -> El {
         .child(modal)
 }
 
+pub(crate) fn truncate_runtime_label(rt: &str, max_chars: usize) -> String {
+    if rt.chars().count() > max_chars {
+        format!(
+            "{}…",
+            rt.chars().take(max_chars.saturating_sub(1)).collect::<String>()
+        )
+    } else {
+        rt.to_string()
+    }
+}
+
 /// Pre-install drive & Steam library location picker modal.
-fn fmt_cloud_bytes(bytes: u64) -> String {
+fn fmt_bytes(bytes: u64) -> String {
     if bytes >= 1_048_576 {
         format!("{:.1} MB", bytes as f64 / 1_048_576.0)
     } else if bytes >= 1024 {
@@ -1630,7 +1637,7 @@ fn cloud_diff_modal(s: &AppState, gp: GamePalette) -> El {
                                 text(format!(
                                     "Local: {} · {}",
                                     fmt_cloud_ts(d.local_time),
-                                    fmt_cloud_bytes(d.local_size)
+                                    fmt_bytes(d.local_size)
                                 ))
                                 .font(typo::MONO_SM)
                                 .color(palette::TEXT_SECONDARY),
@@ -1639,7 +1646,7 @@ fn cloud_diff_modal(s: &AppState, gp: GamePalette) -> El {
                                 text(format!(
                                     "Cloud: {} · {}",
                                     fmt_cloud_ts(d.remote_time),
-                                    fmt_cloud_bytes(d.remote_size)
+                                    fmt_bytes(d.remote_size)
                                 ))
                                 .font(typo::MONO_SM)
                                 .color(palette::TEXT_MUTED),
@@ -3984,16 +3991,6 @@ fn crash_autopsy_modal(s: &AppState, gp: GamePalette) -> El {
         .child(card)
 }
 
-fn format_file_bytes(bytes: u64) -> String {
-    if bytes >= 1_048_576 {
-        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
-    } else if bytes >= 1024 {
-        format!("{:.0} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
 fn mod_archive_installer_modal(s: &AppState, gp: GamePalette) -> El {
     let Some(m) = s.mod_archive_modal.as_ref() else {
         return el();
@@ -4397,7 +4394,7 @@ fn mod_archive_installer_modal(s: &AppState, gp: GamePalette) -> El {
             );
         }
         right_meta = right_meta.child(
-            text(format_file_bytes(f.size_bytes))
+            text(fmt_bytes(f.size_bytes))
                 .font(typo::MONO_SM)
                 .color(palette::TEXT_MUTED),
         );

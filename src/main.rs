@@ -1183,6 +1183,20 @@ mod tests {
         let g2 = steam::next_download_cmd_gen();
         assert_eq!(g2, g1 + 1);
         assert_eq!(steam::current_download_cmd_gen(), g2);
+
+        // Workshop manifest update count parser
+        assert_eq!(
+            steam::parse_workshop_update_count(
+                "[2026-12-30 19:04:20] [AppID 294100] Item info for 1485 item(s) (unknown only): revision 0, 1475 update(s), 10 private"
+            ),
+            Some(1475)
+        );
+        assert_eq!(
+            steam::parse_workshop_update_count(
+                "[2026-12-30 19:04:20] [AppID 294100] Item info for 180 item(s) (full list): revision 0, 0 update(s), 0 private"
+            ),
+            None
+        );
     }
 
     #[test]
@@ -1919,7 +1933,7 @@ mod tests {
             .unwrap_or(105600);
         let before = steam::poll_manifest_download_progress(appid);
         println!("BEFORE appid={appid}: {:?}", before);
-        steam::dispatch_real_download_sync(appid, false, None, None);
+        steam::dispatch_real_download_sync(appid, false, None, None, None);
         for i in 0..15 {
             let mp = steam::poll_manifest_download_progress(appid);
             println!("POLL {i}: {:?}", mp);
@@ -2511,5 +2525,109 @@ mod tests {
             r0_before.rect,
             r0_after.map(|e| e.rect)
         );
+    }
+
+    #[test]
+    fn security_lifecycle_and_launch_regressions() {
+        // 1. Cold-start updates wait 15 idle polls instead of falsely completing in 3s
+        assert!(!model::should_complete_download_job(
+            false, false, false, false, true, 4, false, false, 0, 0, 3
+        ));
+        assert!(model::should_complete_download_job(
+            false, false, false, false, true, 4, false, false, 0, 0, 15
+        ));
+
+        // 2. build_prioritize_download_js no longer re-enables all downloads after preempting
+        let js = steam::build_prioritize_download_js(730);
+        assert!(!js.contains("ovPausedForTarget"));
+        assert!(js.contains("if (!pausedAny)"));
+
+        // 3. Single normal path component validation
+        assert!(steam::is_single_normal_component("GameDir"));
+        for bad in ["", ".", "..", "a/b", "a\\b", "/etc", "a\0b"] {
+            assert!(!steam::is_single_normal_component(bad), "should reject {bad:?}");
+        }
+
+        // 4. Complete-line log tailing holds back partial trailing lines & survives invalid UTF-8
+        let log_path = std::env::temp_dir().join(format!(
+            "vapor-log-tail-test-{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log_path);
+        let mut off = 0u64;
+        let mut data = b"first line\n".to_vec();
+        data.extend_from_slice(&[0xFF, 0xFE]);
+        data.extend_from_slice(b" partial");
+        std::fs::write(&log_path, &data).unwrap();
+        assert_eq!(steam::read_new_complete_lines(&log_path, &mut off), vec!["first line"]);
+        assert_eq!(off, 11);
+        data.extend_from_slice(b" end\n");
+        std::fs::write(&log_path, &data).unwrap();
+        let next = steam::read_new_complete_lines(&log_path, &mut off);
+        assert_eq!(next.len(), 1);
+        assert!(next[0].ends_with("partial end"));
+        let _ = std::fs::remove_file(&log_path);
+
+        // 5. Lutris UTF-8 window slicing & comma-containing WINEDLLOVERRIDES
+        let pad_long = "é".repeat(90); // 180 bytes -> boundary at abs-140 cuts inside a 2-byte UTF-8 char
+        let pad_short = "é".repeat(40);
+        let lutris_json = format!(
+            r#"{{"results":[{{"name":"Test","script":{{"game":{{"exe":"g.exe"}},"system":{{"env":{{"WINEDLLOVERRIDES":"dinput8=n,b"}}}},"installer":[{{"task":{{"app":"unused","desc":"{pad_long}","name":"winetricks"}}}},{{"task":{{"app":"vcrun2019","desc":"{pad_short}","name":"winetricks"}}}}]}}}}]}}"#
+        );
+        let (sugs, adv) = launch_opts::parse_lutris_installers_json(&lutris_json);
+        assert!(
+            sugs.iter()
+                .any(|s| s.id == "env:WINEDLLOVERRIDES" && s.default_token.contains("dinput8=n,b")),
+            "WINEDLLOVERRIDES with comma must survive: {sugs:?}"
+        );
+        assert!(adv.iter().any(|a| a.contains("vcrun2019")), "adv={adv:?}");
+
+        // 6. Shell escaping round-trip & boolean flag separation
+        let rt_in = r#"MY_VAR="foo \"bar\"" %command% -fullscreen map1"#;
+        let toks = launch_opts::parse_launch_tokens(rt_in);
+        assert!(toks.iter().any(|t| t.id == "env:MY_VAR" && t.raw_token == r#"MY_VAR="foo \"bar\"""#));
+        assert!(toks.iter().any(|t| t.id == "arg:-fullscreen" && t.raw_token == "-fullscreen"));
+        assert!(toks.iter().any(|t| t.raw_token == "map1"));
+        assert_eq!(
+            launch_opts::compose_launch_string(&toks),
+            r#"MY_VAR="foo \"bar\"" %command% -fullscreen map1"#
+        );
+
+        // 7. PROTON_NO_FSYNC and PROTON_NO_ESYNC coexist; DXVK_HDR=0 does not infer HdrMode
+        assert_eq!(
+            launch_opts::infer_exclusive_group(
+                launch_opts::TokenKind::EnvVar,
+                "env:PROTON_NO_FSYNC",
+                "PROTON_NO_FSYNC=1"
+            ),
+            None
+        );
+        assert_eq!(
+            launch_opts::infer_exclusive_group(
+                launch_opts::TokenKind::EnvVar,
+                "env:PROTON_NO_ESYNC",
+                "PROTON_NO_ESYNC=1"
+            ),
+            None
+        );
+        assert_eq!(
+            launch_opts::infer_exclusive_group(
+                launch_opts::TokenKind::EnvVar,
+                "env:DXVK_HDR",
+                "DXVK_HDR=0"
+            ),
+            None
+        );
+
+        // 8. Hyprland monitor description containing "HDR" must not falsely report HDR=true
+        let mon_json = r#"[{"name":"DP-1","description":"LG UltraGear HDR","width":2560,"height":1440,"refreshRate":144.0,"focused":true,"vrr":false,"currentFormat":"XRGB8888"}]"#;
+        let (_, _, _, hdr, _, _) =
+            launch_opts::parse_hyprland_monitors_with_scale(mon_json).unwrap();
+        assert!(!hdr);
+
+        // 9. UTF-8 safe runtime label truncation
+        let truncated = ui::truncate_runtime_label("Proton-Experimental-日本語テスト", 20);
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncated.chars().count(), 20);
     }
 }

@@ -179,6 +179,7 @@ pub struct VideoStatus {
 
 struct ParentMailbox {
     latest_frame: Mutex<Option<Vec<u8>>>,
+    recycled_frame: Mutex<Option<Vec<u8>>>,
     status: Mutex<VideoStatus>,
 }
 
@@ -236,6 +237,7 @@ impl EmbeddedVideoPlayer {
 
         let mailbox = Arc::new(ParentMailbox {
             latest_frame: Mutex::new(None),
+            recycled_frame: Mutex::new(None),
             status: Mutex::new(VideoStatus {
                 muted: start_muted,
                 ..Default::default()
@@ -306,30 +308,42 @@ impl Drop for EmbeddedVideoPlayer {
         if let Ok(mut g) = self.stdin.lock() {
             *g = None; // close stdin EOF so worker exits immediately even if blocked
         }
-        if let Some(mut ch) = self.child.take() {
-            let deadline = Instant::now() + Duration::from_millis(250);
-            loop {
-                match ch.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if Instant::now() < deadline => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    _ => {
-                        let _ = ch.kill();
-                        let _ = ch.wait();
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(r) = self.reader.take() {
-            let _ = r.join();
-        }
         if let Ok(mut f) = self.mailbox.latest_frame.lock() {
             *f = None;
         }
+        if let Ok(mut r) = self.mailbox.recycled_frame.lock() {
+            *r = None;
+        }
+        let child = self.child.take();
+        let reader = self.reader.take();
         let _ = self.child_pid;
-        crate::art::release_freed_heap_to_os();
+        if child.is_some() || reader.is_some() {
+            // Reap off the UI thread so trailer switches/navigation never stall up to 250ms+.
+            let _ = thread::Builder::new()
+                .name("vapor-mpv-reap".into())
+                .spawn(move || {
+                    if let Some(mut ch) = child {
+                        let deadline = Instant::now() + Duration::from_millis(250);
+                        loop {
+                            match ch.try_wait() {
+                                Ok(Some(_)) => break,
+                                Ok(None) if Instant::now() < deadline => {
+                                    thread::sleep(Duration::from_millis(10));
+                                }
+                                _ => {
+                                    let _ = ch.kill();
+                                    let _ = ch.wait();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(r) = reader {
+                        let _ = r.join();
+                    }
+                    crate::art::release_freed_heap_to_os();
+                });
+        }
     }
 }
 
@@ -401,12 +415,25 @@ fn read_worker_stream<R: Read>(
                 if payload_len != expected_frame {
                     break;
                 }
-                let mut buf = vec![0u8; payload_len];
+                let mut buf = mailbox
+                    .recycled_frame
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .filter(|b| b.len() == payload_len)
+                    .unwrap_or_else(|| vec![0u8; payload_len]);
                 if rx.read_exact(&mut buf).is_err() {
                     break;
                 }
-                if let Ok(mut slot) = mailbox.latest_frame.lock() {
-                    *slot = Some(buf);
+                let evicted = mailbox
+                    .latest_frame
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.replace(buf));
+                if let Some(old) = evicted {
+                    if let Ok(mut rec) = mailbox.recycled_frame.lock() {
+                        *rec = Some(old);
+                    }
                 }
                 if let Ok(mut st) = mailbox.status.lock() {
                     st.has_frame = true;
@@ -439,6 +466,7 @@ fn read_worker_stream<R: Read>(
 
 struct WorkerWake {
     frame_dirty: AtomicBool,
+    cmd_pending: AtomicBool,
     stop: AtomicBool,
     cmds: Mutex<Vec<String>>,
     lock: Mutex<()>,
@@ -568,6 +596,7 @@ pub fn run_video_worker_process(url: &str, start_muted: bool) {
 
     let wake = Arc::new(WorkerWake {
         frame_dirty: AtomicBool::new(false),
+        cmd_pending: AtomicBool::new(false),
         stop: AtomicBool::new(false),
         cmds: Mutex::new(Vec::new()),
         lock: Mutex::new(()),
@@ -590,6 +619,7 @@ pub fn run_video_worker_process(url: &str, start_muted: bool) {
             if !trimmed.is_empty() {
                 if let Ok(mut q) = stdin_wake.cmds.lock() {
                     q.push(trimmed);
+                    stdin_wake.cmd_pending.store(true, Ordering::Release);
                 }
                 if let Ok(_g) = stdin_wake.lock.lock() {
                     stdin_wake.cv.notify_one();
@@ -631,7 +661,11 @@ pub fn run_video_worker_process(url: &str, start_muted: bool) {
         let cmds: Vec<String> = wake
             .cmds
             .lock()
-            .map(|mut q| std::mem::take(&mut *q))
+            .map(|mut q| {
+                let out = std::mem::take(&mut *q);
+                wake.cmd_pending.store(false, Ordering::Release);
+                out
+            })
             .unwrap_or_default();
         for c in cmds {
             if c == "pause" {
@@ -797,7 +831,10 @@ pub fn run_video_worker_process(url: &str, start_muted: bool) {
         }
 
         if let Ok(g) = wake.lock.lock() {
-            if !wake.stop.load(Ordering::Acquire) && !wake.frame_dirty.load(Ordering::Acquire) {
+            if !wake.stop.load(Ordering::Acquire)
+                && !wake.frame_dirty.load(Ordering::Acquire)
+                && !wake.cmd_pending.load(Ordering::Acquire)
+            {
                 let _ = wake.cv.wait_timeout(g, Duration::from_millis(40));
             }
         }

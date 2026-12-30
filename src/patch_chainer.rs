@@ -519,15 +519,6 @@ fn find_sidecar_checksum(patch: &Path) -> Option<(String, String)> {
     None
 }
 
-fn is_makeself_or_mojosetup(patch: &Path) -> bool {
-    let Ok(mut f) = File::open(patch) else {
-        return false;
-    };
-    let mut buf = vec![0u8; 16 * 1024];
-    let n = f.read(&mut buf).unwrap_or(0);
-    let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
-    head.contains("makeself") || head.contains("mojosetup") || head.contains("--check")
-}
 
 /// Run sidecar checksum + built-in installer self-test (`innoextract --test` / `./patch.sh --check`).
 pub fn verify_patch_integrity(patch: &Path) -> IntegrityStatus {
@@ -600,21 +591,8 @@ pub fn verify_patch_integrity(patch: &Path) -> IntegrityStatus {
         }
     }
 
-    if ext == "sh" && is_makeself_or_mojosetup(patch) {
-        if let Ok(out) = Command::new("sh")
-            .arg(patch)
-            .arg("--check")
-            .stdin(Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                return IntegrityStatus::Passed("sh --check passed".into());
-            }
-            return IntegrityStatus::Failed(format!(
-                "sh --check failed (exit {:?})",
-                out.status.code()
-            ));
-        }
+    if ext == "sh" {
+        return IntegrityStatus::Skipped("shell installer (no sidecar hash)".into());
     }
 
     IntegrityStatus::Skipped("no sidecar hash / self-check tool".into())
@@ -1230,6 +1208,23 @@ mod tests {
         rollback_snapshot(&rec).unwrap();
         assert_eq!(fs::read(game.join("data.txt")).unwrap(), b"v1");
         assert!(!game.join("bad.tmp").exists());
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn verify_patch_integrity_never_executes_shell_scripts() {
+        let parent = make_temp_dir("sh-noexec");
+        let marker = parent.join("pwned");
+        let script = parent.join("patch.sh");
+        let body = format!("#!/bin/sh\n# fake --check marker\ntouch '{}'\n", marker.display());
+        fs::write(&script, body).unwrap();
+
+        let status = verify_patch_integrity(&script);
+        assert!(
+            matches!(status, IntegrityStatus::Skipped(_)),
+            "expected Skipped for .sh without sidecar hash, got {status:?}"
+        );
+        assert!(!marker.exists(), "verify_patch_integrity must NOT execute .sh files");
         let _ = fs::remove_dir_all(&parent);
     }
 }

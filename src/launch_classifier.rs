@@ -408,54 +408,7 @@ pub fn scan_local_binary_signals(install_dir: &Path) -> LocalBinarySignals {
 
 /// Parse `"scale": 1.25` from the focused / best real output in `hyprctl monitors -j`.
 pub fn parse_hyprland_monitor_scale(json: &str) -> f32 {
-    let bytes = json.as_bytes();
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut esc = false;
-    let mut obj_start: Option<usize> = None;
-    let mut best: Option<(bool, f32)> = None;
-
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_str {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            b'{' => {
-                if depth == 0 {
-                    obj_start = Some(i);
-                }
-                depth += 1;
-            }
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    if let Some(start) = obj_start.take() {
-                        let obj = &json[start..=i];
-                        if obj.contains("HEADLESS") || obj.contains("\"disabled\": true") {
-                            continue;
-                        }
-                        if let Some(scale) = parse_json_number_field(obj, "\"scale\":") {
-                            let focused = obj.contains("\"focused\": true")
-                                || obj.contains("\"focused\":true");
-                            if best.is_none() || (focused && !best.unwrap().0) {
-                                best = Some((focused, scale as f32));
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    best.map(|(_, s)| s).unwrap_or(1.0)
+    crate::launch_opts::parse_hyprland_monitor_scale_from_json(json).unwrap_or(1.0)
 }
 
 pub fn detect_monitor_scale() -> f32 {
@@ -545,9 +498,7 @@ fn parse_json_string_field(json: &str, key: &str) -> Option<String> {
 
 pub fn parse_pcgw_cargo_json(json: &str) -> PcgwCapabilities {
     let mut caps = PcgwCapabilities::default();
-    if let Some(hdr_raw) = parse_json_string_field(json, "\"HDR\":")
-        .or_else(|| parse_json_string_field(json, "\"HDR\": "))
-    {
+    if let Some(hdr_raw) = parse_json_string_field(json, "\"HDR\":") {
         let low = hdr_raw.trim().to_ascii_lowercase();
         caps.video_hdr = match low.as_str() {
             "true" | "yes" | "limited" | "native" => Some(true),
@@ -556,7 +507,6 @@ pub fn parse_pcgw_cargo_json(json: &str) -> PcgwCapabilities {
         };
     }
     if let Some(si) = parse_json_string_field(json, "\"Steam Input\":")
-        .or_else(|| parse_json_string_field(json, "\"Steam Input\": "))
         .or_else(|| parse_json_string_field(json, "\"Steam_Input\":"))
     {
         let trimmed = si.trim();
@@ -697,7 +647,7 @@ pub fn classify_launch_route(
                 reasons,
             };
         }
-        if binary.has_nvapi_hdr || (pcgw.video_hdr == Some(false) && binary.has_any_hdr_symbol()) {
+        if binary.has_nvapi_hdr && pcgw.video_hdr != Some(false) {
             if is_nvidia {
                 reasons.push(
                     "Signal A+B: NVAPI / boot-probed HDR on NVIDIA → Wine-Wayland HDR (avoids nested Gamescope)".into(),
@@ -709,11 +659,20 @@ pub fn classify_launch_route(
                     reasons,
                 };
             }
+            if sys.has_gamescope {
+                reasons.push("Signal A+C: Legacy NVAPI HDR → Gamescope HDR".into());
+                return LaunchClassification {
+                    predicted_tier: PredictedDisplayTier::GamescopeHdr,
+                    binary,
+                    pcgw,
+                    reasons,
+                };
+            }
             reasons.push(
-                "Signal A+C: Legacy NVAPI or boot-probed HDR → Gamescope HDR".into(),
+                "Signal A+C: Legacy NVAPI HDR (gamescope unavailable) → Wine-Wayland HDR".into(),
             );
             return LaunchClassification {
-                predicted_tier: PredictedDisplayTier::GamescopeHdr,
+                predicted_tier: PredictedDisplayTier::WineWaylandHdr,
                 binary,
                 pcgw,
                 reasons,
@@ -1266,5 +1225,37 @@ mod tests {
         assert!(toggles.iter().any(|t| t.id == "env:ENABLE_LSFG" && t.enabled));
         assert!(toggles.iter().any(|t| t.id == "env:LSFG_MULTIPLIER" && t.raw_token == "LSFG_MULTIPLIER=2"));
         assert!(toggles.iter().any(|t| t.id == "env:LSFG_FPS_LIMIT" && t.raw_token == "LSFG_FPS_LIMIT=120"));
+    }
+
+    #[test]
+    fn hdr_respects_pcgw_false_and_missing_gamescope() {
+        let amd_no_gs = test_sys("AMD", true, 1.0, false);
+        let nvapi_hdr = LocalBinarySignals {
+            has_nvapi_hdr: true,
+            ..Default::default()
+        };
+        let modern_hdr = LocalBinarySignals {
+            has_set_color_space1: true,
+            ..Default::default()
+        };
+        let pcgw_false = PcgwCapabilities {
+            video_hdr: Some(false),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            classify_launch_route(&amd_no_gs, nvapi_hdr.clone(), pcgw_false.clone(), false)
+                .predicted_tier,
+            PredictedDisplayTier::XWaylandDefault
+        );
+        assert_eq!(
+            classify_launch_route(&amd_no_gs, modern_hdr, pcgw_false, false).predicted_tier,
+            PredictedDisplayTier::XWaylandDefault
+        );
+        assert_eq!(
+            classify_launch_route(&amd_no_gs, nvapi_hdr, PcgwCapabilities::default(), false)
+                .predicted_tier,
+            PredictedDisplayTier::WineWaylandHdr
+        );
     }
 }

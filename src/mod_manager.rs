@@ -913,6 +913,52 @@ struct StagedMeta {
     files: Vec<String>,
 }
 
+fn sanitize_tsv_field(s: &str) -> String {
+    s.replace(['\t', '\r', '\n'], " ")
+}
+
+fn is_safe_rel_path(s: &str) -> bool {
+    if s.is_empty() || s.contains(['\r', '\n', '\0']) {
+        return false;
+    }
+    let p = Path::new(s);
+    if p.is_absolute() {
+        return false;
+    }
+    let mut has_normal = false;
+    for c in p.components() {
+        match c {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    has_normal
+}
+
+fn make_unique_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("{prefix}-{pid}-{seq}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed to create temp dir: {e}")),
+        }
+    }
+    Err("Could not allocate unique temp directory".into())
+}
+
 fn load_staged_meta(pkg_dir: &Path) -> Option<StagedMeta> {
     let raw = fs::read_to_string(pkg_dir.join("meta.tsv")).ok()?;
     let slug = pkg_dir.file_name()?.to_str()?.to_string();
@@ -936,7 +982,7 @@ fn load_staged_meta(pkg_dir: &Path) -> Option<StagedMeta> {
             "root_label" => root_label = v.to_string(),
             "rel_location" => rel_location = v.to_string(),
             "deploy_base" if !v.is_empty() => deploy_base = Some(PathBuf::from(v)),
-            "file" if !v.is_empty() => files.push(v.to_string()),
+            "file" if is_safe_rel_path(v) => files.push(v.to_string()),
             _ => {}
         }
     }
@@ -955,21 +1001,23 @@ fn load_staged_meta(pkg_dir: &Path) -> Option<StagedMeta> {
 
 fn save_staged_meta(pkg_dir: &Path, meta: &StagedMeta) -> Result<(), String> {
     let mut lines = vec![
-        format!("name\t{}", meta.name.replace('\t', " ")),
+        format!("name\t{}", sanitize_tsv_field(&meta.name)),
         format!("enabled\t{}", if meta.enabled { "1" } else { "0" }),
         format!("installed_ts\t{}", meta.installed_ts),
-        format!("root_key\t{}", meta.root_key),
-        format!("root_label\t{}", meta.root_label.replace('\t', " ")),
-        format!("rel_location\t{}", meta.rel_location.replace('\t', " ")),
+        format!("root_key\t{}", sanitize_tsv_field(&meta.root_key)),
+        format!("root_label\t{}", sanitize_tsv_field(&meta.root_label)),
+        format!("rel_location\t{}", sanitize_tsv_field(&meta.rel_location)),
     ];
     if let Some(ref base) = meta.deploy_base {
         lines.push(format!(
             "deploy_base\t{}",
-            base.to_string_lossy().replace('\t', " ")
+            sanitize_tsv_field(&base.to_string_lossy())
         ));
     }
     for f in &meta.files {
-        lines.push(format!("file\t{f}"));
+        if is_safe_rel_path(f) {
+            lines.push(format!("file\t{f}"));
+        }
     }
     fs::write(pkg_dir.join("meta.tsv"), lines.join("\n")).map_err(|e| e.to_string())
 }
@@ -990,9 +1038,15 @@ fn hardlink_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
 fn deploy_staged_files(pkg_dir: &Path, install_path: &Path, files: &[String]) -> Result<(), String> {
     let files_root = pkg_dir.join("files");
     for rel in files {
+        if !is_safe_rel_path(rel) {
+            continue;
+        }
         let src = files_root.join(rel);
         let dst = install_path.join(rel);
-        if src.is_file() {
+        if fs::symlink_metadata(&src)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false)
+        {
             hardlink_or_copy(&src, &dst)?;
         }
     }
@@ -1002,6 +1056,9 @@ fn deploy_staged_files(pkg_dir: &Path, install_path: &Path, files: &[String]) ->
 fn undeploy_staged_files(install_path: &Path, files: &[String]) {
     let mut prune_dirs: HashSet<PathBuf> = HashSet::new();
     for rel in files {
+        if !is_safe_rel_path(rel) {
+            continue;
+        }
         let dst = install_path.join(rel);
         if dst.is_file() || dst.symlink_metadata().is_ok() {
             let _ = fs::remove_file(&dst);
@@ -1331,6 +1388,7 @@ pub fn pick_mod_archive_dialog() -> Option<PathBuf> {
 
 fn extract_archive_to(archive: &Path, dest: &Path) -> Result<(), String> {
     fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    let canon = fs::canonicalize(archive).unwrap_or_else(|_| archive.to_path_buf());
     let ext = archive
         .extension()
         .and_then(|e| e.to_str())
@@ -1340,7 +1398,7 @@ fn extract_archive_to(archive: &Path, dest: &Path) -> Result<(), String> {
     // 1. bsdtar (libarchive) handles zip, 7z, rar, tar.* cleanly in one binary
     if let Ok(st) = Command::new("bsdtar")
         .arg("-xf")
-        .arg(archive)
+        .arg(&canon)
         .arg("-C")
         .arg(dest)
         .status()
@@ -1353,7 +1411,8 @@ fn extract_archive_to(archive: &Path, dest: &Path) -> Result<(), String> {
     if ext == "zip" {
         if let Ok(st) = Command::new("unzip")
             .arg("-oq")
-            .arg(archive)
+            .arg("--")
+            .arg(&canon)
             .arg("-d")
             .arg(dest)
             .status()
@@ -1367,7 +1426,8 @@ fn extract_archive_to(archive: &Path, dest: &Path) -> Result<(), String> {
     if let Ok(st) = Command::new("7z")
         .args(["x", "-y"])
         .arg(format!("-o{}", dest.display()))
-        .arg(archive)
+        .arg("--")
+        .arg(&canon)
         .status()
     {
         if st.success() {
@@ -1403,9 +1463,16 @@ fn collect_relative_files(base: &Path, cur: &Path, out: &mut Vec<PathBuf>) {
     if let Ok(rd) = fs::read_dir(cur) {
         for e in rd.flatten() {
             let p = e.path();
-            if p.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
                 collect_relative_files(base, &p, out);
-            } else if p.is_file() {
+            } else if ft.is_file() {
                 if let Ok(rel) = p.strip_prefix(base) {
                     out.push(rel.to_path_buf());
                 }
@@ -1537,11 +1604,7 @@ pub fn install_mod_archive(
         .trim_end_matches(".tar")
         .to_string();
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "vapor-mod-extract-{}-{}",
-        std::process::id(),
-        now_unix_secs()
-    ));
+    let tmp_dir = make_unique_temp_dir("vapor-mod-extract")?;
     let extract_res = extract_archive_to(archive_path, &tmp_dir);
     if let Err(e) = extract_res {
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -1661,11 +1724,14 @@ pub fn install_mod_archive(
 
     let mut deployed_rel_strings = Vec::with_capacity(mapped.len());
     for (src_abs, target_rel) in &mapped {
-        // Security: reject path traversal (`..` or absolute paths inside untrusted archives)
-        if target_rel.is_absolute()
-            || target_rel
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
+        // Security: reject path traversal (`..`, absolute, newlines) and symlinks inside untrusted archives
+        let rel_str = target_rel.to_string_lossy();
+        if !is_safe_rel_path(&rel_str) {
+            continue;
+        }
+        if !fs::symlink_metadata(src_abs)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false)
         {
             continue;
         }
@@ -1853,12 +1919,7 @@ pub fn prepare_mod_archive_preview(
         .trim_end_matches(".tar")
         .to_string();
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "vapor-mod-preview-{}-{}",
-        std::process::id(),
-        now_unix_secs()
-    ));
-    let _ = fs::remove_dir_all(&tmp_dir);
+    let tmp_dir = make_unique_temp_dir("vapor-mod-preview")?;
     if let Err(e) = extract_archive_to(archive_path, &tmp_dir) {
         let _ = fs::remove_dir_all(&tmp_dir);
         return Err(e);
@@ -2022,17 +2083,16 @@ pub fn install_mod_archive_selection(
 
     let mut deployed_rel_strings = Vec::with_capacity(selected_rel_paths.len());
     for rel_str in selected_rel_paths {
-        let src_rel = Path::new(rel_str);
-        // Security: reject path traversal (`..` or absolute paths inside archive entries)
-        if src_rel.is_absolute()
-            || src_rel
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
-        {
+        // Security: reject path traversal (`..`, absolute, newlines) inside archive entries
+        if !is_safe_rel_path(rel_str) {
             continue;
         }
+        let src_rel = Path::new(rel_str);
         let src_abs = preview.payload_root.join(src_rel);
-        if !src_abs.is_file() {
+        if !fs::symlink_metadata(&src_abs)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false)
+        {
             continue;
         }
         let stripped = if let Some(prefix) = strip_folder {
@@ -2045,12 +2105,7 @@ pub fn install_mod_archive_selection(
         } else {
             src_rel.to_path_buf()
         };
-        if stripped.as_os_str().is_empty()
-            || stripped.is_absolute()
-            || stripped
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
-        {
+        if !is_safe_rel_path(&stripped.to_string_lossy()) {
             continue;
         }
         let target_rel = if in_install_prefix.as_os_str().is_empty() {
@@ -2058,12 +2113,16 @@ pub fn install_mod_archive_selection(
         } else {
             in_install_prefix.join(stripped)
         };
+        let target_rel_str = target_rel.to_string_lossy().into_owned();
+        if !is_safe_rel_path(&target_rel_str) {
+            continue;
+        }
         let staged_file = files_dir.join(&target_rel);
         if let Some(p) = staged_file.parent() {
             fs::create_dir_all(p).map_err(|e| e.to_string())?;
         }
         fs::copy(&src_abs, &staged_file).map_err(|e| e.to_string())?;
-        deployed_rel_strings.push(target_rel.to_string_lossy().into_owned());
+        deployed_rel_strings.push(target_rel_str);
     }
 
     if deployed_rel_strings.is_empty() {
@@ -3295,5 +3354,67 @@ mod bisect_tests {
         assert!(is_likely_baseline_mod("ArchiveXL", "RED4ext"));
         assert!(is_likely_baseline_mod("ArchiveXL.archive", "Archives"));
         assert!(is_likely_baseline_mod("Codeware", "RED4ext"));
+    }
+
+    #[test]
+    fn collect_and_meta_block_symlinks_and_newline_injection() {
+        let tmp = make_unique_temp_dir("vapor-test-mod-sec").unwrap();
+        let outside_dir = tmp.join("outside");
+        let payload = tmp.join("payload");
+        let pkg_dir = tmp.join("pkg");
+        let game_dir = tmp.join("game");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::create_dir_all(&payload).unwrap();
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+
+        let secret = outside_dir.join("secret.txt");
+        fs::write(&secret, b"TOPSECRET").unwrap();
+        fs::write(payload.join("real.pak"), b"OK").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, payload.join("leak.txt")).unwrap();
+            std::os::unix::fs::symlink(&payload, payload.join("loop")).unwrap();
+        }
+
+        let mut collected = Vec::new();
+        collect_relative_files(&payload, &payload, &mut collected);
+        assert_eq!(collected, vec![PathBuf::from("real.pak")]);
+
+        let victim = outside_dir.join("keep_me.txt");
+        fs::write(&victim, b"KEEP").unwrap();
+        let meta = StagedMeta {
+            slug: "evil".into(),
+            name: "Mod\nfile\t/tmp/forged".into(),
+            enabled: true,
+            installed_ts: 1,
+            root_key: "mods".into(),
+            root_label: "Mods\r\nBad".into(),
+            rel_location: "mods".into(),
+            deploy_base: None,
+            files: vec![
+                "mods/real.pak".into(),
+                format!("ok.pak\nfile\t{}", victim.display()),
+                victim.to_string_lossy().into_owned(),
+                "../escape.txt".into(),
+            ],
+        };
+        save_staged_meta(&pkg_dir, &meta).unwrap();
+        let loaded = load_staged_meta(&pkg_dir).expect("load meta");
+        assert!(!loaded.name.contains('\n'));
+        assert!(!loaded.root_label.contains('\r'));
+        assert_eq!(loaded.files, vec!["mods/real.pak".to_string()]);
+
+        undeploy_staged_files(
+            &game_dir,
+            &[
+                victim.to_string_lossy().into_owned(),
+                "../outside/keep_me.txt".into(),
+            ],
+        );
+        assert!(victim.exists(), "undeploy must never delete outside install_path");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

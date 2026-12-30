@@ -1006,7 +1006,12 @@ pub fn scan_installed_manifests() -> Vec<InstalledManifest> {
                 }
             }
 
-            if appid == 0 || name.is_empty() || is_filtered_tool(&name) || !seen.insert(appid) {
+            if appid == 0
+                || name.is_empty()
+                || !is_single_normal_component(&installdir)
+                || is_filtered_tool(&name)
+                || !seen.insert(appid)
+            {
                 continue;
             }
 
@@ -2891,6 +2896,10 @@ pub fn install_ge_proton_release_with_progress(
         rel.tag.clone()
     };
 
+    // Validate release names before creating staging dirs or touching compatibilitytools.d
+    if !is_single_normal_component(&rel.tag) {
+        return Err(format!("Refused invalid release tag: {}", rel.tag));
+    }
     // Stage on the SAME filesystem as compatibilitytools.d so atomic rename never fails with EXDEV
     let stage_dir = compat_dir.join(format!(".vapor-staging-{}", rel.tag));
     let _ = fs::remove_dir_all(&stage_dir);
@@ -2905,6 +2914,10 @@ pub fn install_ge_proton_release_with_progress(
         .filter(|s| s.ends_with(".tar.gz"))
         .map(String::from)
         .unwrap_or_else(|| format!("{}.tar.gz", rel.tag));
+    if !is_single_normal_component(&tar_name) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(format!("Refused invalid tarball name: {tar_name}"));
+    }
     let tar_path = stage_dir.join(&tar_name);
 
     on_progress(format!("Updating {transition_label}: Downloading {tar_name}…"));
@@ -2934,43 +2947,72 @@ pub fn install_ge_proton_release_with_progress(
         });
     }
 
-    // Verify SHA-512 digest directly (robust against filename mismatches in upstream .sha512sum)
+    // Verify SHA-512 digest directly (fail closed if upstream provides a sha512sum URL)
     if let Some(ref sha_url) = rel.sha512_url {
         on_progress(format!("Updating {transition_label}: Verifying SHA-512 checksum…"));
         let sha_path = stage_dir.join("expected.sha512sum");
         let sha_ok = Command::new("curl")
-            .args(["-fsSL", "--connect-timeout", "8", "--max-time", "30", "-o"])
+            .args([
+                "-fsSL",
+                "--proto",
+                "=https,http",
+                "--proto-redir",
+                "=https,http",
+                "--connect-timeout",
+                "8",
+                "--max-time",
+                "30",
+                "--max-filesize",
+                "65536",
+                "-o",
+            ])
             .arg(&sha_path)
             .arg(sha_url)
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        if sha_ok {
-            if let Ok(expected_raw) = fs::read_to_string(&sha_path) {
-                let expected_hex = expected_raw
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_lowercase();
-                if expected_hex.len() == 128 {
-                    let actual_out = Command::new("sha512sum").arg(&tar_path).output();
-                    if let Ok(out) = actual_out {
-                        if out.status.success() {
-                            let actual_hex = String::from_utf8_lossy(&out.stdout)
-                                .split_whitespace()
-                                .next()
-                                .unwrap_or("")
-                                .to_lowercase();
-                            if actual_hex != expected_hex {
-                                let _ = fs::remove_dir_all(&stage_dir);
-                                return Err(format!(
-                                    "SHA-512 mismatch for {tar_name} (corrupted download)"
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
+        if !sha_ok {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(format!(
+                "Failed to download SHA-512 checksum for {tar_name}"
+            ));
+        }
+        let expected_raw = fs::read_to_string(&sha_path).map_err(|e| {
+            let _ = fs::remove_dir_all(&stage_dir);
+            format!("Failed to read SHA-512 checksum for {tar_name}: {e}")
+        })?;
+        let expected_hex = expected_raw
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+        if expected_hex.len() != 128 || !expected_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(format!(
+                "Invalid SHA-512 checksum format for {tar_name}"
+            ));
+        }
+        let out = Command::new("sha512sum")
+            .arg(&tar_path)
+            .output()
+            .map_err(|e| {
+                let _ = fs::remove_dir_all(&stage_dir);
+                format!("Failed to run sha512sum for {tar_name}: {e}")
+            })?;
+        if !out.status.success() {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(format!("sha512sum exited {:?} for {tar_name}", out.status.code()));
+        }
+        let actual_hex = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+        if actual_hex != expected_hex {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(format!(
+                "SHA-512 mismatch for {tar_name} (corrupted download)"
+            ));
         }
     }
 
@@ -3019,6 +3061,10 @@ pub fn install_ge_proton_release_with_progress(
         .to_str()
         .unwrap_or(&rel.tag)
         .to_string();
+    if !is_single_normal_component(&installed_name) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(format!("Refused invalid extracted folder name: {installed_name}"));
+    }
     let final_dir = compat_dir.join(&installed_name);
 
     if final_dir.exists() {
@@ -3337,17 +3383,44 @@ pub fn save_config_keys(steam_key: Option<&str>, sgdb_key: Option<&str>) -> Resu
         upsert("STEAMGRIDDB_API_KEY", gk);
     }
 
+    for (k, v) in &pairs {
+        if k.contains(['\r', '\n', '\0']) || v.contains(['\r', '\n', '\0']) {
+            return Err("API key must not contain newlines or null bytes".into());
+        }
+    }
     let content: String = pairs
         .iter()
         .map(|(k, v)| format!("{k}={v}\n"))
         .collect();
-    fs::write(&path, content).map_err(|e| e.to_string())?;
-
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp_path = path.with_extension(format!("env.tmp.{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path).map_err(|e| e.to_string())?;
+        f.write_all(content.as_bytes()).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            e.to_string()
+        })?;
+        f.sync_all().ok();
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
     }
+    fs::rename(&tmp_path, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        e.to_string()
+    })?;
     Ok(())
 }
 
@@ -3831,10 +3904,28 @@ pub fn active_steam_download_appid() -> Option<u32> {
 static WORKSHOP_SYNC_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-struct WorkshopSyncGuard;
+pub fn is_workshop_sync_active() -> bool {
+    WORKSHOP_SYNC_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+struct WorkshopSyncGuard {
+    appid: u32,
+    completed: bool,
+    on_event: std::sync::Arc<std::sync::Mutex<Box<dyn Fn(WorkshopSyncEvent) + Send>>>,
+}
 impl Drop for WorkshopSyncGuard {
     fn drop(&mut self) {
         WORKSHOP_SYNC_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+        if !self.completed {
+            if let Ok(cb) = self.on_event.lock() {
+                cb(WorkshopSyncEvent::Done {
+                    appid: self.appid,
+                    meta_items: Vec::new(),
+                    steam_reclaimed: false,
+                    error: Some("Workshop sync worker aborted unexpectedly".into()),
+                });
+            }
+        }
     }
 }
 
@@ -4274,7 +4365,7 @@ pub fn spawn_headless_steam_in_cgroup(offline: bool) {
              echo $BASHPID > \"$CG/core/cgroup.procs\" 2>/dev/null || true; \
              (echo '+memory +cpu' > \"$CG/cgroup.subtree_control\" 2>/dev/null || echo '+memory' > \"$CG/cgroup.subtree_control\" 2>/dev/null || true); \
              echo 10 > \"$CG/webhelper/cpu.weight\" 2>/dev/null || true; \
-             exec '{steam_bin}' {quoted_args}"
+             exec \"$1\" {quoted_args}"
         );
 
         let mut cmd = Command::new("systemd-run");
@@ -4303,7 +4394,7 @@ pub fn spawn_headless_steam_in_cgroup(offline: bool) {
                 }
             }
         }
-        cmd.args(["--", "/bin/bash", "-c", &bootstrap])
+        cmd.args(["--", "/bin/bash", "-c", &bootstrap, "_", steam_bin])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -5357,9 +5448,11 @@ pub fn dispatch_real_game_launch(ctx: &LaunchContext) -> Result<(u32, bool), Str
         .arg("-c")
         .arg(format!(
             "for i in $(seq 1 90); do curl -fsL http://127.0.0.1:8080/json >/dev/null 2>&1 && break; sleep 0.5; done; \
-             exec '{steam_bin}' -silent {} -applaunch {appid}",
+             exec \"$1\" -silent {} -applaunch {appid}",
             if offline { "-offline" } else { "" },
         ))
+        .arg("_")
+        .arg(steam_bin)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -6107,30 +6200,12 @@ pub fn stop_active_session_and_reclaim(
             .stderr(Stdio::null())
             .status();
 
-        let appid_pat = format!("AppId={appid}");
-        let _ = Command::new("pkill")
-            .args(["-TERM", "-f", &appid_pat])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-
-        if !install_dir_name.is_empty() && install_dir_name.len() >= 4 {
-            let dir_pat = format!("steamapps/common/{install_dir_name}");
-            let _ = Command::new("pkill")
-                .args(["-TERM", "-f", &dir_pat])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+        signal_matching_game_procs(appid, &install_dir_name, "-TERM");
 
         std::thread::sleep(std::time::Duration::from_millis(900));
 
         // Escalate to SIGKILL if game process ignored SIGTERM
-        let _ = Command::new("pkill")
-            .args(["-KILL", "-f", &appid_pat])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        signal_matching_game_procs(appid, "", "-KILL");
 
         if !has_active_downloads {
             if shutdown_steam_if_idle() {
@@ -6156,7 +6231,7 @@ pub fn dispatch_real_download(
     switch_to_account: Option<(String, u64)>,
 ) {
     std::thread::spawn(move || {
-        dispatch_real_download_sync(appid, is_install, target_library, switch_to_account);
+        dispatch_real_download_sync(appid, is_install, target_library, switch_to_account, None);
     });
 }
 
@@ -6172,7 +6247,13 @@ pub fn dispatch_real_download_gen(
         if DOWNLOAD_CMD_GEN.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
             return;
         }
-        dispatch_real_download_sync(appid, is_install, target_library, switch_to_account);
+        dispatch_real_download_sync(
+            appid,
+            is_install,
+            target_library,
+            switch_to_account,
+            Some(cmd_gen),
+        );
     });
 }
 
@@ -6181,20 +6262,40 @@ pub fn dispatch_real_download_sync(
     is_install: bool,
     target_library: Option<PathBuf>,
     target_account: Option<(String, u64)>,
+    cmd_gen: Option<u64>,
 ) {
+    let stale = || cmd_gen.is_some_and(|g| current_download_cmd_gen() != g);
+    if stale() {
+        return;
+    }
     if is_install {
         if let Some(ref lib_path) = target_library {
             let _ = ensure_steam_library_skeleton(lib_path);
         }
     }
+    if stale() {
+        return;
+    }
     if let Some(ref tgt) = target_account {
         let cur = current_autologin_account_on_disk();
         if account_switch_required(cur.as_ref(), tgt) {
+            if is_workshop_sync_active() || stale() {
+                return;
+            }
             shutdown_steam_reclaim_vram();
+            if stale() {
+                return;
+            }
             let _ = switch_steam_autologin_on_disk(&tgt.0, tgt.1);
         }
     }
+    if stale() {
+        return;
+    }
     ensure_headless_steam_ready(false);
+    if stale() {
+        return;
+    }
 
     if is_install {
         let target_js = target_library
@@ -6357,18 +6458,35 @@ pub fn dispatch_real_download_sync(
                 }}
             }})()"#
         );
-        let _ = cdp_eval_shared(&js);
-        // Preempt competing auto-updates and prioritize the newly installed appid without
-        // blindly enabling all queued downloads.
-        let _ = cdp_eval_shared(&build_prioritize_download_js(appid));
+        let wizard_raw = cdp_eval_shared(&js);
+        if stale() {
+            return;
+        }
+        let wizard_val = wizard_raw
+            .as_deref()
+            .and_then(|raw| extract_json_str(raw, "\"value\":\""));
+        if wizard_val.as_deref().is_some_and(|r| r.starts_with("ok")) {
+            // Preempt competing auto-updates and prioritize the newly installed appid without
+            // blindly enabling all queued downloads.
+            let _ = cdp_eval_shared(&build_prioritize_download_js(appid));
+        }
     } else {
         // Retry up to 4 times so cold-start CM logon lag can never swallow the update command,
         // and preempt any competing Steam auto-update before resuming our target appid.
         let initial_mp = poll_manifest_download_progress(appid);
         let js = build_prioritize_download_js(appid);
         for attempt in 0..4 {
+            if stale() {
+                return;
+            }
             let _ = cdp_eval_shared(&js);
+            if stale() {
+                return;
+            }
             std::thread::sleep(std::time::Duration::from_millis(2000));
+            if stale() {
+                return;
+            }
             let mp = poll_manifest_download_progress(appid);
             let dl = poll_live_download_telemetry(appid);
             // Only stop retrying once Steam actually picks up our target appid (or finishes it).
@@ -6382,7 +6500,7 @@ pub fn dispatch_real_download_sync(
             {
                 break;
             }
-            if attempt == 3 {
+            if attempt == 3 && !stale() {
                 let _ = Command::new(find_steam_binary())
                     .args(["-silent", &format!("steam://install/{appid}")])
                     .stdin(Stdio::null())
@@ -6403,7 +6521,6 @@ pub fn build_prioritize_download_js(appid: u32) -> String {
                 if (typeof SteamClient === 'undefined' || !SteamClient.Downloads) return 'no-api';
                 const dl = SteamClient.Downloads;
                 let pausedAny = false;
-                let ovPausedForTarget = false;
                 if (typeof dl.RegisterForDownloadOverview === 'function') {{
                     const ov = await new Promise(res => {{
                         let done = false;
@@ -6414,9 +6531,6 @@ pub fn build_prioritize_download_js(appid: u32) -> String {
                     }});
                     if (ov && ov.update_appid && ov.update_appid !== {appid}) {{
                         try {{ dl.PauseAppUpdate(ov.update_appid, '0'); pausedAny = true; }} catch(_) {{}}
-                    }}
-                    if (ov && ov.paused && (!ov.update_appid || ov.update_appid === {appid})) {{
-                        ovPausedForTarget = true;
                     }}
                 }}
                 if (typeof dl.RegisterForDownloadItems === 'function') {{
@@ -6435,7 +6549,7 @@ pub fn build_prioritize_download_js(appid: u32) -> String {
                         }}
                     }}
                 }}
-                if (!pausedAny || ovPausedForTarget) {{
+                if (!pausedAny) {{
                     try {{ dl.EnableAllDownloads(true, '0'); }} catch(_) {{}}
                 }}
                 try {{ dl.QueueAppUpdate({appid}, '0'); }} catch(_) {{}}
@@ -6843,12 +6957,25 @@ pub fn pause_or_stop_download_on_steam(appid: u32, shutdown_if_idle: bool) {
     pause_or_stop_download_on_steam_ex(appid, shutdown_if_idle, false, None, cmd_gen);
 }
 
-/// Generation-guarded pause/stop with optional single-thread primary account restoration on exit.
-pub fn pause_or_stop_download_on_steam_ex(
+pub enum NextQueueDispatch {
+    None,
+    Verify(u32),
+    Download {
+        appid: u32,
+        is_install: bool,
+        target_library: Option<PathBuf>,
+        owner_account: Option<(String, u64)>,
+    },
+}
+
+/// Generation-guarded pause/stop that runs strictly BEFORE any follow-up dispatch on the same
+/// worker thread, preventing Pause vs next Dispatch races under a shared `cmd_gen`.
+pub fn pause_or_stop_and_maybe_dispatch_next(
     appid: u32,
     shutdown_if_idle: bool,
     is_verify: bool,
     restore_primary: Option<(String, u64)>,
+    next_dispatch: NextQueueDispatch,
     cmd_gen: u64,
 ) {
     std::thread::spawn(move || {
@@ -6876,16 +7003,57 @@ pub fn pause_or_stop_download_on_steam_ex(
         if DOWNLOAD_CMD_GEN.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
             return;
         }
-        if shutdown_if_idle {
-            if shutdown_steam_if_idle() {
-                if let Some((acc, sid)) = restore_primary {
-                    if DOWNLOAD_CMD_GEN.load(std::sync::atomic::Ordering::Acquire) == cmd_gen {
-                        let _ = switch_steam_autologin_on_disk(&acc, sid);
+        match next_dispatch {
+            NextQueueDispatch::Verify(next_appid) => {
+                dispatch_verify_game_files_sync(next_appid);
+            }
+            NextQueueDispatch::Download {
+                appid: next_appid,
+                is_install,
+                target_library,
+                owner_account,
+            } => {
+                dispatch_real_download_sync(
+                    next_appid,
+                    is_install,
+                    target_library,
+                    owner_account,
+                    Some(cmd_gen),
+                );
+            }
+            NextQueueDispatch::None => {
+                if shutdown_if_idle && !is_workshop_sync_active() {
+                    if shutdown_steam_if_idle() {
+                        if let Some((acc, sid)) = restore_primary {
+                            if DOWNLOAD_CMD_GEN.load(std::sync::atomic::Ordering::Acquire)
+                                == cmd_gen
+                            {
+                                let _ = switch_steam_autologin_on_disk(&acc, sid);
+                            }
+                        }
                     }
                 }
             }
         }
     });
+}
+
+/// Generation-guarded pause/stop with optional single-thread primary account restoration on exit.
+pub fn pause_or_stop_download_on_steam_ex(
+    appid: u32,
+    shutdown_if_idle: bool,
+    is_verify: bool,
+    restore_primary: Option<(String, u64)>,
+    cmd_gen: u64,
+) {
+    pause_or_stop_and_maybe_dispatch_next(
+        appid,
+        shutdown_if_idle,
+        is_verify,
+        restore_primary,
+        NextQueueDispatch::None,
+        cmd_gen,
+    );
 }
 
 /// Trigger real standalone Steam uninstallation (only invoked AFTER the user confirms the Safe
@@ -6980,20 +7148,24 @@ pub fn parse_verify_result_from_log(appid: u32, raw: &str) -> String {
 
 /// Trigger game file integrity verification via headless Steam CDP (isolated inside Vapor's cgroup v2).
 /// Falls back to `steam://validate/<appid>` only if the CDP API is unavailable or errors.
+fn dispatch_verify_game_files_sync(appid: u32) {
+    ensure_headless_steam_ready(false);
+    let js = build_verify_app_js(appid);
+    let val = cdp_eval_shared(&js).and_then(|raw| extract_json_str(&raw, "\"value\":\""));
+    let ok = val.as_deref() == Some("ok");
+    if !ok && val.as_deref() != Some("err:busy") {
+        let _ = Command::new(find_steam_binary())
+            .args(["-silent", &format!("steam://validate/{appid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
 pub fn dispatch_verify_game_files(appid: u32) {
     std::thread::spawn(move || {
-        ensure_headless_steam_ready(false);
-        let js = build_verify_app_js(appid);
-        let val = cdp_eval_shared(&js).and_then(|raw| extract_json_str(&raw, "\"value\":\""));
-        let ok = val.as_deref() == Some("ok");
-        if !ok && val.as_deref() != Some("err:busy") {
-            let _ = Command::new(find_steam_binary())
-                .args(["-silent", &format!("steam://validate/{appid}")])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
+        dispatch_verify_game_files_sync(appid);
     });
 }
 
@@ -7322,14 +7494,31 @@ fn move_dir_atomic_native(
         let _ = fs::remove_dir_all(&staging);
         return Err(err);
     }
-    if dst.exists() {
-        let _ = fs::remove_dir_all(dst);
-    }
-    fs::rename(&staging, dst).map_err(|e| {
+    let backup = if dst.exists() {
+        let bak = dst.with_file_name(format!(
+            "{}.vapor-old",
+            dst.file_name().and_then(|n| n.to_str()).unwrap_or("tmp")
+        ));
+        let _ = fs::remove_dir_all(&bak);
+        fs::rename(dst, &bak).map_err(|e| {
+            let _ = fs::remove_dir_all(&staging);
+            format!("backup {}: {e}", dst.display())
+        })?;
+        Some(bak)
+    } else {
+        None
+    };
+    if let Err(e) = fs::rename(&staging, dst) {
+        if let Some(ref bak) = backup {
+            let _ = fs::rename(bak, dst);
+        }
         let _ = fs::remove_dir_all(&staging);
-        format!("finalize {}: {e}", dst.display())
-    })?;
-    let _ = fs::remove_dir_all(src);
+        return Err(format!("finalize {}: {e}", dst.display()));
+    }
+    if let Some(bak) = backup {
+        let _ = fs::remove_dir_all(&bak);
+    }
+    fs::remove_dir_all(src).map_err(|e| format!("cleanup {}: {e}", src.display()))?;
     Ok(())
 }
 
@@ -7393,6 +7582,20 @@ pub fn dispatch_move_install_folder(
             return;
         }
 
+        if !is_single_normal_component(&mf.install_dir_name) {
+            on_progress(MoveProgress {
+                appid,
+                bytes_done: 0,
+                bytes_total: 0,
+                speed_mb_s: 0.0,
+                phase: "Failed".into(),
+                done: Some(Err(format!(
+                    "Refused unsafe installdir for AppID {appid}: {}",
+                    mf.install_dir_name
+                ))),
+            });
+            return;
+        }
         let src_sa = src_lib.join("steamapps");
         let dst_sa = target_library.join("steamapps");
         let pairs = [
@@ -7448,7 +7651,17 @@ pub fn dispatch_move_install_folder(
         if src_ws.exists() {
             let dst_ws = dst_sa.join(&ws_acf);
             if fs::rename(&src_ws, &dst_ws).is_err() {
-                let _ = fs::copy(&src_ws, &dst_ws).and_then(|_| fs::remove_file(&src_ws));
+                if let Err(e) = fs::copy(&src_ws, &dst_ws).and_then(|_| fs::remove_file(&src_ws)) {
+                    on_progress(MoveProgress {
+                        appid,
+                        bytes_done: done_bytes,
+                        bytes_total: total_bytes,
+                        speed_mb_s: 0.0,
+                        phase: "Failed".into(),
+                        done: Some(Err(format!("Failed to move {ws_acf}: {e}"))),
+                    });
+                    return;
+                }
             }
         }
 
@@ -7564,6 +7777,7 @@ pub enum WorkshopSyncEvent {
         appid: u32,
         label: String,
         disk_changed: bool,
+        manifest_progress: Option<(usize, usize)>,
     },
     Done {
         appid: u32,
@@ -7573,9 +7787,56 @@ pub enum WorkshopSyncEvent {
     },
 }
 
+/// Parse the pending update count from a Steam `workshop_log.txt` `Item info for ...` line.
+/// Prefers `<N> update(s)` (matches the number of depot manifests Steam will fetch).
+pub fn parse_workshop_update_count(line: &str) -> Option<usize> {
+    if !line.contains("Item info for ") {
+        return None;
+    }
+    if let Some(pos) = line.find(" update(s)") {
+        let prefix = line[..pos].trim_end();
+        if let Some(tok) = prefix.split_whitespace().last() {
+            if let Ok(n) = tok.parse::<usize>() {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Wake headless cgroup-reclaimed Steam (0 visible windows), trigger any pending web Workshop
 /// subscriptions / collection overwrites for `appid`, stream live progress + disk updates,
 /// hydrate metadata, and shut Steam back down to 0 MB when finished.
+/// Read only newly appended complete newline-terminated lines as UTF-8 lossily.
+/// Preserves partial trailing lines and never stalls on invalid UTF-8 bytes.
+pub(crate) fn read_new_complete_lines(path: &Path, offset: &mut u64) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len < *offset {
+        *offset = 0;
+    }
+    if len <= *offset || f.seek(SeekFrom::Start(*offset)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if f.read_to_end(&mut bytes).is_err() || bytes.is_empty() {
+        return Vec::new();
+    }
+    let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') else {
+        return Vec::new();
+    };
+    *offset += (last_nl + 1) as u64;
+    String::from_utf8_lossy(&bytes[..last_nl])
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
 pub fn sync_workshop_subscriptions_headless(
     appid: u32,
     workshop_content_dir: PathBuf,
@@ -7584,12 +7845,30 @@ pub fn sync_workshop_subscriptions_headless(
     restore_primary: Option<(String, u64)>,
     on_event: impl Fn(WorkshopSyncEvent) + Send + 'static,
 ) {
+    let on_event: std::sync::Arc<std::sync::Mutex<Box<dyn Fn(WorkshopSyncEvent) + Send>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Box::new(on_event)));
+    let emit = {
+        let on_event = std::sync::Arc::clone(&on_event);
+        move |ev: WorkshopSyncEvent| {
+            if let Ok(cb) = on_event.lock() {
+                cb(ev);
+            }
+        }
+    };
     std::thread::spawn(move || {
         WORKSHOP_SYNC_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
-        let mut _sync_guard = Some(WorkshopSyncGuard);
+        let mut sync_guard = Some(WorkshopSyncGuard {
+            appid,
+            completed: false,
+            on_event: std::sync::Arc::clone(&on_event),
+        });
 
-        let workshop_log_path = home_dir().join(".local/share/Steam/logs/workshop_log.txt");
+        let workshop_log_path = steam_root().join("logs/workshop_log.txt");
+        let content_log_path = steam_root().join("logs/content_log.txt");
         let mut log_offset = fs::metadata(&workshop_log_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let mut content_log_offset = fs::metadata(&content_log_path)
             .map(|m| m.len())
             .unwrap_or(0);
         let acf_path = workshop_content_dir
@@ -7598,23 +7877,28 @@ pub fn sync_workshop_subscriptions_headless(
             .map(|w| w.join(format!("appworkshop_{appid}.acf")));
 
         if let Some((ref alt_acc, alt_sid)) = switch_to_alt {
-            on_event(WorkshopSyncEvent::Progress {
+            emit(WorkshopSyncEvent::Progress {
                 appid,
                 label: format!("Switching to @{alt_acc}…"),
                 disk_changed: false,
+                manifest_progress: None,
             });
             shutdown_steam_reclaim_vram();
             let _ = switch_steam_autologin_on_disk(alt_acc, alt_sid);
         } else {
-            on_event(WorkshopSyncEvent::Progress {
+            emit(WorkshopSyncEvent::Progress {
                 appid,
                 label: "Waking Steam…".into(),
                 disk_changed: false,
+                manifest_progress: None,
             });
         }
         let steam_ready = ensure_headless_steam_ready(false);
         if !steam_ready {
-            _sync_guard.take();
+            if let Some(ref mut g) = sync_guard {
+                g.completed = true;
+            }
+            drop(sync_guard.take());
             let mut reclaimed = false;
             if !keep_steam_open || switch_to_alt.is_some() {
                 if shutdown_steam_if_idle() {
@@ -7624,7 +7908,7 @@ pub fn sync_workshop_subscriptions_headless(
                     }
                 }
             }
-            on_event(WorkshopSyncEvent::Done {
+            emit(WorkshopSyncEvent::Done {
                 appid,
                 meta_items: Vec::new(),
                 steam_reclaimed: reclaimed,
@@ -7667,65 +7951,87 @@ pub fn sync_workshop_subscriptions_headless(
         let mut prev_acf_mtime = read_acf_mtime();
         let mut idle_ticks = 0u32;
         let mut last_kick = std::time::Instant::now();
+        let mut last_real_progress = std::time::Instant::now();
         let mut sub_list_requested = false;
         let mut sub_list_settled = false;
         let mut sub_list_changed = false;
         let mut sub_settled_at: Option<std::time::Instant> = None;
         let mut ws_job_active = false;
+        let mut manifests_total = 0usize;
+        let mut manifests_fetched = 0usize;
+        let mut seen_manifests: HashSet<String> = HashSet::new();
+        let mut sync_error: Option<String> = None;
         let mut post_settle_kick_sent = false;
         let started = std::time::Instant::now();
         let sub_wait_ceiling = std::time::Duration::from_secs(60);
-        let max_wait = std::time::Duration::from_secs(20 * 60);
+        let max_wait = std::time::Duration::from_secs(60 * 60);
+        let depot_manifest_tag = format!("/depot/{appid}/manifest/");
 
         loop {
             // Tail Steam's own workshop_log.txt from launch offset so we do NOT kill Steam
             // before its sequential subscription-list sweep across all installed apps reaches `appid`.
             let mut log_activity = false;
-            if let Ok(mut f) = fs::File::open(&workshop_log_path) {
-                use std::io::{Read, Seek, SeekFrom};
-                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                if len < log_offset {
-                    log_offset = 0;
+            for line in read_new_complete_lines(&workshop_log_path, &mut log_offset) {
+                if !line.contains(&appid_tag) {
+                    continue;
                 }
-                if len > log_offset && f.seek(SeekFrom::Start(log_offset)).is_ok() {
-                    let mut buf = String::new();
-                    if f.read_to_string(&mut buf).is_ok() {
-                        log_offset = len;
-                        for line in buf.lines() {
-                            if !line.contains(&appid_tag) {
-                                continue;
-                            }
-                            if line.contains("Requesting updated subscription list") {
-                                sub_list_requested = true;
-                                log_activity = true;
-                            } else if line.contains("Subscribed items did not change")
-                                || line.contains("Failed to update subscribed items")
-                            {
-                                sub_list_requested = true;
-                                sub_list_settled = true;
-                                sub_settled_at.get_or_insert_with(std::time::Instant::now);
-                            } else if line.contains("Subscribed items") {
-                                sub_list_requested = true;
-                                sub_list_settled = true;
-                                sub_list_changed = true;
-                                sub_settled_at.get_or_insert_with(std::time::Instant::now);
-                                log_activity = true;
-                            } else if line.contains("Starting Workshop download job") {
-                                ws_job_active = true;
-                                log_activity = true;
-                            } else if line.contains("Finished Workshop download job")
-                                || line.contains("Update canceled:")
-                            {
-                                ws_job_active = false;
-                            } else if line.contains("Detected workshop change")
-                                || line.contains("Reconciling full workshop")
-                                || line.contains("Full item info check")
-                            {
-                                log_activity = true;
-                            }
+                if line.contains("Requesting updated subscription list") {
+                    sub_list_requested = true;
+                    log_activity = true;
+                } else if line.contains("Subscribed items did not change")
+                    || line.contains("Failed to update subscribed items")
+                {
+                    sub_list_requested = true;
+                    sub_list_settled = true;
+                    sub_settled_at.get_or_insert_with(std::time::Instant::now);
+                } else if line.contains("Subscribed items") {
+                    sub_list_requested = true;
+                    sub_list_settled = true;
+                    sub_list_changed = true;
+                    sub_settled_at.get_or_insert_with(std::time::Instant::now);
+                    log_activity = true;
+                } else if line.contains("Starting Workshop download job") {
+                    ws_job_active = true;
+                    manifests_fetched = 0;
+                    seen_manifests.clear();
+                    log_activity = true;
+                } else if line.contains("Finished Workshop download job")
+                    || line.contains("Update canceled:")
+                {
+                    ws_job_active = false;
+                } else if let Some(n) = parse_workshop_update_count(line.as_str()) {
+                    manifests_total = manifests_total.max(n);
+                    log_activity = true;
+                } else if line.contains("Detected workshop change")
+                    || line.contains("Reconciling full workshop")
+                    || line.contains("Full item info check")
+                {
+                    log_activity = true;
+                }
+            }
+
+            for line in read_new_complete_lines(&content_log_path, &mut content_log_offset) {
+                if let Some(pos) = line.find(&depot_manifest_tag) {
+                    if line.contains("manifest request received") {
+                        let rest = &line[pos + depot_manifest_tag.len()..];
+                        let mid: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        let is_new = if mid.is_empty() {
+                            true
+                        } else {
+                            seen_manifests.insert(mid)
+                        };
+                        if is_new {
+                            manifests_fetched = manifests_fetched.saturating_add(1);
+                            log_activity = true;
                         }
                     }
                 }
+            }
+
+            if !is_steam_client_running() {
+                ws_job_active = false;
+                sync_error = Some("Steam exited during Workshop sync".into());
+                break;
             }
 
             let dl = poll_live_download_telemetry(appid);
@@ -7739,6 +8045,21 @@ pub fn sync_workshop_subscriptions_headless(
             let disk_changed = cur_count != prev_count || cur_acf_mtime != prev_acf_mtime;
             prev_count = cur_count;
             prev_acf_mtime = cur_acf_mtime;
+
+            if dl.net_bytes_per_sec > 0
+                || dl.disc_bytes_per_sec > 0
+                || dl.cdp_active_for_app
+                || disk_changed
+                || log_activity
+            {
+                last_real_progress = std::time::Instant::now();
+            }
+            if ws_job_active && last_real_progress.elapsed() >= std::time::Duration::from_secs(180)
+            {
+                ws_job_active = false;
+                sync_error = Some("Workshop sync stalled with no progress for 3 minutes".into());
+                break;
+            }
 
             let competing_active =
                 dl.active_appid != 0 && dl.active_appid != appid && !dl.active_paused;
@@ -7761,7 +8082,25 @@ pub fn sync_workshop_subscriptions_headless(
                 let _ = cdp_eval_shared(&kick_js);
             }
 
-            let label = if let Some(pct) = dl.percent_complete {
+            // During Steam's Reconfiguring/manifest fetch phase, net throughput is ~0.1 MB/s
+            // and pct stays at 0%, so detect manifest fetching BEFORE falling into generic Syncing %.
+            let fetching_manifests = ws_job_active
+                && manifests_fetched > 0
+                && dl.disc_bytes_per_sec == 0
+                && dl.percent_complete.unwrap_or(0.0) < 1.0;
+            let manifest_progress = if fetching_manifests && manifests_total > 0 {
+                Some((manifests_fetched.min(manifests_total), manifests_total))
+            } else {
+                None
+            };
+
+            let label = if fetching_manifests {
+                if manifests_total > 0 {
+                    format!("Manifests {}/{}", manifests_fetched.min(manifests_total), manifests_total)
+                } else {
+                    format!("Manifests {manifests_fetched}…")
+                }
+            } else if let Some(pct) = dl.percent_complete {
                 if dl.net_bytes_per_sec > 0 {
                     format!(
                         "Syncing {:.0}% · {:.1} MB/s",
@@ -7788,10 +8127,11 @@ pub fn sync_workshop_subscriptions_headless(
                 "Checking Workshop…".into()
             };
 
-            on_event(WorkshopSyncEvent::Progress {
+            emit(WorkshopSyncEvent::Progress {
                 appid,
                 label,
                 disk_changed,
+                manifest_progress,
             });
 
             let settle_grace_done = if sub_list_settled {
@@ -7817,7 +8157,10 @@ pub fn sync_workshop_subscriptions_headless(
             std::thread::sleep(std::time::Duration::from_millis(1200));
         }
 
-        _sync_guard.take();
+        if let Some(ref mut g) = sync_guard {
+            g.completed = true;
+        }
+        drop(sync_guard.take());
         let mut reclaimed = false;
         if !keep_steam_open || switch_to_alt.is_some() {
             if shutdown_steam_if_idle() {
@@ -7847,11 +8190,11 @@ pub fn sync_workshop_subscriptions_headless(
             fetch_workshop_item_details(appid, &ids)
         };
 
-        on_event(WorkshopSyncEvent::Done {
+        emit(WorkshopSyncEvent::Done {
             appid,
             meta_items,
             steam_reclaimed: reclaimed,
-            error: None,
+            error: sync_error,
         });
     });
 }
@@ -8382,8 +8725,8 @@ pub fn fetch_hltb_hours(appid: u32, title: &str) -> Option<f32> {
     );
 
     let auth_hdr = format!("x-auth-token: {token}");
-    let Ok(out) = Command::new("curl")
-        .args([
+    let Ok(out) = curl_fetch_with_stdin_cfg(
+        &[
             "-fsL",
             "--connect-timeout",
             "2",
@@ -8391,23 +8734,19 @@ pub fn fetch_hltb_hours(appid: u32, title: &str) -> Option<f32> {
             "3",
             "-X",
             "POST",
-            "-H",
-            ua,
-            "-H",
-            "Referer: https://howlongtobeat.com/",
-            "-H",
-            "Origin: https://howlongtobeat.com",
-            "-H",
-            "Content-Type: application/json",
-            "-H",
-            &auth_hdr,
             "-d",
             &payload,
-            "https://howlongtobeat.com/api/search/site",
-        ])
-        .stderr(Stdio::null())
-        .output()
-    else {
+        ],
+        "https://howlongtobeat.com/api/search/site",
+        &[
+            ua,
+            "Referer: https://howlongtobeat.com/",
+            "Origin: https://howlongtobeat.com",
+            "Content-Type: application/json",
+            &auth_hdr,
+        ],
+        8 * 1024 * 1024,
+    ) else {
         write_neg();
         return None;
     };
@@ -8644,14 +8983,140 @@ fn parse_workshop_objects(json: &str) -> Vec<WorkshopItemMeta> {
     results
 }
 
-fn curl_get_with_headers(url: &str, headers: &[&str]) -> Option<String> {
-    let mut cmd = Command::new("curl");
-    cmd.args(["-fsL", "--connect-timeout", "2", "--max-time", "3"]);
-    for h in headers {
-        cmd.arg("-H").arg(h);
+pub fn is_single_normal_component(s: &str) -> bool {
+    if s.is_empty() || s.contains(['/', '\\', '\0']) {
+        return false;
     }
-    cmd.arg(url).stderr(Stdio::null());
-    let out = cmd.output().ok()?;
+    let mut comps = Path::new(s).components();
+    matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None))
+}
+
+pub(crate) fn curl_config_escape(s: &str) -> Option<String> {
+    if s.contains(['\r', '\n', '\0']) {
+        return None;
+    }
+    Some(s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn curl_fetch_with_stdin_cfg(
+    args: &[&str],
+    url: &str,
+    headers: &[&str],
+    max_filesize: u64,
+) -> Result<std::process::Output, String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("Refused non-HTTP(S) URL".into());
+    }
+    let esc_url = curl_config_escape(url).ok_or_else(|| "Invalid URL for curl config".to_string())?;
+    let mut cfg = format!("url = \"{esc_url}\"\n");
+    for h in headers {
+        let esc_h = curl_config_escape(h).ok_or_else(|| "Invalid header for curl config".to_string())?;
+        cfg.push_str(&format!("header = \"{esc_h}\"\n"));
+    }
+    let max_fs = max_filesize.to_string();
+    let mut cmd = Command::new("curl");
+    cmd.args(args)
+        .args([
+            "--proto",
+            "=https,http",
+            "--proto-redir",
+            "=https,http",
+            "--max-filesize",
+            &max_fs,
+            "-K",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+    child.wait_with_output().map_err(|e| e.to_string())
+}
+
+fn slice_contains_exact_appid(hay: &[u8], appid_needle: &[u8]) -> bool {
+    let n = appid_needle.len();
+    if hay.len() < n {
+        return false;
+    }
+    let mut pos = 0usize;
+    while pos + n <= hay.len() {
+        let Some(rel) = hay[pos..].windows(n).position(|w| w == appid_needle) else {
+            return false;
+        };
+        let start = pos + rel;
+        let end = start + n;
+        let left_ok = start == 0 || matches!(hay[start - 1], 0 | b' ' | b'\t' | b'\n' | b'\r');
+        let right_ok = end == hay.len() || matches!(hay[end], 0 | b' ' | b'\t' | b'\n' | b'\r');
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+fn signal_matching_game_procs(appid: u32, install_dir_name: &str, sig: &str) {
+    let self_pid = std::process::id();
+    let appid_needle = format!("AppId={appid}");
+    let dir_needle = if is_single_normal_component(install_dir_name) && install_dir_name.len() >= 4 {
+        Some(format!("steamapps/common/{install_dir_name}"))
+    } else {
+        None
+    };
+    let Ok(rd) = fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(pid_str) = fname.to_str() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid || pid <= 1 {
+            continue;
+        }
+        let proc_dir = entry.path();
+        let cmdline = fs::read(proc_dir.join("cmdline")).unwrap_or_default();
+        let environ = fs::read(proc_dir.join("environ")).unwrap_or_default();
+        let mut matched = slice_contains_exact_appid(&cmdline, appid_needle.as_bytes())
+            || slice_contains_exact_appid(&environ, appid_needle.as_bytes());
+        if !matched {
+            if let Some(ref dn) = dir_needle {
+                let dn_bytes = dn.as_bytes();
+                let slash_dn = format!("{dn}/");
+                if cmdline.windows(slash_dn.len()).any(|w| w == slash_dn.as_bytes())
+                    || cmdline
+                        .split(|&b| b == 0)
+                        .any(|arg| arg.ends_with(dn_bytes))
+                {
+                    matched = true;
+                }
+            }
+        }
+        if matched {
+            let _ = Command::new("kill")
+                .args([sig, pid_str])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+fn curl_get_with_headers(url: &str, headers: &[&str]) -> Option<String> {
+    let out = curl_fetch_with_stdin_cfg(
+        &["-fsL", "--connect-timeout", "2", "--max-time", "3"],
+        url,
+        headers,
+        16 * 1024 * 1024,
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -8798,10 +9263,7 @@ fn clean_workshop_bbcode(raw: &str) -> String {
 }
 
 fn curl_get(url: &str) -> Option<String> {
-    let out = Command::new("curl")
-        .args(["-fsL", "--max-time", "4", url])
-        .stderr(Stdio::null())
-        .output()
+    let out = curl_fetch_with_stdin_cfg(&["-fsL", "--max-time", "4"], url, &[], 16 * 1024 * 1024)
         .ok()?;
     if !out.status.success() {
         return None;
@@ -8810,9 +9272,18 @@ fn curl_get(url: &str) -> Option<String> {
 }
 
 fn curl_download(url: &str, dest: &Path) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return false;
+    }
     Command::new("curl")
         .args([
             "-fsL",
+            "--proto",
+            "=https,http",
+            "--proto-redir",
+            "=https,http",
+            "--max-filesize",
+            "33554432",
             "--max-time",
             "6",
             "-o",
@@ -9491,7 +9962,13 @@ pub fn read_disabled_dlcs_for_app(manifest_path: &Path) -> HashSet<u32> {
 }
 
 /// Toggle a specific DLC install/uninstall state on Steam via headless CDP (`SteamClient.Apps.SetDLCEnabled`).
-pub fn dispatch_toggle_dlc(base_appid: u32, dlc_appid: u32, enable: bool, offline: bool) {
+pub fn dispatch_toggle_dlc(
+    base_appid: u32,
+    dlc_appid: u32,
+    enable: bool,
+    offline: bool,
+    keep_steam_open: bool,
+) {
     if cfg!(test) {
         return;
     }
@@ -9510,7 +9987,9 @@ pub fn dispatch_toggle_dlc(base_appid: u32, dlc_appid: u32, enable: bool, offlin
             }})()"
         );
         let _ = cdp_eval_shared(&js);
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        shutdown_steam_if_idle();
+        if !keep_steam_open {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            shutdown_steam_if_idle();
+        }
     });
 }

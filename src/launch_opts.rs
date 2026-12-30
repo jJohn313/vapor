@@ -1058,6 +1058,33 @@ fn extract_json_string(raw: &str, key: &str) -> Option<String> {
     None
 }
 
+fn split_json_top_level_commas(body: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_str = false;
+    let mut esc = false;
+    let mut start = 0usize;
+    for (i, b) in body.bytes().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+        } else if b == b',' {
+            parts.push(&body[start..i]);
+            start = i + 1;
+        }
+    }
+    if start <= body.len() {
+        parts.push(&body[start..]);
+    }
+    parts
+}
+
 fn extract_first_json_kv(body: &str) -> Option<(String, String)> {
     let q1 = body.find('"')? + 1;
     let q2 = body[q1..].find('"')? + q1;
@@ -1147,6 +1174,17 @@ fn detect_gpu_profile() -> (String, bool) {
 /// Parse `hyprctl monitors -j` selecting the focused (or highest-refresh real) monitor,
 /// ignoring virtual `HEADLESS-*` outputs, and reading the true `"vrr"` boolean instead of guessing.
 pub fn parse_hyprland_monitors_with_scale(json: &str) -> Option<(u32, u32, u32, bool, bool, f32)> {
+    parse_hyprland_monitors_inner(json, true)
+}
+
+pub fn parse_hyprland_monitor_scale_from_json(json: &str) -> Option<f32> {
+    parse_hyprland_monitors_inner(json, false).map(|(_, _, _, _, _, s)| s)
+}
+
+fn parse_hyprland_monitors_inner(
+    json: &str,
+    require_dims: bool,
+) -> Option<(u32, u32, u32, bool, bool, f32)> {
     // Split top-level monitor objects `{ ... }` in `hyprctl monitors -j`
     let mut best: Option<(bool, u32, u32, u32, bool, bool, f32)> = None; // (focused, hz, w, h, hdr, vrr, scale)
     let bytes = json.as_bytes();
@@ -1191,7 +1229,7 @@ pub fn parse_hyprland_monitors_with_scale(json: &str) -> Option<(u32, u32, u32, 
                         }
                         let w = extract_json_num(obj, "\"width\":").unwrap_or(0.0) as u32;
                         let h = extract_json_num(obj, "\"height\":").unwrap_or(0.0) as u32;
-                        if w < 640 || h < 480 {
+                        if require_dims && (w < 640 || h < 480) {
                             continue;
                         }
                         let hz = extract_json_num(obj, "\"refreshRate\":")
@@ -1200,10 +1238,24 @@ pub fn parse_hyprland_monitors_with_scale(json: &str) -> Option<(u32, u32, u32, 
                         let focused =
                             obj.contains("\"focused\": true") || obj.contains("\"focused\":true");
                         let vrr = obj.contains("\"vrr\": true") || obj.contains("\"vrr\":true");
-                        let hdr = obj.contains("hdr")
-                            || obj.contains("HDR")
-                            || obj.contains("2101010")
-                            || obj.contains("10bit");
+                        let hdr = {
+                            let fmt = extract_json_str_simple(obj, "\"currentFormat\":\"")
+                                .or_else(|| extract_json_str_simple(obj, "\"currentFormat\": \""))
+                                .unwrap_or_default();
+                            let cm = extract_json_str_simple(obj, "\"colorManagementPreset\":\"")
+                                .or_else(|| {
+                                    extract_json_str_simple(obj, "\"colorManagementPreset\": \"")
+                                })
+                                .unwrap_or_default()
+                                .to_ascii_lowercase();
+                            fmt.contains("2101010")
+                                || fmt.to_ascii_lowercase().contains("10bit")
+                                || cm.contains("hdr")
+                                || obj.contains("\"hdr\": true")
+                                || obj.contains("\"hdr\":true")
+                                || obj.contains("\"supportsHdr\": true")
+                                || obj.contains("\"supportsHdr\":true")
+                        };
                         let scale = extract_json_num(obj, "\"scale\":")
                             .map(|s| s as f32)
                             .filter(|&s| s > 0.1)
@@ -1418,13 +1470,37 @@ fn extract_json_num(s: &str, key: &str) -> Option<f32> {
     rest[..end].parse::<f32>().ok()
 }
 
-/// Shell-aware splitter preserving double/single-quoted segments (e.g. `WINEDLLOVERRIDES="dinput8=n,b"`).
+/// Shell-aware splitter preserving double/single-quoted segments (e.g. `WINEDLLOVERRIDES="dinput8=n,b"`)
+/// and backslash escapes outside single quotes.
 fn split_shell_words(raw: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for c in raw.chars() {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
         match quote {
+            Some('\'') => {
+                cur.push(c);
+                if c == '\'' {
+                    quote = None;
+                }
+            }
+            Some('"') => {
+                if c == '\\' {
+                    cur.push(c);
+                    escaped = true;
+                } else {
+                    cur.push(c);
+                    if c == '"' {
+                        quote = None;
+                    }
+                }
+            }
             Some(q) => {
                 cur.push(c);
                 if c == q {
@@ -1432,7 +1508,10 @@ fn split_shell_words(raw: &str) -> Vec<String> {
                 }
             }
             None => {
-                if c == '"' || c == '\'' {
+                if c == '\\' {
+                    cur.push(c);
+                    escaped = true;
+                } else if c == '"' || c == '\'' {
                     quote = Some(c);
                     cur.push(c);
                 } else if c.is_whitespace() {
@@ -1514,13 +1593,19 @@ pub fn infer_exclusive_group(kind: TokenKind, id: &str, token: &str) -> Option<E
             }
         }
         TokenKind::EnvVar => {
-            let key = token.split('=').next().unwrap_or(id.trim_start_matches("env:"));
+            let (key, val) = token
+                .split_once('=')
+                .unwrap_or((id.trim_start_matches("env:"), ""));
+            let val_norm = val.trim().trim_matches('"').trim_matches('\'');
+            // Explicit disable values (`=0`/`=false`) must not evict an active sibling toggle.
+            if matches!(val_norm, "0" | "false" | "FALSE") {
+                return None;
+            }
             match key {
                 "PROTON_USE_WINED3D" => Some(ExclusiveGroup::GraphicsApi),
                 "PROTON_ENABLE_WAYLAND" | "SDL_VIDEODRIVER" => Some(ExclusiveGroup::DisplayBackend),
-                "PROTON_NO_FSYNC" | "PROTON_NO_ESYNC" | "PROTON_USE_NTSYNC" => {
-                    Some(ExclusiveGroup::SyncPrimitive)
-                }
+                // `PROTON_NO_FSYNC=1` and `PROTON_NO_ESYNC=1` can coexist (wineserver sync fallback).
+                "PROTON_USE_NTSYNC" => Some(ExclusiveGroup::SyncPrimitive),
                 "DXVK_HDR" | "PROTON_ENABLE_HDR" | "PROTON_FORCE_HDR" => {
                     Some(ExclusiveGroup::HdrMode)
                 }
@@ -2766,7 +2851,7 @@ pub fn build_wizard_steps(
                 tradeoff: d.tradeoff,
                 source: "Stability Guide".into(),
                 category: SuggestionCategory::Troubleshoot,
-                exclusive_group: Some(ExclusiveGroup::SyncPrimitive),
+                exclusive_group: None,
                 goal_affinities: vec![GuideGoal::Troubleshoot],
                 customizable: false,
             });
@@ -3038,11 +3123,46 @@ pub fn parse_launch_tokens(raw: &str) -> Vec<LaunchToggle> {
                     split_at = i;
                 } else if w == "gamescope" {
                     i += 1;
-                    while i < words.len() && words[i] != "--" {
-                        i += 1;
-                    }
-                    if i < words.len() && words[i] == "--" {
-                        i += 1;
+                    let has_sep = words[i..].iter().any(|tok| tok == "--");
+                    if has_sep {
+                        while i < words.len() && words[i] != "--" {
+                            i += 1;
+                        }
+                        if i < words.len() && words[i] == "--" {
+                            i += 1;
+                        }
+                    } else {
+                        while i < words.len() {
+                            let opt = words[i].as_str();
+                            if !opt.starts_with('-') {
+                                break;
+                            }
+                            let takes_val = matches!(
+                                opt,
+                                "-W" | "-H"
+                                    | "-w"
+                                    | "-h"
+                                    | "-r"
+                                    | "-o"
+                                    | "-S"
+                                    | "-F"
+                                    | "-O"
+                                    | "--scaler"
+                                    | "--filter"
+                                    | "--fsr-sharpness"
+                                    | "--nis-sharpness"
+                                    | "--hdr-itm-target-nits"
+                                    | "--hdr-itm-sdr-nits"
+                                    | "--nested-width"
+                                    | "--nested-height"
+                                    | "--output-width"
+                                    | "--output-height"
+                                    | "--nested-refresh"
+                                    | "--framerate-limit"
+                                    | "--orientation"
+                            );
+                            i += if takes_val && i + 1 < words.len() { 2 } else { 1 };
+                        }
                     }
                     split_at = i;
                 } else {
@@ -3147,7 +3267,33 @@ pub fn parse_launch_tokens(raw: &str) -> Vec<LaunchToggle> {
     let mut j = 0;
     while j < post.len() {
         let w = &post[j];
-        let combined = if (w.starts_with('+') || w.starts_with('-'))
+        let is_known_bool = matches!(
+            w.to_ascii_lowercase().as_str(),
+            "-fullscreen"
+                | "-windowed"
+                | "-noborder"
+                | "-borderless"
+                | "-popupwindow"
+                | "-novid"
+                | "-dx11"
+                | "-dx12"
+                | "-d3d11"
+                | "-d3d12"
+                | "-vulkan"
+                | "-gl"
+                | "-opengl"
+                | "-nosplash"
+                | "-skipintro"
+                | "-console"
+                | "-dev"
+                | "-high"
+                | "-useallavailablecores"
+                | "-nolauncher"
+                | "--skip-launcher"
+                | "-nojoy"
+        );
+        let combined = if !is_known_bool
+            && (w.starts_with('+') || w.starts_with('-'))
             && j + 1 < post.len()
             && !post[j + 1].starts_with('-')
             && !post[j + 1].starts_with('+')
@@ -3194,17 +3340,51 @@ pub fn merge_toggles_preserving_disabled(raw: &str, previous: &[LaunchToggle]) -
     parsed
 }
 
-/// Quote a shell env token (`KEY=VAL`) if `VAL` contains spaces, semicolons, or commas with spaces
-/// and is not already wrapped in matching quotes.
+fn is_fully_outer_quoted(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if (first != '"' && first != '\'') || s.len() < 2 {
+        return false;
+    }
+    let mut esc = false;
+    let mut idx = first.len_utf8();
+    for c in chars {
+        let next_idx = idx + c.len_utf8();
+        if first == '"' && esc {
+            esc = false;
+            idx = next_idx;
+            continue;
+        }
+        if first == '"' && c == '\\' {
+            esc = true;
+            idx = next_idx;
+            continue;
+        }
+        if c == first {
+            return next_idx == s.len();
+        }
+        idx = next_idx;
+    }
+    false
+}
+
+/// Quote a shell env token (`KEY=VAL`) if `VAL` contains spaces, semicolons, or shell metacharacters
+/// and is not already wrapped in a single matching outer quote pair.
 fn quote_env_token_if_needed(raw: &str) -> String {
     let Some((k, v)) = raw.split_once('=') else {
         return raw.to_string();
     };
     let trimmed_v = v.trim();
-    let already_quoted = (trimmed_v.starts_with('"') && trimmed_v.ends_with('"') && trimmed_v.len() >= 2)
-        || (trimmed_v.starts_with('\'') && trimmed_v.ends_with('\'') && trimmed_v.len() >= 2);
-    if !already_quoted && trimmed_v.chars().any(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '$' | '(' | ')')) {
-        format!("{k}=\"{}\"", trimmed_v.replace('"', "\\\""))
+    let already_quoted = is_fully_outer_quoted(trimmed_v);
+    if !already_quoted
+        && trimmed_v
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '$' | '(' | ')'))
+    {
+        let escaped = trimmed_v.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("{k}=\"{escaped}\"")
     } else {
         raw.to_string()
     }
@@ -4591,7 +4771,7 @@ pub fn parse_umu_protonfixes_full(src: &str) -> (Vec<LaunchSuggestion>, Vec<Stri
                 tradeoff: d.tradeoff,
                 source: "umu-protonfixes".into(),
                 category: SuggestionCategory::Fix,
-                exclusive_group: Some(ExclusiveGroup::SyncPrimitive),
+                exclusive_group: None,
                 goal_affinities: vec![GuideGoal::Balanced, GuideGoal::Troubleshoot],
                 customizable: false,
             });
@@ -4607,7 +4787,7 @@ pub fn parse_umu_protonfixes_full(src: &str) -> (Vec<LaunchSuggestion>, Vec<Stri
                 tradeoff: d.tradeoff,
                 source: "umu-protonfixes".into(),
                 category: SuggestionCategory::Fix,
-                exclusive_group: Some(ExclusiveGroup::SyncPrimitive),
+                exclusive_group: None,
                 goal_affinities: vec![GuideGoal::Balanced, GuideGoal::Troubleshoot],
                 customizable: false,
             });
@@ -5515,7 +5695,7 @@ pub fn parse_lutris_installers_json(raw: &str) -> (Vec<LaunchSuggestion>, Vec<St
         let Some(ob) = rest.find('{') else { break };
         let Some(cb) = rest[ob..].find('}') else { break };
         let body = &rest[ob + 1..ob + cb];
-        for pair in body.split(',') {
+        for pair in split_json_top_level_commas(body) {
             if let Some((k, v)) = extract_first_json_kv(pair) {
                 let k_up = k.trim();
                 let v_tr = v.trim();
@@ -5585,7 +5765,7 @@ pub fn parse_lutris_installers_json(raw: &str) -> (Vec<LaunchSuggestion>, Vec<St
             tradeoff: d.tradeoff,
             source: "Lutris Notes".into(),
             category: SuggestionCategory::Troubleshoot,
-            exclusive_group: Some(ExclusiveGroup::SyncPrimitive),
+            exclusive_group: None,
             goal_affinities: vec![GuideGoal::Troubleshoot],
             customizable: false,
         });
@@ -5597,7 +5777,10 @@ pub fn parse_lutris_installers_json(raw: &str) -> (Vec<LaunchSuggestion>, Vec<St
     while let Some(idx) = raw[pos..].find("\"name\":\"winetricks\"") {
         let abs = pos + idx;
         pos = abs + 19;
-        let window_start = abs.saturating_sub(140);
+        let mut window_start = abs.saturating_sub(140);
+        while window_start < abs && !raw.is_char_boundary(window_start) {
+            window_start += 1;
+        }
         let window = &raw[window_start..abs];
         if let Some(app) = extract_json_string(window, "\"app\"") {
             for v in app.split_whitespace() {

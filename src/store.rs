@@ -389,7 +389,16 @@ pub fn prefetch_store_images_parallel(jobs: &[(u32, &str, String)]) {
             continue;
         }
         if !expected.iter().any(|p| p == &path) {
-            cfg.push_str(&format!("url = \"{url}\"\noutput = \"{}\"\n", path.display()));
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                continue;
+            }
+            let (Some(esc_url), Some(esc_out)) = (
+                crate::steam::curl_config_escape(url),
+                crate::steam::curl_config_escape(&path.to_string_lossy()),
+            ) else {
+                continue;
+            };
+            cfg.push_str(&format!("url = \"{esc_url}\"\noutput = \"{esc_out}\"\n"));
             expected.push(path);
         }
     }
@@ -400,6 +409,12 @@ pub fn prefetch_store_images_parallel(jobs: &[(u32, &str, String)]) {
     if let Ok(mut child) = Command::new("curl")
         .args([
             "-fsSL",
+            "--proto",
+            "=https,http",
+            "--proto-redir",
+            "=https,http",
+            "--max-filesize",
+            "16777216",
             "--parallel",
             "--parallel-max",
             "8",
@@ -1197,6 +1212,10 @@ fn fetch_historical_low_usd(appid: u32) -> Option<f32> {
         write_neg();
         return None;
     };
+    if game_id.is_empty() || !game_id.bytes().all(|b| b.is_ascii_digit()) {
+        write_neg();
+        return None;
+    }
 
     let game_url = format!("https://www.cheapshark.com/api/1.0/games?id={game_id}");
     let Ok(out2) = Command::new("curl")

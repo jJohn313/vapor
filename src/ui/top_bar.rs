@@ -15,12 +15,21 @@ pub fn top_strip(s: &AppState) -> Option<El> {
     let mut bar = col().key("global-top-strip").w_full().gap(6.0);
 
     if let Some(job) = s.download_queue.front() {
-        let pct = job.progress();
+        let manifest_prog = (s.workshop_sync_appid == Some(job.appid))
+            .then_some(s.workshop_sync_manifests)
+            .flatten()
+            .filter(|(_, tot)| *tot > 0);
+        let pct = match manifest_prog {
+            Some((done, tot)) => (done as f32 / tot as f32).clamp(0.0, 1.0),
+            None => job.progress(),
+        };
         let queued_after = s.download_queue.len().saturating_sub(1);
         let paused = s.downloads_paused;
 
         let (state_word, state_color, state_bg) = if paused {
             ("PAUSED", palette::UPDATE_AMBER, palette::UPDATE_AMBER_BG)
+        } else if manifest_prog.is_some() {
+            ("MANIFESTS", gp.primary, gp.accent_soft)
         } else if job.is_move {
             ("MOVING", palette::UPDATE_AMBER, palette::UPDATE_AMBER_BG)
         } else if job.is_verify {
@@ -31,12 +40,20 @@ pub fn top_strip(s: &AppState) -> Option<El> {
             ("UPDATING", gp.primary, gp.accent_soft)
         };
 
-        let pct_label = if job.total_mb > 0.0 || job.pct_override.is_some() {
+        let pct_label = if manifest_prog.is_some() || job.total_mb > 0.0 || job.pct_override.is_some() {
             format!("{:>4.1}%", pct * 100.0)
         } else {
             "…".to_string()
         };
-        let speed_label = if paused {
+        let speed_label = if let Some((done, tot)) = manifest_prog {
+            if paused {
+                format!("{done} / {tot} manifests  ·  Paused")
+            } else if job.speed_mb_s > 0.05 {
+                format!("{done} / {tot} manifests  ·  {:.1} MB/s", job.speed_mb_s)
+            } else {
+                format!("{done} / {tot} manifests")
+            }
+        } else if paused {
             format!(
                 "{:.0} / {:.0} MB  ·  Paused",
                 job.downloaded_mb.min(job.total_mb),
