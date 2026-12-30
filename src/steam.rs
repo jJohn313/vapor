@@ -5429,6 +5429,13 @@ pub(crate) fn find_proton_binary(runtime: &str) -> Option<PathBuf> {
     None
 }
 
+/// Detect a .NET apphost executable (often ~70–100 KB) by checking for a sibling `<exe>.runtimeconfig.json`.
+fn is_dotnet_apphost_elf(path: &Path) -> bool {
+    let mut rc = path.as_os_str().to_os_string();
+    rc.push(".runtimeconfig.json");
+    Path::new(&rc).is_file()
+}
+
 /// Locate the primary game binary in `install_path`, explicitly skipping anti-cheat bootstrappers
 /// (`start_protected_game.exe`, `easyanticheat*`, `battleye*`) and utility binaries so single-player
 /// shim launches target the actual game executable directly.
@@ -5476,6 +5483,8 @@ fn find_primary_executable(install_path: &Path, prefer_elf: bool) -> Option<(Pat
                 || low.contains("dxsetup")
                 || low.contains("easyanticheat")
                 || low.contains("battleye")
+                || low == "createdump"
+                || low == "dotnet"
                 || low == "start_protected_game.exe"
                 || low.ends_with("_be.exe")
                 || low.ends_with("-eac.exe")
@@ -5488,7 +5497,7 @@ fn find_primary_executable(install_path: &Path, prefer_elf: bool) -> Option<(Pat
                     best_exe = Some((p, sz));
                 }
             } else if (low.ends_with(".x86_64") || low.ends_with(".x86") || !low.contains('.'))
-                && sz > 100_000
+                && (sz > 100_000 || is_dotnet_apphost_elf(&p))
                 && is_elf_binary(&p)
             {
                 if best_elf.as_ref().map(|(_, s)| sz > *s).unwrap_or(true) {
@@ -5506,6 +5515,37 @@ fn find_primary_executable(install_path: &Path, prefer_elf: bool) -> Option<(Pat
         best_exe
             .map(|(p, _)| (p, false))
             .or_else(|| best_elf.map(|(p, _)| (p, true)))
+    }
+}
+
+#[cfg(test)]
+mod primary_executable_tests {
+    use super::*;
+
+    fn write_fake_elf(path: &Path, size: usize) {
+        let mut buf = vec![0u8; size];
+        buf[..4].copy_from_slice(b"\x7fELF");
+        fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn prefers_small_dotnet_apphost_over_createdump() {
+        let dir = std::env::temp_dir().join(format!("vapor_apphost_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        write_fake_elf(&dir.join("createdump"), 148_800);
+        write_fake_elf(&dir.join("Waylith.CrashHandler"), 200_000);
+        write_fake_elf(&dir.join("RimWorld"), 92_920);
+        fs::write(dir.join("RimWorld.runtimeconfig.json"), "{}").unwrap();
+
+        let found = find_primary_executable(&dir, true);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            found.map(|(p, is_elf)| (p.file_name().unwrap().to_string_lossy().into_owned(), is_elf)),
+            Some(("RimWorld".to_string(), true))
+        );
     }
 }
 
@@ -5656,12 +5696,19 @@ pub fn list_game_executables(install_path: &Path) -> Vec<String> {
                 }
                 continue;
             }
-            if low.contains("unins") || low.contains("crash") || low.contains("vcredist") {
+            if low.contains("unins")
+                || low.contains("crash")
+                || low.contains("vcredist")
+                || low == "createdump"
+                || low == "dotnet"
+            {
                 continue;
             }
             let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
             let is_bin = low.ends_with(".exe")
-                || ((low.ends_with(".x86_64") || !low.contains('.')) && sz > 100_000 && is_elf_binary(&p));
+                || ((low.ends_with(".x86_64") || !low.contains('.'))
+                    && (sz > 100_000 || is_dotnet_apphost_elf(&p))
+                    && is_elf_binary(&p));
             if is_bin {
                 if let Ok(rel) = p.strip_prefix(install_path) {
                     found.push((rel.to_string_lossy().into_owned(), sz));
