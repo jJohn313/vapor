@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "generated_at": "2026-12-23T21:56:44Z",
+  "generated_at": "2026-12-28T12:46:35Z",
   "sources": [
     "nexus_graphql_v2",
     "vortex_games",
@@ -101,8 +101,7 @@
     "1716740": {
       "name": "Starfield",
       "mod_roots": [
-        "Data",
-        "."
+        "Data"
       ],
       "protected_loaders": [
         "sfse_loader.exe",
@@ -255,7 +254,6 @@
         "jsondotnet",
         "monstrum",
         "valheim bepinex",
-        "warfare",
         "yamldotnet"
       ]
     },
