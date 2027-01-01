@@ -334,6 +334,7 @@ fn main() {
                     owner_account: None,
                     is_alt_account: false,
                     dispatched: true,
+                    dispatched_gen: 0,
                     prev_bytes: 0,
                     prev_poll_t: 0.0,
                     saw_active_bytes: true,

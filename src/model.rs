@@ -69,7 +69,7 @@ use crate::steam::{
     load_owned_games_for_account, load_owned_package_appids, load_primary_steamid64,
     load_steam_accounts, load_steam_shortcuts_vdf, load_user_overrides,
     log_indicates_shim_drm_failure, manifest_needs_update, measure_game_linux_disk_bloat, open_path_or_url,
-    path_mtime_secs, current_download_cmd_gen, next_download_cmd_gen, pause_or_stop_and_maybe_dispatch_next, pause_or_stop_download_on_steam_ex, pick_executable_dialog, parse_latest_verify_result,
+    path_mtime_secs, current_download_cmd_gen, drain_aborted_dispatch_gens, next_download_cmd_gen, pause_or_stop_and_maybe_dispatch_next, pause_or_stop_download_on_steam_ex, pick_executable_dialog, parse_latest_verify_result,
     poll_live_download_telemetry,
     query_gpu_vram_mb, read_cached_drm_meta, read_config_key, read_disabled_dlcs_for_app,
     read_game_crash_log_tail, read_manifest_name, running_steam_is_offline, save_binary_inspect_cache, save_config_keys,
@@ -389,6 +389,7 @@ pub struct DownloadJob {
     pub owner_account: Option<(String, u64)>,
     pub is_alt_account: bool,
     pub dispatched: bool,
+    pub dispatched_gen: u64,
     pub prev_bytes: u64,
     pub prev_poll_t: f64,
     pub saw_active_bytes: bool,
@@ -3648,6 +3649,7 @@ impl AppState {
             owner_account: None,
             is_alt_account: false,
             dispatched: is_front && !self.downloads_paused,
+            dispatched_gen: 0,
             prev_bytes: 0,
             prev_poll_t: self.last_poll_t,
             saw_active_bytes: false,
@@ -3791,6 +3793,7 @@ impl AppState {
                 owner_account: None,
                 is_alt_account: false,
                 dispatched: true,
+                dispatched_gen: 0,
                 prev_bytes: 0,
                 prev_poll_t: self.last_poll_t,
                 saw_active_bytes: false,
@@ -3897,6 +3900,7 @@ impl AppState {
             owner_account: owner_account.clone(),
             is_alt_account,
             dispatched: is_front && !self.downloads_paused,
+            dispatched_gen: 0,
             prev_bytes: 0,
             prev_poll_t: self.last_poll_t,
             saw_active_bytes: false,
@@ -3905,6 +3909,9 @@ impl AppState {
         });
         if is_front && !self.downloads_paused && !cfg!(test) {
             let cmd_gen = next_download_cmd_gen();
+            if let Some(front) = self.download_queue.front_mut() {
+                front.dispatched_gen = cmd_gen;
+            }
             dispatch_real_download_gen(appid, is_install, target_library, owner_account, cmd_gen);
         }
         let pos = self.download_queue.len() - 1;
@@ -3962,6 +3969,7 @@ impl AppState {
             if self.downloads_paused {
                 if !front.is_move {
                     front.dispatched = false;
+                    front.dispatched_gen = 0;
                     if !cfg!(test) {
                         pause_or_stop_download_on_steam_ex(front.appid, false, front.is_verify, None, cmd_gen);
                     }
@@ -3975,12 +3983,14 @@ impl AppState {
                 ) {
                     FrontDispatch::Verify => {
                         front.dispatched = true;
+                        front.dispatched_gen = cmd_gen;
                         if !cfg!(test) {
                             dispatch_verify_game_files(front.appid);
                         }
                     }
                     FrontDispatch::Download => {
                         front.dispatched = true;
+                        front.dispatched_gen = cmd_gen;
                         if !cfg!(test) {
                             dispatch_real_download_gen(
                                 front.appid,
@@ -4061,10 +4071,12 @@ impl AppState {
                         ) {
                             FrontDispatch::Verify => {
                                 next.dispatched = true;
+                                next.dispatched_gen = cmd_gen;
                                 NextQueueDispatch::Verify(next.appid)
                             }
                             FrontDispatch::Download => {
                                 next.dispatched = true;
+                                next.dispatched_gen = cmd_gen;
                                 NextQueueDispatch::Download {
                                     appid: next.appid,
                                     is_install: next.is_install,
@@ -8045,6 +8057,7 @@ impl AppState {
                             owner_account: None,
                             is_alt_account: false,
                             dispatched: true,
+                            dispatched_gen: 0,
                             prev_bytes: 0,
                             prev_poll_t: self.last_poll_t,
                             saw_active_bytes: false,
@@ -8152,11 +8165,13 @@ impl AppState {
                         ) {
                             FrontDispatch::Verify => {
                                 next.dispatched = true;
+                                next.dispatched_gen = 0;
                                 dispatch_verify_game_files(next.appid);
                             }
                             FrontDispatch::Download => {
                                 next.dispatched = true;
                                 let cmd_gen = next_download_cmd_gen();
+                                next.dispatched_gen = cmd_gen;
                                 dispatch_real_download_gen(
                                     next.appid,
                                     next.is_install,
@@ -8717,6 +8732,18 @@ impl AppState {
         }
 
         if !cfg!(test) {
+            let aborted_gens = drain_aborted_dispatch_gens();
+            if !aborted_gens.is_empty() {
+                for job in &mut self.download_queue {
+                    if job.dispatched
+                        && job.dispatched_gen != 0
+                        && aborted_gens.contains(&job.dispatched_gen)
+                    {
+                        job.dispatched = false;
+                        job.dispatched_gen = 0;
+                    }
+                }
+            }
             if let Some(front) = self.download_queue.front_mut() {
                 match classify_front_dispatch(
                     self.downloads_paused,
@@ -8726,11 +8753,13 @@ impl AppState {
                 ) {
                     FrontDispatch::Verify => {
                         front.dispatched = true;
+                        front.dispatched_gen = 0;
                         dispatch_verify_game_files(front.appid);
                     }
                     FrontDispatch::Download => {
                         front.dispatched = true;
                         let cmd_gen = next_download_cmd_gen();
+                        front.dispatched_gen = cmd_gen;
                         dispatch_real_download_gen(
                             front.appid,
                             front.is_install,

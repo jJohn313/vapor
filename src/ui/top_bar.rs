@@ -125,7 +125,8 @@ pub fn top_strip(s: &AppState) -> Option<El> {
                 text(job.title.clone())
                     .font(typo::ROW_TITLE_ACTIVE)
                     .color(palette::TEXT)
-                    .truncate(),
+                    .truncate()
+                    .min_w(80.0),
             )
             .child(
                 el().key("dl-track")
@@ -144,7 +145,12 @@ pub fn top_strip(s: &AppState) -> Option<El> {
                     ),
             )
             .child(text(pct_label).font(typo::BADGE).color(state_color))
-            .child(text(speed_label).font(typo::MONO_SM).color(palette::TEXT_SECONDARY))
+            .child(
+                text(speed_label)
+                    .font(typo::MONO_SM)
+                    .color(palette::TEXT_SECONDARY)
+                    .truncate(),
+            )
             .child(spacer());
 
         if queued_after > 0 {
@@ -183,7 +189,8 @@ pub fn top_strip(s: &AppState) -> Option<El> {
                     .child(
                         text(region_lbl)
                             .font(typo::MONO_SM)
-                            .color(palette::TEXT_SECONDARY),
+                            .color(palette::TEXT_SECONDARY)
+                            .truncate(),
                     ),
             )
             .child(
@@ -240,7 +247,13 @@ pub fn top_strip(s: &AppState) -> Option<El> {
             .backdrop_blur(16.0)
             .child(svg(&icons::DOT, 10.0, palette::PLAYABLE_GREEN))
             .child(text("ACTIVE").font(typo::BADGE).color(palette::PLAYABLE_GREEN))
-            .child(text(sess.title.clone()).font(typo::ROW_TITLE_ACTIVE).color(palette::TEXT))
+            .child(
+                text(sess.title.clone())
+                    .font(typo::ROW_TITLE_ACTIVE)
+                    .color(palette::TEXT)
+                    .truncate()
+                    .min_w(80.0),
+            )
             .child(
                 text(if sess.vram_mb > 0 {
                     format!(
@@ -258,6 +271,7 @@ pub fn top_strip(s: &AppState) -> Option<El> {
                     )
                 })
                 .font(typo::MONO_SM)
+                .truncate()
                 .color(palette::TEXT_SECONDARY),
             )
             .child(spacer())

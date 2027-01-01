@@ -1039,6 +1039,7 @@ fn deploy_staged_files(pkg_dir: &Path, install_path: &Path, files: &[String]) ->
     let files_root = pkg_dir.join("files");
     for rel in files {
         if !is_safe_rel_path(rel) {
+            eprintln!("vapor: warning: skipping unsafe staged mod path during deploy: {rel:?}");
             continue;
         }
         let src = files_root.join(rel);
@@ -1057,6 +1058,7 @@ fn undeploy_staged_files(install_path: &Path, files: &[String]) {
     let mut prune_dirs: HashSet<PathBuf> = HashSet::new();
     for rel in files {
         if !is_safe_rel_path(rel) {
+            eprintln!("vapor: warning: skipping unsafe staged mod path during undeploy: {rel:?}");
             continue;
         }
         let dst = install_path.join(rel);

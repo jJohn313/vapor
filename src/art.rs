@@ -183,7 +183,7 @@ pub struct DecodedArtData {
 
 /// Check if `hero_1280.jpg` fast disk cache already exists for `appid`.
 pub fn has_fast_hero_cache(appid: u32) -> bool {
-    fast_hero_cache_path(appid).is_some_and(|p| p.is_file())
+    fast_hero_cache_path(appid).is_file()
 }
 
 /// Persist the already-resized `BANNER_W x BANNER_H` RGBA buffer as a fast ~80KB JPEG
@@ -192,9 +192,7 @@ pub fn write_fast_hero_cache(appid: u32, banner_rgba: &[u8]) {
     if banner_rgba.len() != (BANNER_W * BANNER_H * 4) as usize {
         return;
     }
-    let Some(fp) = fast_hero_cache_path(appid) else {
-        return;
-    };
+    let fp = fast_hero_cache_path(appid);
     if fp.is_file() {
         return;
     }
@@ -248,24 +246,23 @@ pub fn decode_game_art_raw(
     }
 }
 
+const HERO_CANDIDATES: &[&str] = &[
+    "sgdb_hero.png",
+    "sgdb_hero.jpg",
+    "sgdb_hero.webp",
+    "library_hero_2x.jpg",
+    "library_hero.jpg",
+    "library_header.jpg",
+    "header.jpg",
+];
+
 /// Pre-warm `hero_1280.jpg` on disk for an installed game if a large uncached source exists.
 /// Returns `true` if a new thumbnail was generated (so caller can `malloc_trim`).
 pub fn warm_fast_hero_cache_if_needed(appid: u32) -> bool {
     if has_fast_hero_cache(appid) {
         return false;
     }
-    let Some(path) = find_in_librarycache(
-        appid,
-        &[
-            "sgdb_hero.png",
-            "sgdb_hero.jpg",
-            "sgdb_hero.webp",
-            "library_hero_2x.jpg",
-            "library_hero.jpg",
-            "library_header.jpg",
-            "header.jpg",
-        ],
-    ) else {
+    let Some(path) = find_in_librarycache(appid, HERO_CANDIDATES) else {
         return false;
     };
     let Ok(img) = image::open(&path) else {
@@ -303,13 +300,11 @@ pub fn load_game_art_into(
     (has_logo, art.palette)
 }
 
-fn fast_hero_cache_path(appid: u32) -> Option<PathBuf> {
-    Some(
-        crate::steam::app_cache_dir()
-            .join("art")
-            .join(appid.to_string())
-            .join("hero_1280.jpg"),
-    )
+fn fast_hero_cache_path(appid: u32) -> PathBuf {
+    crate::steam::app_cache_dir()
+        .join("art")
+        .join(appid.to_string())
+        .join("hero_1280.jpg")
 }
 
 pub fn find_in_librarycache(appid: u32, filenames: &[&str]) -> Option<PathBuf> {
@@ -374,42 +369,10 @@ fn try_decode_steam_hero_raw(
     fallback_colors: [[u8; 3]; 3],
 ) -> Option<(Vec<u8>, GamePalette, bool)> {
     let fast_path = fast_hero_cache_path(appid);
-    let (path, from_fast_cache) = if let Some(ref fp) = fast_path {
-        if fp.is_file() {
-            (fp.clone(), true)
-        } else {
-            (
-                find_in_librarycache(
-                    appid,
-                    &[
-                        "sgdb_hero.png",
-                        "sgdb_hero.jpg",
-                        "sgdb_hero.webp",
-                        "library_hero_2x.jpg",
-                        "library_hero.jpg",
-                        "library_header.jpg",
-                        "header.jpg",
-                    ],
-                )?,
-                false,
-            )
-        }
+    let (path, from_fast_cache) = if fast_path.is_file() {
+        (fast_path, true)
     } else {
-        (
-            find_in_librarycache(
-                appid,
-                &[
-                    "sgdb_hero.png",
-                    "sgdb_hero.jpg",
-                    "sgdb_hero.webp",
-                    "library_hero_2x.jpg",
-                    "library_hero.jpg",
-                    "library_header.jpg",
-                    "header.jpg",
-                ],
-            )?,
-            false,
-        )
+        (find_in_librarycache(appid, HERO_CANDIDATES)?, false)
     };
 
     let img = image::open(&path).ok()?;
@@ -516,9 +479,9 @@ pub fn prefetch_achievement_icons_parallel(appid: u32, items: &[(String, String,
         .args([
             "-fsSL",
             "--proto",
-            "=https,http",
+            "=https",
             "--proto-redir",
-            "=https,http",
+            "=https",
             "--max-filesize",
             "16777216",
             "--parallel",
@@ -612,33 +575,53 @@ pub fn load_cached_achievement_icon(appid: u32, internal_name: &str, unlocked: b
     Some(p)
 }
 
-fn load_transparent_logo_raw(path: &Path) -> Option<Vec<u8>> {
-    let img = image::open(path).ok()?;
+/// Contain-fit an image onto a fixed-size `canvas_w x canvas_h` RGBA canvas so Rune reuses
+/// one atlas slot without cropping or leaking pages.
+fn contain_fit_blit(
+    img: image::DynamicImage,
+    canvas_w: u32,
+    canvas_h: u32,
+    bg: Option<[u8; 4]>,
+    center_x: bool,
+    cap_scale_at_1: bool,
+) -> Option<Vec<u8>> {
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
         return None;
     }
-    let resized = if w > LOGO_W || h > LOGO_H {
-        img.resize(LOGO_W, LOGO_H, image::imageops::FilterType::Triangle)
+    let mut scale = (canvas_w as f32 / w as f32).min(canvas_h as f32 / h as f32);
+    if cap_scale_at_1 {
+        scale = scale.min(1.0);
+    }
+    let tw = ((w as f32 * scale).round() as u32).clamp(1, canvas_w);
+    let th = ((h as f32 * scale).round() as u32).clamp(1, canvas_h);
+    let resized = if (w, h) == (tw, th) {
+        img.to_rgba8()
     } else {
-        img
+        img.resize_exact(tw, th, image::imageops::FilterType::Triangle)
+            .to_rgba8()
     };
-    let rgba = resized.to_rgba8();
-    let (rw, rh) = (rgba.width(), rgba.height());
-    // Blit left-bottom-centered into fixed LOGO_W x LOGO_H transparent canvas so Rune reuses 1 atlas slot
-    let mut canvas = vec![0u8; (LOGO_W * LOGO_H * 4) as usize];
-    let ox = 0usize; // left-aligned like Steam hero titles
-    let oy = (LOGO_H.saturating_sub(rh) / 2) as usize;
-    let src = rgba.as_raw();
-    let copy_w = rw.min(LOGO_W) as usize;
-    let copy_h = rh.min(LOGO_H) as usize;
-    for y in 0..copy_h {
-        let dst_off = ((oy + y) * LOGO_W as usize + ox) * 4;
-        let src_off = y * rw as usize * 4;
-        canvas[dst_off..dst_off + copy_w * 4]
-            .copy_from_slice(&src[src_off..src_off + copy_w * 4]);
+    let mut canvas = vec![0u8; (canvas_w * canvas_h * 4) as usize];
+    if let Some(fill) = bg {
+        for p in canvas.chunks_exact_mut(4) {
+            p.copy_from_slice(&fill);
+        }
+    }
+    let ox = if center_x { (canvas_w - tw) / 2 } else { 0 };
+    let oy = (canvas_h - th) / 2;
+    let src = resized.as_raw();
+    let row_bytes = (tw * 4) as usize;
+    for y in 0..th {
+        let src_off = (y * tw * 4) as usize;
+        let dst_off = (((oy + y) * canvas_w + ox) * 4) as usize;
+        canvas[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
     }
     Some(canvas)
+}
+
+fn load_transparent_logo_raw(path: &Path) -> Option<Vec<u8>> {
+    let img = image::open(path).ok()?;
+    contain_fit_blit(img, LOGO_W, LOGO_H, None, false, true)
 }
 
 /// Matugen-inspired multi-hue extractor operating directly on an already-sized `RgbaImage`
@@ -933,25 +916,24 @@ pub fn decode_store_hero_bytes(
     let palette = extract_matugen_palette_rgba(&rgba, fallback_colors);
     let fade_x = 136u32;
     let fade_b = 32u32;
+    // Hoist per-axis feather weights into 1D LUTs (~1.7k ops -> ~168 cos() calls vs ~530k/hero).
+    let mut ax_lut = [1.0f32; BANNER_W as usize];
+    for x in 0..fade_x.min(BANNER_W) {
+        let t = x as f32 / fade_x as f32;
+        let w = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
+        ax_lut[x as usize] = w;
+        ax_lut[(BANNER_W - 1 - x) as usize] = w;
+    }
+    let mut ay_lut = [1.0f32; BANNER_H as usize];
+    for y in (BANNER_H.saturating_sub(fade_b))..BANNER_H {
+        let t = (BANNER_H - 1 - y) as f32 / fade_b as f32;
+        ay_lut[y as usize] = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
+    }
     let raw = rgba.as_mut();
     for y in 0..BANNER_H {
-        let ay = if y >= BANNER_H - fade_b {
-            let t = (BANNER_H - 1 - y) as f32 / fade_b as f32;
-            0.5 - 0.5 * (t * std::f32::consts::PI).cos()
-        } else {
-            1.0
-        };
+        let ay = ay_lut[y as usize];
         for x in 0..BANNER_W {
-            let ax = if x < fade_x {
-                let t = x as f32 / fade_x as f32;
-                0.5 - 0.5 * (t * std::f32::consts::PI).cos()
-            } else if x >= BANNER_W - fade_x {
-                let t = (BANNER_W - 1 - x) as f32 / fade_x as f32;
-                0.5 - 0.5 * (t * std::f32::consts::PI).cos()
-            } else {
-                1.0
-            };
-            let alpha = ax * ay;
+            let alpha = ax_lut[x as usize] * ay;
             if alpha < 0.999 {
                 let idx = ((y * BANNER_W + x) * 4 + 3) as usize;
                 raw[idx] = ((raw[idx] as f32) * alpha).round() as u8;
@@ -964,26 +946,7 @@ pub fn decode_store_hero_bytes(
 /// Decode transparent Store logo bytes centered onto fixed `LOGO_W x LOGO_H` transparent RGBA canvas.
 pub fn decode_store_logo_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     let img = image::load_from_memory(bytes).ok()?;
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let scale = (LOGO_W as f32 / w as f32).min(LOGO_H as f32 / h as f32).min(1.0);
-    let tw = ((w as f32 * scale).round() as u32).clamp(1, LOGO_W);
-    let th = ((h as f32 * scale).round() as u32).clamp(1, LOGO_H);
-    let resized = img
-        .resize_exact(tw, th, image::imageops::FilterType::Triangle)
-        .to_rgba8();
-    let mut canvas = vec![0u8; (LOGO_W * LOGO_H * 4) as usize];
-    let ox = 0u32; // Left-aligned logo sits cleanly above left typographic block
-    let oy = (LOGO_H - th) / 2;
-    for y in 0..th {
-        let src_off = (y * tw * 4) as usize;
-        let dst_off = (((oy + y) * LOGO_W + ox) * 4) as usize;
-        let row_bytes = (tw * 4) as usize;
-        canvas[dst_off..dst_off + row_bytes].copy_from_slice(&resized.as_raw()[src_off..src_off + row_bytes]);
-    }
-    Some(canvas)
+    contain_fit_blit(img, LOGO_W, LOGO_H, None, false, true)
 }
 
 /// Decode Store 2:3 vertical plate bytes fitting cleanly inside `PLATE_W x PLATE_H` (300x450)
@@ -1003,29 +966,7 @@ pub fn decode_store_plate_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
         let sized = img.resize_to_fill(PLATE_W, PLATE_H, image::imageops::FilterType::Triangle);
         return Some(sized.to_rgba8().into_raw());
     }
-    let scale = (PLATE_W as f32 / w as f32).min(PLATE_H as f32 / h as f32);
-    let tw = ((w as f32 * scale).round() as u32).clamp(1, PLATE_W);
-    let th = ((h as f32 * scale).round() as u32).clamp(1, PLATE_H);
-    let resized = img
-        .resize_exact(tw, th, image::imageops::FilterType::Triangle)
-        .to_rgba8();
-    let mut canvas = vec![0u8; (PLATE_W * PLATE_H * 4) as usize];
-    for p in canvas.chunks_exact_mut(4) {
-        p[0] = 14;
-        p[1] = 17;
-        p[2] = 24;
-        p[3] = 255;
-    }
-    let ox = (PLATE_W - tw) / 2;
-    let oy = (PLATE_H - th) / 2;
-    for y in 0..th {
-        let src_off = (y * tw * 4) as usize;
-        let dst_off = (((oy + y) * PLATE_W + ox) * 4) as usize;
-        let row_bytes = (tw * 4) as usize;
-        canvas[dst_off..dst_off + row_bytes]
-            .copy_from_slice(&resized.as_raw()[src_off..src_off + row_bytes]);
-    }
-    Some(canvas)
+    contain_fit_blit(img, PLATE_W, PLATE_H, Some([14, 17, 24, 255]), true, false)
 }
 
 /// Decode Store 16:9 screenshot bytes fitting completely inside `MEDIA_W x MEDIA_H` (480x270) without cropping.
@@ -1046,67 +987,21 @@ pub fn decode_store_media_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
 /// RGBA canvas preserving aspect ratio so Rune's `ImageAtlas` reuses one slot without leaking pages.
 pub fn decode_store_full_media_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let img = image::load_from_memory(bytes).ok()?;
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let scale = (FULL_MEDIA_W as f32 / w as f32)
-        .min(FULL_MEDIA_H as f32 / h as f32)
-        .min(1.0);
-    let tw = ((w as f32 * scale).round() as u32).clamp(1, FULL_MEDIA_W);
-    let th = ((h as f32 * scale).round() as u32).clamp(1, FULL_MEDIA_H);
-    let resized = img
-        .resize_exact(tw, th, image::imageops::FilterType::Triangle)
-        .to_rgba8();
-    let mut canvas = vec![0u8; (FULL_MEDIA_W * FULL_MEDIA_H * 4) as usize];
-    for p in canvas.chunks_exact_mut(4) {
-        p[0] = 12;
-        p[1] = 15;
-        p[2] = 22;
-        p[3] = 255;
-    }
-    let ox = (FULL_MEDIA_W - tw) / 2;
-    let oy = (FULL_MEDIA_H - th) / 2;
-    let src_raw = resized.into_raw();
-    for y in 0..th {
-        let src_off = (y * tw * 4) as usize;
-        let dst_off = (((oy + y) * FULL_MEDIA_W + ox) * 4) as usize;
-        let row_bytes = (tw * 4) as usize;
-        canvas[dst_off..dst_off + row_bytes].copy_from_slice(&src_raw[src_off..src_off + row_bytes]);
-    }
+    let canvas = contain_fit_blit(
+        img,
+        FULL_MEDIA_W,
+        FULL_MEDIA_H,
+        Some([12, 15, 22, 255]),
+        true,
+        true,
+    )?;
     Some((FULL_MEDIA_W, FULL_MEDIA_H, canvas))
 }
 
 /// Decode small Wishlist/Search row capsule thumbnail into exact `THUMB_W x THUMB_H` (216x100) RGBA.
 pub fn decode_store_thumb_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     let img = image::load_from_memory(bytes).ok()?;
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let scale = (THUMB_W as f32 / w as f32).min(THUMB_H as f32 / h as f32);
-    let tw = ((w as f32 * scale).round() as u32).clamp(1, THUMB_W);
-    let th = ((h as f32 * scale).round() as u32).clamp(1, THUMB_H);
-    let resized = img
-        .resize_exact(tw, th, image::imageops::FilterType::Triangle)
-        .to_rgba8();
-    let mut canvas = vec![0u8; (THUMB_W * THUMB_H * 4) as usize];
-    for p in canvas.chunks_exact_mut(4) {
-        p[0] = 12;
-        p[1] = 15;
-        p[2] = 22;
-        p[3] = 255;
-    }
-    let ox = (THUMB_W - tw) / 2;
-    let oy = (THUMB_H - th) / 2;
-    for y in 0..th {
-        let src_off = (y * tw * 4) as usize;
-        let dst_off = (((oy + y) * THUMB_W + ox) * 4) as usize;
-        let row_bytes = (tw * 4) as usize;
-        canvas[dst_off..dst_off + row_bytes]
-            .copy_from_slice(&resized.as_raw()[src_off..src_off + row_bytes]);
-    }
-    Some(canvas)
+    contain_fit_blit(img, THUMB_W, THUMB_H, Some([12, 15, 22, 255]), true, false)
 }
 
 /// Dark atmospheric placeholder for fixed-size Store `Pixels` slots while artwork streams in.

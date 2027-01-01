@@ -280,7 +280,12 @@ fn save_binary_cache(key: &str, sig: &LocalBinarySignals) {
         lines.drain(0..drop_n);
     }
     let _ = fs::create_dir_all(app_config_dir());
-    let _ = fs::write(path, lines.join("\n"));
+    let _ = fs::write(&path, lines.join("\n"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
 }
 
 fn collect_candidate_exes(install_dir: &Path) -> Vec<(PathBuf, u64, u64)> {
@@ -322,7 +327,10 @@ fn collect_candidate_exes(install_dir: &Path) -> Vec<(PathBuf, u64, u64)> {
             if !name.ends_with(".exe") || skip_names.iter().any(|s| name.contains(s)) {
                 continue;
             }
-            if let Ok(meta) = entry.metadata() {
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
                 let mtime = meta
                     .modified()
                     .ok()
@@ -498,7 +506,13 @@ fn parse_json_string_field(json: &str, key: &str) -> Option<String> {
 
 pub fn parse_pcgw_cargo_json(json: &str) -> PcgwCapabilities {
     let mut caps = PcgwCapabilities::default();
-    if let Some(hdr_raw) = parse_json_string_field(json, "\"HDR\":") {
+    // Scope matches to the first `"title":{...}` object when present so unrelated fields
+    // elsewhere in the response cannot spoof HDR / Steam Input metadata.
+    let scope = json
+        .find("\"title\":")
+        .map(|i| &json[i..])
+        .unwrap_or(json);
+    if let Some(hdr_raw) = parse_json_string_field(scope, "\"HDR\":") {
         let low = hdr_raw.trim().to_ascii_lowercase();
         caps.video_hdr = match low.as_str() {
             "true" | "yes" | "limited" | "native" => Some(true),
@@ -506,8 +520,8 @@ pub fn parse_pcgw_cargo_json(json: &str) -> PcgwCapabilities {
             _ => None,
         };
     }
-    if let Some(si) = parse_json_string_field(json, "\"Steam Input\":")
-        .or_else(|| parse_json_string_field(json, "\"Steam_Input\":"))
+    if let Some(si) = parse_json_string_field(scope, "\"Steam Input\":")
+        .or_else(|| parse_json_string_field(scope, "\"Steam_Input\":"))
     {
         let trimmed = si.trim();
         if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("null") {
@@ -570,7 +584,12 @@ fn save_pcgw_cargo_cache(appid: u32, caps: &PcgwCapabilities) {
     let si = caps.steam_input.as_deref().unwrap_or("").replace('\t', " ");
     lines.push(format!("{appid}\t{}\t{hdr_code}\t{si}", now_unix_secs()));
     let _ = fs::create_dir_all(app_config_dir());
-    let _ = fs::write(path, lines.join("\n"));
+    let _ = fs::write(&path, lines.join("\n"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
 }
 
 /// Query PCGamingWiki Cargo API for `Video.HDR` and `Input.Steam_Input` by Steam AppID.
@@ -585,7 +604,18 @@ pub fn fetch_pcgw_cargo_capabilities(appid: u32) -> Option<PcgwCapabilities> {
         "https://www.pcgamingwiki.com/w/api.php?action=cargoquery&tables=Infobox_game,Video,Input&join_on=Infobox_game._pageID=Video._pageID,Infobox_game._pageID=Input._pageID&fields=Video.HDR,Input.Steam_Input&where=Infobox_game.Steam_AppID%20HOLDS%20%22{appid}%22&format=json"
     );
     let out = Command::new("curl")
-        .args(["-fsSL", "--connect-timeout", "4", "--max-time", "6", &url])
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--max-redirs",
+            "0",
+            "--connect-timeout",
+            "4",
+            "--max-time",
+            "6",
+            &url,
+        ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -984,7 +1014,20 @@ pub fn apply_upscale_and_lsfg_to_draft(
         let dll = sys
             .lossless_dll_path
             .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| {
+                let raw = p.to_string_lossy();
+                let mut esc = String::with_capacity(raw.len());
+                for ch in raw.chars() {
+                    if matches!(ch, '\n' | '\r' | '\0') {
+                        continue;
+                    }
+                    if matches!(ch, '\\' | '"' | '$' | '`') {
+                        esc.push('\\');
+                    }
+                    esc.push(ch);
+                }
+                esc
+            })
             .unwrap_or_default();
         upsert_toggle(
             toggles,

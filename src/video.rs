@@ -152,7 +152,9 @@ pub fn is_libmpv_available_on_disk() -> bool {
         for p in [
             "/usr/lib/libmpv.so.2",
             "/usr/lib64/libmpv.so.2",
+            "/lib64/libmpv.so.2",
             "/usr/lib/x86_64-linux-gnu/libmpv.so.2",
+            "/lib/x86_64-linux-gnu/libmpv.so.2",
             "/usr/local/lib/libmpv.so.2",
         ] {
             if std::path::Path::new(p).exists() {

@@ -1253,8 +1253,6 @@ fn parse_hyprland_monitors_inner(
                                 || cm.contains("hdr")
                                 || obj.contains("\"hdr\": true")
                                 || obj.contains("\"hdr\":true")
-                                || obj.contains("\"supportsHdr\": true")
-                                || obj.contains("\"supportsHdr\":true")
                         };
                         let scale = extract_json_num(obj, "\"scale\":")
                             .map(|s| s as f32)
@@ -3147,10 +3145,15 @@ pub fn parse_launch_tokens(raw: &str) -> Vec<LaunchToggle> {
                                     | "-S"
                                     | "-F"
                                     | "-O"
+                                    | "-Y"
+                                    | "--backend"
                                     | "--scaler"
                                     | "--filter"
+                                    | "--sharpness"
                                     | "--fsr-sharpness"
                                     | "--nis-sharpness"
+                                    | "--cursor-scale"
+                                    | "--hdr-sdr-content-nits"
                                     | "--hdr-itm-target-nits"
                                     | "--hdr-itm-sdr-nits"
                                     | "--nested-width"
@@ -3158,8 +3161,16 @@ pub fn parse_launch_tokens(raw: &str) -> Vec<LaunchToggle> {
                                     | "--output-width"
                                     | "--output-height"
                                     | "--nested-refresh"
+                                    | "--nested-unfocused-refresh"
                                     | "--framerate-limit"
                                     | "--orientation"
+                                    | "--max-scale"
+                                    | "--prefer-output"
+                                    | "--prefer-vk-device"
+                                    | "--xwayland-count"
+                                    | "--wm-name"
+                                    | "--display-index"
+                                    | "--default-touch-mode"
                             );
                             i += if takes_val && i + 1 < words.len() { 2 } else { 1 };
                         }

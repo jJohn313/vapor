@@ -72,7 +72,7 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
                 .gap(7.0)
                 .center_y()
                 .child(text("LIBRARY").font(typo::LABEL).color(palette::TEXT))
-                .child(svg(&icons::SLASH, 10.0, palette::HAIRLINE))
+                .child(svg(&icons::SLASH, 10.0, palette::TEXT_MUTED))
                 .child(
                     row()
                         .key("nav-open-store")
@@ -173,7 +173,7 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
             .on_press(move |s: &mut AppState| s.filter = mode)
             .child(
                 text(label)
-                    .font(typo::BADGE)
+                    .font(if active { typo::BADGE } else { typo::MONO_SM })
                     .color(if active { gp.primary } else { palette::TEXT_MUTED }),
             )
     };
@@ -309,6 +309,9 @@ fn left_library_pane(s: &AppState, gp: GamePalette) -> El {
     col()
         .key("left-pane")
         .w(348.0)
+        .min_w(260.0)
+        .max_w(348.0)
+        .shrink()
         .h_full()
         .px(16.0)
         .py(16.0)

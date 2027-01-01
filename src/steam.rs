@@ -3395,11 +3395,19 @@ pub fn save_config_keys(steam_key: Option<&str>, sgdb_key: Option<&str>) -> Resu
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let tmp_path = path.with_extension(format!("env.tmp.{}", std::process::id()));
+    let tmp_path = {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.env");
+        path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()))
+    };
     {
         use std::io::Write;
         let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -6968,6 +6976,30 @@ pub enum NextQueueDispatch {
     },
 }
 
+static ABORTED_DISPATCH_GENS: std::sync::OnceLock<std::sync::Mutex<Vec<u64>>> =
+    std::sync::OnceLock::new();
+
+pub fn drain_aborted_dispatch_gens() -> Vec<u64> {
+    let lock = ABORTED_DISPATCH_GENS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *guard)
+}
+
+struct DispatchAbortGuard {
+    cmd_gen: u64,
+    armed: bool,
+}
+
+impl Drop for DispatchAbortGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let lock = ABORTED_DISPATCH_GENS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.push(self.cmd_gen);
+        }
+    }
+}
+
 /// Generation-guarded pause/stop that runs strictly BEFORE any follow-up dispatch on the same
 /// worker thread, preventing Pause vs next Dispatch races under a shared `cmd_gen`.
 pub fn pause_or_stop_and_maybe_dispatch_next(
@@ -6978,7 +7010,12 @@ pub fn pause_or_stop_and_maybe_dispatch_next(
     next_dispatch: NextQueueDispatch,
     cmd_gen: u64,
 ) {
+    let needs_handoff = !matches!(next_dispatch, NextQueueDispatch::None);
     std::thread::spawn(move || {
+        let mut abort_guard = DispatchAbortGuard {
+            cmd_gen,
+            armed: needs_handoff,
+        };
         if DOWNLOAD_CMD_GEN.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
             return;
         }
@@ -7005,7 +7042,7 @@ pub fn pause_or_stop_and_maybe_dispatch_next(
         }
         match next_dispatch {
             NextQueueDispatch::Verify(next_appid) => {
-                dispatch_verify_game_files_sync(next_appid);
+                abort_guard.armed = !dispatch_verify_game_files_sync(next_appid, Some(cmd_gen));
             }
             NextQueueDispatch::Download {
                 appid: next_appid,
@@ -7013,6 +7050,7 @@ pub fn pause_or_stop_and_maybe_dispatch_next(
                 target_library,
                 owner_account,
             } => {
+                abort_guard.armed = false;
                 dispatch_real_download_sync(
                     next_appid,
                     is_install,
@@ -7148,12 +7186,27 @@ pub fn parse_verify_result_from_log(appid: u32, raw: &str) -> String {
 
 /// Trigger game file integrity verification via headless Steam CDP (isolated inside Vapor's cgroup v2).
 /// Falls back to `steam://validate/<appid>` only if the CDP API is unavailable or errors.
-fn dispatch_verify_game_files_sync(appid: u32) {
+/// Returns `false` if aborted due to a `cmd_gen` mismatch before dispatching.
+fn dispatch_verify_game_files_sync(appid: u32, cmd_gen: Option<u64>) -> bool {
+    let stale = || {
+        cmd_gen.is_some_and(|g| {
+            DOWNLOAD_CMD_GEN.load(std::sync::atomic::Ordering::Acquire) != g
+        })
+    };
+    if stale() {
+        return false;
+    }
     ensure_headless_steam_ready(false);
+    if stale() {
+        return false;
+    }
     let js = build_verify_app_js(appid);
     let val = cdp_eval_shared(&js).and_then(|raw| extract_json_str(&raw, "\"value\":\""));
     let ok = val.as_deref() == Some("ok");
     if !ok && val.as_deref() != Some("err:busy") {
+        if stale() {
+            return false;
+        }
         let _ = Command::new(find_steam_binary())
             .args(["-silent", &format!("steam://validate/{appid}")])
             .stdin(Stdio::null())
@@ -7161,11 +7214,12 @@ fn dispatch_verify_game_files_sync(appid: u32) {
             .stderr(Stdio::null())
             .spawn();
     }
+    true
 }
 
 pub fn dispatch_verify_game_files(appid: u32) {
     std::thread::spawn(move || {
-        dispatch_verify_game_files_sync(appid);
+        let _ = dispatch_verify_game_files_sync(appid, None);
     });
 }
 
@@ -7516,9 +7570,22 @@ fn move_dir_atomic_native(
         return Err(format!("finalize {}: {e}", dst.display()));
     }
     if let Some(bak) = backup {
-        let _ = fs::remove_dir_all(&bak);
+        if let Err(e) = fs::remove_dir_all(&bak) {
+            eprintln!(
+                "vapor: warning: failed to remove move backup {}: {e}",
+                bak.display()
+            );
+        }
     }
-    fs::remove_dir_all(src).map_err(|e| format!("cleanup {}: {e}", src.display()))?;
+    // `dst` is already atomically swapped into place at this point — do not report the move
+    // itself as failed if only removing the old source directory errored.
+    if let Err(e) = fs::remove_dir_all(src) {
+        eprintln!(
+            "vapor: warning: move succeeded for {}, but failed to clean up source {}: {e}",
+            dst.display(),
+            src.display()
+        );
+    }
     Ok(())
 }
 

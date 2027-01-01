@@ -70,8 +70,23 @@ impl GamePalette {
         let primary = rgb(pr, pg, pb);
         let secondary = rgb(sr, sg, sb);
         let tertiary = rgb(tr, tg, tb);
-        let lum = 0.299 * (pr as f32) + 0.587 * (pg as f32) + 0.114 * (pb as f32);
-        let accent_ink = if lum > 150.0 {
+        let rel_lum = |r: u8, g: u8, b: u8| -> f32 {
+            let lin = |c: u8| {
+                let s = c as f32 / 255.0;
+                if s <= 0.03928 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+        };
+        let bg_lum = rel_lum(pr, pg, pb);
+        let dark_lum = rel_lum(10, 12, 16);
+        let light_lum = rel_lum(248, 250, 252);
+        let dark_cr = (bg_lum.max(dark_lum) + 0.05) / (bg_lum.min(dark_lum) + 0.05);
+        let light_cr = (bg_lum.max(light_lum) + 0.05) / (bg_lum.min(light_lum) + 0.05);
+        let accent_ink = if dark_cr >= light_cr {
             rgb(10, 12, 16)
         } else {
             rgb(248, 250, 252)
@@ -108,8 +123,8 @@ pub mod palette {
     // Typography ink
     pub const TEXT: Color = rgb(244, 246, 250);
     pub const TEXT_SECONDARY: Color = rgb(176, 186, 204);
-    pub const TEXT_MUTED: Color = rgb(118, 129, 148);
-    pub const TEXT_UNINSTALLED: Color = rgb(104, 114, 132);
+    pub const TEXT_MUTED: Color = rgb(140, 152, 172);
+    pub const TEXT_UNINSTALLED: Color = rgb(132, 143, 162);
 
     // Semantic accents
     pub const PLAYABLE_GREEN: Color = rgb(52, 211, 153);

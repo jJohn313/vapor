@@ -239,15 +239,24 @@ pub fn collect_patches_in_dir(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn sanitize_dialog_title(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    cleaned.trim_start_matches('-').to_string()
+}
+
 /// Native Linux file picker returning 1..N patch files (`.exe` / `.sh` / `.msi`).
 pub fn pick_patch_files_dialog(title: &str) -> Vec<PathBuf> {
     let filter = "*.exe *.sh *.msi";
+    let safe_title = sanitize_dialog_title(title);
     if let Ok(out) = Command::new("zenity")
         .args([
             "--file-selection",
             "--multiple",
             "--separator=\n",
-            &format!("--title={title}"),
+            &format!("--title={safe_title}"),
             &format!("--file-filter=Patch Installers | {filter}"),
             "--file-filter=All Files | *",
         ])
@@ -287,11 +296,12 @@ pub fn pick_patch_files_dialog(title: &str) -> Vec<PathBuf> {
 
 /// Native Linux directory picker for selecting a folder full of patches.
 pub fn pick_patch_folder_dialog(title: &str) -> Option<PathBuf> {
+    let safe_title = sanitize_dialog_title(title);
     if let Ok(out) = Command::new("zenity")
         .args([
             "--file-selection",
             "--directory",
-            &format!("--title={title}"),
+            &format!("--title={safe_title}"),
         ])
         .output()
     {
@@ -464,27 +474,35 @@ pub fn sort_patch_paths(paths: &mut Vec<PathBuf>) {
 /// Parse a sidecar checksum file line for an expected hex digest matching `target_name`.
 pub fn parse_checksum_for_file(content: &str, target_name: &str) -> Option<String> {
     let target_lower = target_name.to_ascii_lowercase();
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+    let entries: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    // Accept a bare hash only when the sidecar file contains a single hash entry
+    // (e.g., `<patch>.sha256` / `<patch>.md5`), never as a wildcard inside multi-entry sums.
+    if entries.len() == 1 {
+        let only = entries[0];
+        if !only.contains(' ') && !only.contains('\t') && is_hex_digest(only) {
+            return Some(only.to_ascii_lowercase());
         }
-        // Single bare hash in `<patch>.sha256` / `<patch>.md5`
-        if !line.contains(' ') && !line.contains('\t') && is_hex_digest(line) {
-            return Some(line.to_ascii_lowercase());
-        }
+    }
+    for line in entries {
         // GNU format: `<hex>  <filename>` or `<hex> *<filename>`
         let mut split = line.split_whitespace();
         let Some(hash) = split.next() else {
             continue;
         };
         let rest = line[hash.len()..].trim().trim_start_matches('*');
+        if rest.is_empty() {
+            continue;
+        }
         let listed_name = Path::new(rest)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(rest)
             .to_ascii_lowercase();
-        if is_hex_digest(hash) && (listed_name == target_lower || rest.is_empty()) {
+        if is_hex_digest(hash) && listed_name == target_lower {
             return Some(hash.to_ascii_lowercase());
         }
     }
@@ -615,7 +633,13 @@ fn fnv_update(hash: &mut u64, bytes: &[u8]) {
 }
 
 fn fingerprint_file(path: &Path) -> std::io::Result<FileFingerprint> {
-    let meta = fs::metadata(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to follow symlink during fingerprinting",
+        ));
+    }
     let size = meta.len();
     let mtime_ns = meta
         .modified()
@@ -747,19 +771,71 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn validate_snapshot_dir(
+    path: &Path,
+    expected_prefix: &str,
+    expected_parent: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Cannot inspect snapshot path {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "Refusing destructive op on non-directory or symlink: {}",
+            path.display()
+        ));
+    }
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if !name.starts_with(expected_prefix) {
+        return Err(format!(
+            "Refusing destructive op on unexpected directory name: {}",
+            path.display()
+        ));
+    }
+    let canon = fs::canonicalize(path)
+        .map_err(|e| format!("Cannot resolve snapshot path {}: {e}", path.display()))?;
+    if canon.components().count() < 3 {
+        return Err(format!(
+            "Refusing destructive op too close to filesystem root: {}",
+            canon.display()
+        ));
+    }
+    if let Some(exp_parent) = expected_parent {
+        let canon_exp = fs::canonicalize(exp_parent).map_err(|e| {
+            format!(
+                "Cannot resolve expected parent {}: {e}",
+                exp_parent.display()
+            )
+        })?;
+        if canon.parent() != Some(canon_exp.as_path()) {
+            return Err(format!(
+                "Snapshot {} is outside expected parent {}",
+                canon.display(),
+                canon_exp.display()
+            ));
+        }
+    }
+    Ok(canon)
+}
+
 /// Create a sibling CoW snapshot (`cp -a --reflink=auto`) on the same filesystem so Btrfs/XFS
 /// produce an instant zero-copy clone.
 pub fn create_cow_snapshot(appid: u32, game_dir: &Path) -> Result<SnapshotRecord, String> {
-    if !game_dir.is_dir() {
-        return Err(format!("Game directory not found: {}", game_dir.display()));
+    let game_meta = fs::symlink_metadata(game_dir)
+        .map_err(|_| format!("Game directory not found: {}", game_dir.display()))?;
+    if game_meta.file_type().is_symlink() || !game_meta.file_type().is_dir() {
+        return Err(format!("Game directory not a real directory: {}", game_dir.display()));
     }
     let parent = game_dir
         .parent()
         .ok_or_else(|| "Cannot snapshot filesystem root".to_string())?;
     let ts = now_unix_secs();
     let snap_dir = parent.join(format!(".vapor_patch_backup_{appid}_{ts}"));
-    if snap_dir.exists() {
-        let _ = fs::remove_dir_all(&snap_dir);
+    if fs::symlink_metadata(&snap_dir).is_ok() {
+        let safe_existing = validate_snapshot_dir(&snap_dir, ".vapor_patch_backup_", Some(parent))?;
+        let _ = fs::remove_dir_all(&safe_existing);
     }
 
     let status = Command::new("cp")
@@ -773,14 +849,20 @@ pub fn create_cow_snapshot(appid: u32, game_dir: &Path) -> Result<SnapshotRecord
         .status()
         .map_err(|e| format!("Failed to invoke cp --reflink=auto: {e}"))?;
     if !status.success() {
-        let _ = fs::remove_dir_all(&snap_dir);
+        if let Ok(safe_snap) = validate_snapshot_dir(&snap_dir, ".vapor_patch_backup_", Some(parent)) {
+            let _ = fs::remove_dir_all(&safe_snap);
+        }
         return Err(format!("Snapshot failed with exit code {:?}", status.code()));
     }
 
     // Remove previous backup for this appid only after the new snapshot succeeded.
     if let Some(prev) = load_snapshot_record(appid) {
-        if prev.snapshot_dir != snap_dir && prev.snapshot_dir.is_dir() {
-            let _ = fs::remove_dir_all(&prev.snapshot_dir);
+        if prev.snapshot_dir != snap_dir {
+            if let Ok(safe_prev) =
+                validate_snapshot_dir(&prev.snapshot_dir, ".vapor_patch_backup_", Some(parent))
+            {
+                let _ = fs::remove_dir_all(&safe_prev);
+            }
         }
     }
 
@@ -796,37 +878,56 @@ pub fn create_cow_snapshot(appid: u32, game_dir: &Path) -> Result<SnapshotRecord
 
 /// Atomically swap the pre-chain snapshot back in place of `game_dir`.
 pub fn rollback_snapshot(rec: &SnapshotRecord) -> Result<(), String> {
-    if !rec.snapshot_dir.is_dir() {
-        return Err(format!(
-            "Backup snapshot missing: {}",
-            rec.snapshot_dir.display()
-        ));
-    }
     let parent = rec
         .game_dir
         .parent()
         .ok_or_else(|| "Invalid game directory path".to_string())?;
+    let safe_snap = validate_snapshot_dir(&rec.snapshot_dir, ".vapor_patch_backup_", Some(parent))?;
     let trash_dir = parent.join(format!(".vapor_patch_failed_{}_{}", rec.appid, now_unix_secs()));
+    if fs::symlink_metadata(&trash_dir).is_ok() {
+        let safe_trash = validate_snapshot_dir(&trash_dir, ".vapor_patch_failed_", Some(parent))?;
+        let _ = fs::remove_dir_all(&safe_trash);
+    }
 
-    if rec.game_dir.exists() {
+    let game_exists = match fs::symlink_metadata(&rec.game_dir) {
+        Ok(m) => {
+            if m.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing rollback onto symlinked game dir: {}",
+                    rec.game_dir.display()
+                ));
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    if game_exists {
         fs::rename(&rec.game_dir, &trash_dir)
             .map_err(|e| format!("Failed to move broken game dir aside: {e}"))?;
     }
-    if let Err(e) = fs::rename(&rec.snapshot_dir, &rec.game_dir) {
+    if let Err(e) = fs::rename(&safe_snap, &rec.game_dir) {
         // Best-effort undo if moving snapshot back failed.
-        if trash_dir.exists() {
+        if fs::symlink_metadata(&trash_dir).is_ok() {
             let _ = fs::rename(&trash_dir, &rec.game_dir);
         }
         return Err(format!("Failed to restore snapshot: {e}"));
     }
-    let _ = fs::remove_dir_all(&trash_dir);
+    if let Ok(safe_trash) = validate_snapshot_dir(&trash_dir, ".vapor_patch_failed_", Some(parent)) {
+        let _ = fs::remove_dir_all(&safe_trash);
+    }
     let _ = fs::remove_file(snapshot_meta_path(rec.appid));
     Ok(())
 }
 
 pub fn delete_snapshot(rec: &SnapshotRecord) -> Result<(), String> {
-    if rec.snapshot_dir.is_dir() {
-        fs::remove_dir_all(&rec.snapshot_dir)
+    if fs::symlink_metadata(&rec.snapshot_dir).is_ok() {
+        let parent = rec
+            .game_dir
+            .parent()
+            .ok_or_else(|| "Invalid game directory path".to_string())?;
+        let safe_snap =
+            validate_snapshot_dir(&rec.snapshot_dir, ".vapor_patch_backup_", Some(parent))?;
+        fs::remove_dir_all(&safe_snap)
             .map_err(|e| format!("Failed to remove backup: {e}"))?;
     }
     let _ = fs::remove_file(snapshot_meta_path(rec.appid));
@@ -951,12 +1052,14 @@ pub fn run_patch_chain(
             .unwrap_or("patch")
             .to_string();
 
+        let mut verified_checksum = false;
         if verify_integrity {
             emit(PatchWorkerEvent::StepStatus {
                 idx,
                 status: PatchStepStatus::Checking,
             });
             let integrity = verify_patch_integrity(patch);
+            verified_checksum = matches!(integrity, IntegrityStatus::Passed(_));
             emit(PatchWorkerEvent::StepIntegrity {
                 idx,
                 status: integrity.clone(),
@@ -985,7 +1088,14 @@ pub fn run_patch_chain(
             idx + 1
         )));
 
-        let run_res = execute_single_patch(appid, patch, &game_dir, &compat_data_path, &runtime);
+        let run_res = execute_single_patch(
+            appid,
+            patch,
+            &game_dir,
+            &compat_data_path,
+            &runtime,
+            verified_checksum,
+        );
         match run_res {
             Ok(()) => {
                 let after = fingerprint_dir(&game_dir);
@@ -1051,6 +1161,7 @@ fn execute_single_patch(
     game_dir: &Path,
     compat_data_path: &Path,
     runtime: &str,
+    verified_checksum: bool,
 ) -> Result<(), String> {
     let ext = patch
         .extension()
@@ -1070,6 +1181,11 @@ fn execute_single_patch(
             .env("STEAM_COMPAT_DATA_PATH", compat_data_path);
         c
     } else if ext == "sh" {
+        if !verified_checksum {
+            return Err(
+                "Refusing to execute unverified .sh patch (enable integrity check and provide a matching .sha256/.md5 sidecar)".into(),
+            );
+        }
         let mut c = Command::new("sh");
         c.arg(patch);
         c
@@ -1155,6 +1271,39 @@ mod tests {
             "0000000000000000000000000000000000000000000000000000000000000000  other.exe\n{sha} *patch.exe\n"
         );
         assert_eq!(parse_checksum_for_file(&sums, "patch.exe"), Some(sha.into()));
+        // Bare hash inside a multi-entry sums file must NOT act as a wildcard.
+        let bad_sums = format!(
+            "{sha}\n0000000000000000000000000000000000000000000000000000000000000000  other.exe\n"
+        );
+        assert_eq!(parse_checksum_for_file(&bad_sums, "arbitrary.sh"), None);
+    }
+
+    #[test]
+    fn delete_snapshot_rejects_outside_parent_or_bad_prefix() {
+        let parent = make_temp_dir("snap-guard");
+        let game = parent.join("MyGame");
+        let unrelated = make_temp_dir("snap-unrelated");
+        fs::create_dir_all(&game).unwrap();
+        let rec = SnapshotRecord {
+            appid: 42,
+            game_dir: game,
+            snapshot_dir: unrelated.clone(),
+            created_ts: 1,
+        };
+        assert!(delete_snapshot(&rec).is_err());
+        assert!(unrelated.exists(), "unrelated dir must not be deleted");
+        let _ = fs::remove_dir_all(&parent);
+        let _ = fs::remove_dir_all(&unrelated);
+    }
+
+    #[test]
+    fn execute_single_patch_refuses_unverified_shell_script() {
+        let parent = make_temp_dir("sh-gate");
+        let script = parent.join("patch.sh");
+        fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        let res = execute_single_patch(42, &script, &parent, &parent, "Proton", false);
+        assert!(res.is_err());
+        let _ = fs::remove_dir_all(&parent);
     }
 
     #[test]
